@@ -174,14 +174,9 @@ public class SystemService implements ApplicationRunner {
             text(b, "phone"),
             department,
             status);
-    if (!create && (!text(b, "password").isEmpty() || status.equals("停用"))) {
-      if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive())
-        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
-            new org.springframework.transaction.support.TransactionSynchronization() {
-              @Override public void afterCommit() { auth.revokeUser(name); }
-            });
-      else if (auth != null) auth.revokeUser(name);
-    }
+    // Durable sessions are revoked in the same transaction as the account change.
+    if (!create && (!text(b, "password").isEmpty() || status.equals("停用")) && auth != null)
+      auth.revokeUser(name);
     db.audit(actor.name(), (create ? "创建用户 " : "编辑用户 ") + name);
   }
 

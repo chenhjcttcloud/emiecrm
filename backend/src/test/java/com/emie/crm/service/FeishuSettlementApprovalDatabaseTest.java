@@ -349,7 +349,8 @@ class FeishuSettlementApprovalDatabaseTest {
 
   @Test void obsoleteSeparateNumbersMigrateWithoutRewritingAnExistingExternalApproval() throws Exception {
     seedLegacy("审批中");
-    var state=(ObjectNode)db.state(false);((ObjectNode)state.path("orders").get(0)).put("orderNumber","JS-2026-11-00000001");
+    var state=(ObjectNode)db.state(false);((ObjectNode)state.path("orders").get(0))
+        .put("orderNumber","JS-2026-11-00000001").put("created","2026-11-01T01:00:00Z");
     state.withArray("orders").add(FeishuApprovalFixtures.order().put("id","2026-11-00000006").put("status","草稿"));db.state(state);
     approvals.submit("JS-legacy",mapper.createObjectNode(),writer);
     var snapshot=record("JS-legacy").deepCopy();

@@ -18,7 +18,7 @@ class FeishuAuthControllerTest {
   @BeforeEach void init() {
     client=mock(FeishuClient.class);identities=mock(FeishuIdentityService.class);auth=mock(AuthService.class);
     when(client.ready()).thenReturn(true);when(client.appId()).thenReturn("test-app");when(client.redirectUri()).thenReturn("https://crm.example/api/auth/feishu/callback");
-    mvc=MockMvcBuilders.standaloneSetup(new FeishuAuthController(client,identities,auth,new FeishuLongConnection(client,"0"))).setControllerAdvice(new ApiExceptionHandler()).build();
+    mvc=MockMvcBuilders.standaloneSetup(new FeishuAuthController(client,identities,auth,new FeishuLongConnection(client,"0"),new RememberedLoginCookie("https://crm.example/api/auth/feishu/callback"))).setControllerAdvice(new ApiExceptionHandler()).build();
   }
   @Test void publicConfigDoesNotExposeCredentials() throws Exception {
     mvc.perform(get("/api/auth/feishu/config")).andExpect(status().isOk()).andExpect(jsonPath("$.enabled").value(true)).andExpect(jsonPath("$.appSecret").doesNotExist());

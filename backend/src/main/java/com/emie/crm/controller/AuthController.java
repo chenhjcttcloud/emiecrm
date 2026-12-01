@@ -5,6 +5,7 @@ import com.emie.crm.security.*;
 import com.emie.crm.service.SystemService;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
 import com.emie.crm.common.exception.ApiException;
@@ -17,12 +18,15 @@ public class AuthController {
   private final SystemService system;
   private final CrmRepository db;
   private final boolean passwordLoginEnabled;
+  private final RememberedLoginCookie cookies;
 
-  public AuthController(AuthService auth, SystemService system, CrmRepository db, @Value("${CRM_PASSWORD_LOGIN_ENABLED:0}") String passwordLoginEnabled) {
+  public AuthController(AuthService auth, SystemService system, CrmRepository db, @Value("${CRM_PASSWORD_LOGIN_ENABLED:0}") String passwordLoginEnabled,
+      RememberedLoginCookie cookies) {
     this.auth = auth;
     this.system = system;
     this.db = db;
     this.passwordLoginEnabled = "1".equals(passwordLoginEnabled);
+    this.cookies = cookies;
   }
 
   @GetMapping("/status")
@@ -50,9 +54,12 @@ public class AuthController {
   }
 
   @PostMapping("/login")
-  public Object login(@RequestBody JsonNode body) {
+  public Object login(@RequestBody JsonNode body, HttpServletRequest req, HttpServletResponse response) {
+    noStore(response);
     requirePasswordLogin();
-    return auth.login(body);
+    var result = auth.login(body);
+    cookies.remember(req, response, result.get("token").toString(), AuthService.SESSION_MAX_AGE_SECONDS);
+    return result;
   }
 
   private void requirePasswordLogin() {
@@ -60,13 +67,30 @@ public class AuthController {
   }
 
   @GetMapping("/me")
-  public Object me(HttpServletRequest req) { return auth.currentUser(req); }
+  public Object me(HttpServletRequest req, HttpServletResponse response) {
+    noStore(response);
+    return auth.currentUser(req);
+  }
 
   @PostMapping("/logout")
-  public Object logout(HttpServletRequest req) {
-    auth.actor(req);
+  public Object logout(HttpServletRequest req, HttpServletResponse response) {
+    noStore(response);
+    String authorization = req.getHeader("Authorization");
+    // Existing Bearer clients keep their explicit authorization contract. Cookie-only
+    // logout requires a same-origin JSON request with the session-intent header.
+    if (authorization == null || !authorization.startsWith("Bearer ") || authorization.length() <= 7)
+      cookies.requireSessionIntent(req);
+    // Preserve the remembered identity if either durable revocation fails, so a
+    // retry can still revoke it instead of reporting success with no credential.
     auth.logout(req);
+    auth.revokeSession(cookies.token(req));
+    cookies.clear(req, response);
     return Map.of("ok", true);
+  }
+
+  private void noStore(HttpServletResponse response) {
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("Referrer-Policy", "no-referrer");
   }
 
   @GetMapping("/users")

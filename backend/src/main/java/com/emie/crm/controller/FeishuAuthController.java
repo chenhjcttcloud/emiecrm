@@ -4,6 +4,7 @@ import com.emie.crm.common.exception.ApiException;
 import com.emie.crm.security.*;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
+import jakarta.servlet.http.HttpServletResponse;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -19,7 +20,8 @@ public class FeishuAuthController {
   private final FeishuIdentityService identities;
   private final AuthService auth;
   private final FeishuLongConnection channel;
-  public FeishuAuthController(FeishuClient client,FeishuIdentityService identities,AuthService auth,FeishuLongConnection channel) {this.client=client;this.identities=identities;this.auth=auth;this.channel=channel;}
+  private final RememberedLoginCookie cookies;
+  public FeishuAuthController(FeishuClient client,FeishuIdentityService identities,AuthService auth,FeishuLongConnection channel,RememberedLoginCookie cookies) {this.client=client;this.identities=identities;this.auth=auth;this.channel=channel;this.cookies=cookies;}
   private String encode(String value) {return URLEncoder.encode(value,StandardCharsets.UTF_8);}
   @GetMapping("/config")
   public Object config() {return Map.of("enabled",client.ready(),"redirectUri",client.redirectUri(),"longConnection",channel.status());}
@@ -70,7 +72,8 @@ public class FeishuAuthController {
     }
   }
   @PostMapping("/exchange")
-  public Object exchange(@RequestBody Map<String,String> body,HttpServletRequest req) {
+  public Object exchange(@RequestBody Map<String,String> body,HttpServletRequest req,HttpServletResponse response) {
+    response.setHeader("Cache-Control","no-store");response.setHeader("Referrer-Policy","no-referrer");
     HttpSession session=req.getSession(false);
     if(session==null){log.warn("Feishu ticket exchange rejected: browser-session-missing");throw new ApiException(401,"登录票据已失效");}
     synchronized(session) {
@@ -85,6 +88,7 @@ public class FeishuAuthController {
         throw new ApiException(401,"登录票据已失效");
       }
       var result=auth.createSession(name.toString());
+      cookies.remember(req,response,result.get("token").toString(),AuthService.SESSION_MAX_AGE_SECONDS);
       session.removeAttribute("feishu.ticket");session.removeAttribute("feishu.user");session.removeAttribute("feishu.ticket.expires");
       return result;
     }
