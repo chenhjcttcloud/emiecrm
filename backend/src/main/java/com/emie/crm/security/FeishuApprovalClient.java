@@ -27,6 +27,26 @@ import org.springframework.stereotype.Component;
 @Component
 public class FeishuApprovalClient {
   private static final String BASE = "https://open.feishu.cn/open-apis";
+  private String apiBase = BASE;
+
+  /** A local HTTP fixture is permitted only in a named disposable test database. */
+  @Autowired
+  void configureTestBase(@Value("${CRM_FEISHU_TEST_BASE_URL:}") String testBase,
+      @Value("${CRM_TEST_MODE:0}") String testMode, @Value("${CRM_DB_NAME:}") String database) {
+    if (testBase.isBlank()) return;
+    if (!"1".equals(testMode) || !database.endsWith("_test"))
+      throw new IllegalArgumentException("飞书测试地址只能用于独立_test数据库的测试模式");
+    final URI endpoint;
+    try { endpoint = URI.create(testBase.strip()); }
+    catch (IllegalArgumentException invalid) { throw new IllegalArgumentException("飞书测试地址无效"); }
+    if (!"http".equals(endpoint.getScheme()) || endpoint.getHost() == null
+        || !Set.of("localhost", "127.0.0.1", "feishu-fixture").contains(endpoint.getHost())
+        || endpoint.getUserInfo() != null || endpoint.getQuery() != null || endpoint.getFragment() != null
+        || !Set.of("/open-apis", "/open-apis/").contains(endpoint.getRawPath()))
+      throw new IllegalArgumentException("飞书测试地址仅允许本机测试服务的/open-apis入口");
+    apiBase = endpoint.toString().replaceAll("/+$", "");
+  }
+
   private static final String APPROVALS = "/approval/v4/approvals/";
   private static final String INSTANCES = "/approval/v4/instances";
   private static final URI FILE_UPLOAD = URI.create("https://www.feishu.cn/approval/openapi/v2/file/upload");
@@ -326,7 +346,7 @@ public class FeishuApprovalClient {
 
   private Response request(String path, String bearer, Object body)
       throws IOException, InterruptedException {
-    var builder = HttpRequest.newBuilder(URI.create(BASE + path)).timeout(TIMEOUT);
+    var builder = HttpRequest.newBuilder(URI.create(apiBase + path)).timeout(TIMEOUT);
     if (bearer != null) builder.header("Authorization", "Bearer " + bearer);
     if (body != null) builder.header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)));

@@ -13,15 +13,18 @@ import {orderNumber} from './orderNumber';
 import {canSubmitApproval,creditPushView,isLegacyApprovedSettlement,isSettlementApprovalOrder,orderExecutionView,plannedCreditShop,plannedOrderWarehouse,recipientAddressText,submissionProblem} from './feishuApprovalModel';
 import './orderWarehousePicker.css';
 import './OrderDetails.css';
+import {isTaxDeclarationOrder} from './taxTransferModel';
+import {TaxTransferStatus,TaxTransferSummary} from './TaxTransfers';
 
 const money = value => value === null || value === undefined || value === '' || !Number.isFinite(Number(value))
   ? '—' : new Intl.NumberFormat('zh-CN', {style: 'currency', currency: 'CNY'}).format(Number(value));
 const display = value => value === undefined || value === null || value === '' ? '—' : value;
 
-export default function OrderDetails({order, customer, products, approvals, shipment, api, DialogLayer, Badge, Icon, onClose, onSubmitApproval,canCreditPush=false,onCreditPush}) {
+export default function OrderDetails({order, customer, products, approvals, shipment, api, DialogLayer, Badge, Icon, onClose, onSubmitApproval,canCreditPush=false,onCreditPush,taxTransfer,taxError,taxBusy,onRetryTax}) {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
   if (!order) return null;
+  const taxOrder = isTaxDeclarationOrder(order);
   const execution = orderExecutionView(order, shipment);
   const items = execution.items;
   const catalog = new Map(products.map(product => [product.id, product]));
@@ -63,8 +66,9 @@ export default function OrderDetails({order, customer, products, approvals, ship
   ];
   if(warehouse)fields.push(['计划发货仓库',(warehouse.name||'仓库')+'（编号 '+warehouse.id+'）']);
   if(shop)fields.push(['聚水潭店铺',(shop.name||'店铺')+'（编号 '+shop.id+'）']);
-  if(order.type==='销售订单'&&order.source!=='jushuitan-settlement')fields.push(['计划物流',plannedLogistics(order.approvalDraft)]);
-  if (order.type === '销售订单' && order.source !== 'jushuitan-settlement') fields.push([creditPush?'聚水潭进度':'发货状态', creditPush?.label||shipmentLabel(shipment)]);
+  if(taxOrder)fields.push(['订单标记','海外退税订单'],['处理系统','海外 CRM']);
+  if(!taxOrder&&order.type==='销售订单'&&order.source!=='jushuitan-settlement')fields.push(['计划物流',plannedLogistics(order.approvalDraft)]);
+  if (!taxOrder && order.type === '销售订单' && order.source !== 'jushuitan-settlement') fields.push([creditPush?'聚水潭进度':'发货状态', creditPush?.label||shipmentLabel(shipment)]);
   if (order.source === 'jushuitan-settlement') fields.push(['订单来源', '聚水潭结算补录']);
   return <DialogLayer open kind="drawer" label="订单详情" onClose={close}>
     <div className="drawer order-detail-drawer">
@@ -73,15 +77,16 @@ export default function OrderDetails({order, customer, products, approvals, ship
       </div>
       <div className="modal-body">
         <div className="order-detail-heading"><strong>{orderNumber(order)}</strong>
-          <ApprovalStatus order={order} record={approvals.records[order.id]} config={approvals.config} error={approvals.error} Badge={Badge}/>
+          {taxOrder ? <TaxTransferStatus order={order} transfer={taxTransfer} Badge={Badge}/> : <ApprovalStatus order={order} record={approvals.records[order.id]} config={approvals.config} error={approvals.error} Badge={Badge}/>}
         </div>
         {canceled && <p className="order-detail-source">{creditPush?.oId ? 'CRM订单已取消，聚水潭原单及真实应收须单独核对。' : '订单已取消，不再计入待回款金额。'}</p>}
         <dl className="order-detail-fields">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{display(value)}</dd></div>)}</dl>
         <dl className="order-detail-amounts">{[[prepayment ? '预收款金额' : '订单总额', execution.total],
-          ['已收款', execution.paid], ['待收款', execution.unpaid]].map(([label, value]) =>
+          ...(taxOrder ? [] : [['已收款', execution.paid], ['待收款', execution.unpaid]])].map(([label, value]) =>
           <div key={label}><dt>{label}</dt><dd>{money(value)}</dd></div>)}</dl>
         {execution.effective && <p className="order-products-caption">当前执行金额以上方为准，原订单总额为 {money(order.total)}。</p>}
         {prepayment&&<PrepaymentPaymentSummary order={order}/>}
+        {taxOrder&&<TaxTransferSummary order={order} transfer={taxTransfer} error={taxError} busy={taxBusy} onRetry={onRetryTax} Badge={Badge}/>}
         {creditPush&&<section className="order-credit-push-status" aria-label="聚水潭账期订单推送">
           <h3>聚水潭推送</h3><Badge tone={creditPush.tone==='success'?'green':creditPush.tone==='info'?'cyan':'warning'}>{creditPush.label}</Badge>
           <p role={['warning','error'].includes(creditPush.tone)?'status':undefined}>{creditPush.message}</p>
@@ -92,7 +97,7 @@ export default function OrderDetails({order, customer, products, approvals, ship
           </dl>
           <p>账期推送不登记收款；已收款和待收款按上方实际入账金额显示。</p>
         </section>}
-        {shipment&&order.type==='销售订单'&&order.source!=='jushuitan-settlement'&&<section aria-label="实际出库物流"><h3>实际出库物流</h3><OrderLogistics shipments={shipment.shipments}/></section>}
+        {!taxOrder&&shipment&&order.type==='销售订单'&&order.source!=='jushuitan-settlement'&&<section aria-label="实际出库物流"><h3>实际出库物流</h3><OrderLogistics shipments={shipment.shipments}/></section>}
         {hasRecipient && <section><h3>{actualDiffers ? '原审批收货信息' : '收货信息'}</h3><dl className="order-detail-fields">
           <div><dt>收货人</dt><dd>{display(recipient.recipientName)}</dd></div>
           <div><dt>收货电话</dt><dd>{display(recipient.recipientPhone)}</dd></div>

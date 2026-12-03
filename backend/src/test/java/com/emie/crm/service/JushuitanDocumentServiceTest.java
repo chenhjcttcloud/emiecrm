@@ -39,6 +39,18 @@ class JushuitanDocumentServiceTest {
     when(db.state(true)).thenReturn(state);
   }
 
+  @Test void taxOrderCannotBeManuallyLinkedToDomesticSalesOrPurchaseDocuments() throws Exception {
+    var state = json("""
+        {"orders":[{"id":"crm-1","type":"销售订单","status":"草稿","taxDeclaration":true}]}
+        """);
+    when(db.state(anyBoolean())).thenReturn(state);
+    assertTrue(assertThrows(ApiException.class, () -> service.linkSale("crm-1", mapper.createObjectNode(), actor))
+        .getMessage().contains("国内不能"));
+    assertTrue(assertThrows(ApiException.class, () -> service.linkPurchase("crm-1", mapper.createObjectNode(), actor))
+        .getMessage().contains("国内不能"));
+    verifyNoInteractions(client);
+  }
+
   @Test void queriesKnownSplitOrdersAndKeepsIndividualPermissionFailures() throws Exception {
     orderExists();
     String shipment = """

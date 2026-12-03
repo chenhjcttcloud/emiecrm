@@ -149,6 +149,7 @@ public class FeishuReceiptApprovalService {
     for (var allocation : allocations) {
       String orderId = allocation.path("orderId").asText();
       var order = orders.get(orderId);
+      require(!BusinessService.isTaxDeclaration(order), "海外退税订单已分流海外，国内不能登记收款");
       require(seen.add(orderId) && order != null && !order.hasNonNull("deletedAt")
           && "已批准".equals(order.path("status").asText())
           && customerId.equals(order.path("customerId").asText()), "收款订单不存在、未批准或客户不一致");

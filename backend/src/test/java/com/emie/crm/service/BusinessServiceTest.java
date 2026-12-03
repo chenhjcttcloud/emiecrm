@@ -68,6 +68,89 @@ class BusinessServiceTest {
         .put("customerId","c1").put("customer","客户甲").put("type","预收款订单").put("amount",100).put("method","银行转账"));
   }
 
+  @Test void taxDraftCanBeSavedAndUnselectedWithoutChangingOrdinaryOrders() {
+    order(stored).put("status", "草稿");
+    var next = draft(); order(next).put("taxDeclaration", true);
+    assertTrue(order(save(next, sales)).path("taxDeclaration").asBoolean());
+    var ordinary = draft(); order(ordinary).put("taxDeclaration", false);
+    assertFalse(order(save(ordinary, sales)).path("taxDeclaration").asBoolean());
+    assertEquals("草稿", order(stored).path("status").asText());
+    assertTrue(history.isEmpty());
+  }
+
+  @Test void taxFlagRejectsNonBooleanAndNonSalesOrdersAndForgedSourceMetadata() {
+    order(stored).put("status", "草稿");
+    var invalid = draft(); order(invalid).put("taxDeclaration", "true");
+    assertTrue(assertThrows(ApiException.class, () -> save(invalid, admin)).getMessage().contains("布尔"));
+    var advance = draft(); order(advance).put("taxDeclaration", true).put("type", "预收款订单");
+    assertThrows(ApiException.class, () -> save(advance, admin));
+    for (String field : List.of("taxTransfer", "taxSource", "sourceOrderId", "sourceOrderNumber")) {
+      var forged = draft(); order(forged).put(field, "forged");
+      assertThrows(ApiException.class, () -> save(forged, admin), field);
+    }
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
+  @Test void taxSubmissionOnlyUsesTrustedTransferEntryAndNeverBooksDomesticMoney() {
+    order(stored).put("status", "草稿");
+    var next = draft(); order(next).put("taxDeclaration", true).put("status", "审批中");
+    assertTrue(assertThrows(ApiException.class, () -> save(next, admin)).getMessage().contains("转交海外"));
+    var body = mapper.createObjectNode().put("revision", 1); body.set("data", next);
+    assertThrows(ApiException.class, () -> service.saveForFeishuApproval(body, admin, "o1"));
+    var result = service.saveForTaxTransfer(body, sales, "o1");
+    assertEquals("审批中", order(result).path("status").asText());
+    assertTrue(order(result).path("taxDeclaration").asBoolean());
+    assertEquals(0, order(result).path("paid").asInt());
+    assertTrue(history.isEmpty());
+    verify(db.jdbc(), never()).update(startsWith("INSERT INTO feishu_order_approvals"), any(Object[].class));
+    verify(db.jdbc(), never()).update(startsWith("INSERT INTO jst_credit_pushes"), any(Object[].class));
+  }
+
+  @Test void approvedOrPreviouslyExecutedDomesticOrdersCannotBecomeTaxOrders() {
+    var approved = draft(); order(approved).put("taxDeclaration", true).put("status", "草稿");
+    assertThrows(ApiException.class, () -> save(approved, admin));
+    order(stored).put("status", "草稿");
+    when(db.rows(contains("JSON_SEARCH"), eq("o1"), eq("o1"), eq("o1"), eq("o1"), eq("o1"), eq("o1"), eq("o1")))
+        .thenReturn(List.of(Map.of("order_id", "o1")));
+    var linked = draft(); order(linked).put("taxDeclaration", true);
+    assertTrue(assertThrows(ApiException.class, () -> save(linked, admin)).getMessage().contains("国内审批"));
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
+  @Test void transferredTaxOrderIsCompletelyFrozenIncludingNotesAndArchiveOperations() throws Exception {
+    order(stored).put("taxDeclaration", true).put("status", "审批中");
+    var task = mapper.createObjectNode(); task.set("orderSnapshot", order(stored).deepCopy());
+    when(db.parse(task.path("orderSnapshot").toString())).thenReturn(task.path("orderSnapshot"));
+    when(db.rows("SELECT order_id,JSON_EXTRACT(payload,'$.orderSnapshot') AS order_snapshot FROM overseas_tax_transfers"))
+        .thenReturn(List.of(Map.of("order_id", "o1", "order_snapshot", task.path("orderSnapshot").toString())));
+    assertEquals("审批中", order(save(draft(), sales)).path("status").asText());
+    for (String change : List.of("note", "taxDeclaration", "paid", "status")) {
+      var next = draft();
+      if (change.equals("taxDeclaration")) order(next).put(change, false);
+      else if (change.equals("paid")) order(next).put(change, 10);
+      else order(next).put(change, change.equals("status") ? "已批准" : "修改备注");
+      assertTrue(assertThrows(ApiException.class, () -> save(next, admin)).getMessage().contains("已转交海外"), change);
+    }
+    assertThrows(ApiException.class, () -> service.deleteOrder("o1", admin));
+    assertFalse(BusinessService.canStopFinancially(db, order(stored)));
+    assertTrue(history.isEmpty());
+  }
+
+  @Test void restoreCannotForgeSubmittedTaxOrdersOrRollBackTransferredSnapshots() throws Exception {
+    order(stored).put("status", "草稿");
+    var forged = draft(); order(forged).put("taxDeclaration", true).put("status", "审批中");
+    var backup = mapper.createObjectNode().put("version", 1); backup.set("state", forged); backup.putArray("receipts");
+    assertThrows(ApiException.class, () -> service.restore(backup, admin));
+    order(stored).put("taxDeclaration", true).put("status", "审批中");
+    var task = mapper.createObjectNode(); task.set("orderSnapshot", order(stored).deepCopy());
+    when(db.parse(task.path("orderSnapshot").toString())).thenReturn(task.path("orderSnapshot"));
+    when(db.rows("SELECT order_id,JSON_EXTRACT(payload,'$.orderSnapshot') AS order_snapshot FROM overseas_tax_transfers"))
+        .thenReturn(List.of(Map.of("order_id", "o1", "order_snapshot", task.path("orderSnapshot").toString())));
+    var older = draft(); order(older).put("status", "草稿"); backup.set("state", older);
+    assertTrue(assertThrows(ApiException.class, () -> service.restore(backup, admin)).getMessage().contains("已转交海外"));
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
   @Test void directPaymentRowsAreReallocatedInUiOrderAndKeepEachRealMethodAndReceivedDate() {
     var second=order(stored).deepCopy().put("id","o2").put("total",80);
     ((ObjectNode)second.at("/items/0")).put("price",80);((ArrayNode)stored.path("orders")).add(second);

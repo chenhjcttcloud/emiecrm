@@ -1,0 +1,111 @@
+name: emiecrm-tax-http-e2e
+x-mysql: &mysql
+  image: mysql:8.4
+  environment:
+    MYSQL_ROOT_PASSWORD: fixture-tax-root-only
+    MYSQL_ROOT_HOST: '%'
+  command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+  tmpfs:
+    - /var/lib/mysql
+  healthcheck:
+    test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysql -h 127.0.0.1 -u root -e 'SELECT 1' >/dev/null 2>&1"]
+    interval: 2s
+    timeout: 3s
+    retries: 60
+  networks: [fixture]
+x-app-environment: &app-environment
+  CRM_TEST_MODE: '1'
+  CRM_REQUIRE_LOGIN: '1'
+  CRM_PASSWORD_LOGIN_ENABLED: '1'
+  CRM_DB_USER: root
+  CRM_DB_PASSWORD: fixture-tax-root-only
+  CRM_FEISHU_ENABLED: '1'
+  CRM_FEISHU_LONG_CONNECTION: '0'
+  CRM_FEISHU_TEST_BASE_URL: http://feishu-fixture:3000/open-apis
+  CRM_TAX_SYNC_KEY: fixture-tax-sync-key-longer-than-32-characters
+  CRM_JST_GATEWAY_URL: ''
+  CRM_JST_GATEWAY_TOKEN: ''
+  CRM_JST_ENV: production
+  CRM_JST_READ_ONLY: 'true'
+services:
+  domestic-mysql:
+    <<: *mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: fixture-tax-root-only
+      MYSQL_ROOT_HOST: '%'
+      MYSQL_DATABASE: emiecrm_domestic_tax_e2e_test
+  overseas-mysql:
+    <<: *mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: fixture-tax-root-only
+      MYSQL_ROOT_HOST: '%'
+      MYSQL_DATABASE: emiecrm_overseas_tax_e2e_test
+  feishu-fixture:
+    image: emiecrm-tax-e2e-runner:local
+    build:
+      context: ../..
+      dockerfile: tests/tax-transfer-e2e/Dockerfile
+    command: ["node", "feishu-fixture.mjs"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [fixture]
+  domestic-crm:
+    image: emiecrm-tax-e2e-domestic:local
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    environment:
+      <<: *app-environment
+      CRM_DB_HOST: domestic-mysql
+      CRM_DB_NAME: emiecrm_domestic_tax_e2e_test
+      CRM_FEISHU_APP_ID: fixture-domestic-app
+      CRM_FEISHU_APP_SECRET: fixture-domestic-secret
+      CRM_FEISHU_REDIRECT_URI: http://domestic-crm:5174/api/auth/feishu/callback
+      CRM_FEISHU_SALES_APPROVAL_CODE: domestic-sales-e2e
+      CRM_OVERSEAS_TAX_URL: http://overseas-crm:5174
+      CRM_TAX_SYNC_INTERVAL_MS: '1000'
+      CRM_TAX_SYNC_INITIAL_DELAY_MS: '100'
+    depends_on:
+      domestic-mysql: {condition: service_healthy}
+      feishu-fixture: {condition: service_healthy}
+    networks: [fixture]
+  overseas-crm:
+    image: emiecrm-tax-e2e-overseas:local
+    build:
+      context: ../../../emiecrm-overseas
+      dockerfile: Dockerfile
+    environment:
+      <<: *app-environment
+      CRM_DB_HOST: overseas-mysql
+      CRM_DB_NAME: emiecrm_overseas_tax_e2e_test
+      CRM_FEISHU_APP_ID: fixture-overseas-app
+      CRM_FEISHU_APP_SECRET: fixture-overseas-secret
+      CRM_FEISHU_REDIRECT_URI: http://overseas-crm:5174/api/auth/feishu/callback
+      CRM_FEISHU_SALES_APPROVAL_CODE: overseas-sales-e2e
+    depends_on:
+      overseas-mysql: {condition: service_healthy}
+      feishu-fixture: {condition: service_healthy}
+    networks: [fixture]
+  runner:
+    image: emiecrm-tax-e2e-runner:local
+    command: ["node", "runner.mjs"]
+    volumes:
+      - ./artifacts:/artifacts
+    depends_on:
+      domestic-crm: {condition: service_healthy}
+      overseas-crm: {condition: service_healthy}
+    networks: [fixture]
+  ui-proxy:
+    image: emiecrm-tax-e2e-runner:local
+    command: ["node", "ui-proxy.mjs"]
+    ports: ["127.0.0.1::5174"]
+    depends_on:
+      domestic-crm: {condition: service_healthy}
+    networks: [fixture, ui]
+networks:
+  fixture:
+    internal: true
+  ui: {}

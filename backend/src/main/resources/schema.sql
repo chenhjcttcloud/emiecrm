@@ -99,3 +99,11 @@ CREATE TABLE IF NOT EXISTS feishu_receipt_approvals(
   KEY feishu_receipt_poll(status,updated_at),
   UNIQUE KEY feishu_receipt_instance(instance_code)
 ) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS overseas_tax_transfers(
+  order_id VARCHAR(191) PRIMARY KEY,
+  status VARCHAR(32) NOT NULL,
+  payload LONGTEXT NOT NULL,
+  updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  KEY overseas_tax_transfer_poll(status,updated_at)
+) ENGINE=InnoDB;

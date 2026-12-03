@@ -49,6 +49,7 @@ public class JushuitanOrderMapper {
 
   private static ObjectNode build(ObjectMapper mapper, JsonNode order, JsonNode products,
       JsonNode input, String soId, boolean sandbox, boolean credit, boolean submitted) {
+    require(!BusinessService.isTaxDeclaration(order), "海外退税订单已分流海外，国内不能推送聚水潭");
     require(!order.path("customerId").asText().isBlank(), "请先在订单中确认客户关联并保存");
     if (submitted) {
       require(credit && JushuitanCreditPushPolicy.optedIn(order)

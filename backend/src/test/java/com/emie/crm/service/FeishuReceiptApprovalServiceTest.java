@@ -86,6 +86,12 @@ class FeishuReceiptApprovalServiceTest {
          "allocations":[{"orderId":"o1","amount":200},{"orderId":"o2","amount":100}]}
         """);
   }
+  @Test void taxOrderCannotCreateDomesticReceiptApprovalEvenIfStateIsTamperedApproved() throws Exception {
+    ((ObjectNode) state.path("orders").get(0)).put("taxDeclaration", true);
+    assertTrue(assertThrows(ApiException.class, () -> service.create(input(), submitter)).getMessage().contains("国内不能登记收款"));
+    verify(client, never()).create(anyString(), anyString(), anyString(), any());
+    verify(business, never()).applyApprovedReceipt(any());
+  }
 
   @ParameterizedTest @ValueSource(strings={"审批中","草稿","已取消"})
   void erpCreditReleaseDoesNotAuthorizeCashReceiptBeforeActualSalesApproval(String status) throws Exception {

@@ -150,6 +150,9 @@ public class FeishuSalesApprovalService {
 
   /** The order snapshot and durable queue entry commit together, before any external request. */
   public ObjectNode createAndSubmit(String orderId, JsonNode input, Actor actor) {
+    for (var candidate : input.path("data").path("orders"))
+      if (orderId.equals(candidate.path("id").asText()))
+        require(!BusinessService.isTaxDeclaration(candidate), "海外退税订单须转交海外审批，不能发起国内飞书审批");
     String openId = submissionOpenId(actor);
     var existing = load(orderId, false);
     if (reuseSubmission(existing, false)) {
@@ -272,6 +275,7 @@ public class FeishuSalesApprovalService {
   }
 
   public ObjectNode submit(String orderId, JsonNode input, Actor actor) {
+    require(!BusinessService.isTaxDeclaration(approvalOrder(db.state(false), orderId)), "海外退税订单须转交海外审批，不能发起国内飞书审批");
     String openId = submissionOpenId(actor);
     boolean retryOriginal = input.path("retryOriginal").booleanValue();
     var existing = load(orderId, false);
@@ -331,6 +335,7 @@ public class FeishuSalesApprovalService {
 
   private ObjectNode newSubmission(String openId, String approvalCode, JsonNode definition, JsonNode order, JsonNode products,
       JsonNode input, Actor actor) {
+    require(!BusinessService.isTaxDeclaration(order), "海外退税订单须转交海外审批，不能发起国内飞书审批");
     String orderId = order.path("id").asText();
     JsonNode approval = input;
     if ("预收款订单".equals(order.path("type").asText())) {
@@ -725,6 +730,7 @@ public class FeishuSalesApprovalService {
       } else if (!instanceCode.equals(current.path("instanceCode").asText())
           || !current.path("status").asText().equals("PENDING")) return current;
       var order = approvalOrder(state, orderId);
+      require(!BusinessService.isTaxDeclaration(order), "海外退税订单不能通过国内飞书审批变更状态");
       require(SUBMITTABLE.contains(order.path("status").asText()), "CRM 订单状态已变化，请核对后处理");
       boolean completed = COMPLETED.contains(result);
       if (result.equals("CANCELED") && current.hasNonNull("cancelRequestedBy")) {

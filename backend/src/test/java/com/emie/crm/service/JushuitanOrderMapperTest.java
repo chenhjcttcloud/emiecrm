@@ -18,6 +18,16 @@ class JushuitanOrderMapperTest {
     {"shopId":10402930,"warehouseId":10048859,"items":[{"skuId":"SKU-1"}],"recipient":{"name":"测试","phone":"00000000000",
      "province":"广东省","city":"深圳市","district":"南山区","address":"虚拟测试地址"}}
     """); }
+  @Test void taxOrdersCannotUseAnyDomesticErpUploadPath() throws Exception {
+    var tax = order().put("taxDeclaration", true);
+    assertTrue(assertThrows(ApiException.class, () -> JushuitanOrderMapper.build(m, tax, products(), input(), "CRM-tax", true))
+        .getMessage().contains("国内不能"));
+    assertThrows(ApiException.class, () -> JushuitanOrderMapper.buildCredit(m, tax, products(), input(), "CRM-tax", true));
+    tax.put("status", "审批中").put("paid", 0).putObject("approvalDraft").put("creditFulfillment", true);
+    assertThrows(ApiException.class, () -> JushuitanOrderMapper.buildSubmittedCredit(m, tax, products(), input(), "CRM-tax", true));
+    assertFalse(JushuitanCreditPushPolicy.ordinary(tax));
+    assertFalse(JushuitanCreditPushPolicy.optedIn(tax));
+  }
   @Test void requiresManualWarehouseAndRejectsSkuOverride() throws Exception {
     var missing=input();missing.remove("warehouseId");
     assertThrows(ApiException.class,()->JushuitanOrderMapper.build(m,order(),products(),missing,"CRM-id",true));

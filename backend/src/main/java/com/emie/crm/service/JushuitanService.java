@@ -272,6 +272,7 @@ public class JushuitanService {
       JsonNode order = null;
       for (var candidate : state.path("orders")) if (candidate.path("id").asText().equals(orderId)) order = candidate;
       require(order != null, "订单不存在");
+      require(!BusinessService.isTaxDeclaration(order), "海外退税订单已分流海外，国内不能推送聚水潭");
       require(!JushuitanDocumentService.isSettlement(order), "聚水潭补录结算单已在 ERP 发货，无需再次推送");
       require(db.rows(JushuitanDocumentService.SALES_BY_ORDER, sandbox ? "sandbox" : "production", orderId).isEmpty(),
           "该 CRM 订单已手工关联聚水潭销售单，请核对后再提交");

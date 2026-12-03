@@ -1,0 +1,9 @@
+.tax-declaration-option{display:flex;align-items:flex-start;gap:10px;padding:14px 16px;border:1px solid #d9e3ef;border-radius:10px;background:#f7faff}
+.tax-declaration-option input{width:16px;height:16px;min-height:0;margin-top:3px;accent-color:#4566db}
+.tax-declaration-option strong,.tax-declaration-option small{display:block}
+.tax-declaration-option small{margin-top:5px;color:#667085;line-height:1.65}
+.tax-transfer-status{display:inline-flex;flex-direction:column;align-items:flex-start;gap:5px}
+.tax-transfer-status small{color:#667085;white-space:normal}
+.tax-transfer-summary{padding:16px;border:1px solid #d9e3ef;border-radius:10px;background:#f7faff}
+.tax-transfer-summary h3{margin:0 0 12px}.tax-transfer-summary p{line-height:1.7;color:#667085}
+.tax-order-marker{display:block;margin-top:5px}

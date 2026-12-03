@@ -32,7 +32,7 @@ public class BusinessService {
       WHERE status IN ('QUEUED','SUBMITTING','UNKNOWN','PENDING')
          OR (status='APPROVED' AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.booked')),'false')<>'true')
       """;
-  private static final List<String> APPROVAL_FIELDS = List.of("status", "type", "owner", "customerId", "customer", "items", "total", "approvalRequestId", "approvalDraft", "paymentDetails");
+  private static final List<String> APPROVAL_FIELDS = List.of("status", "type", "owner", "customerId", "customer", "items", "total", "approvalRequestId", "approvalDraft", "paymentDetails", "taxDeclaration");
 
   public BusinessService(CrmRepository db, AssetService assets) {
     this.db = db;
@@ -124,6 +124,15 @@ public class BusinessService {
     }
     CustomerExternalLinks.validate(n.path("customers"));
     LegacyCustomerData.validate(n.path("customers"));
+    for (var order : n.path("orders")) {
+      require(!order.has("taxDeclaration") || order.path("taxDeclaration").isBoolean(), "海外退税订单标记须为布尔值");
+      for (String field : List.of("taxTransfer", "overseasTransfer", "taxSource", "sourceSystem", "sourceOrderId", "sourceOrderNumber", "sourceVersion", "overseasOrderId"))
+        require(!order.has(field), "不能在国内订单中伪造跨系统来源或转交状态");
+    }
+  }
+
+  static boolean isTaxDeclaration(JsonNode order) {
+    return order != null && order.path("taxDeclaration").isBoolean() && order.path("taxDeclaration").booleanValue();
   }
 
   private Map<String, JsonNode> index(JsonNode nodes) {
@@ -149,7 +158,8 @@ public class BusinessService {
     var customers = index(state.path("customers"));
     var currentNames = customersByName(state);
     for (var order : state.path("orders")) {
-      if (canceledOrder(order) || deletedOrder(order)) continue;
+      if (canceledOrder(order) || deletedOrder(order)
+          || (isTaxDeclaration(order) && !"草稿".equals(order.path("status").asText()))) continue;
       String id = order.path("customerId").asText();
       if (id.isBlank()) {
         var customer = names.get(order.path("customer").asText());
@@ -210,6 +220,7 @@ public class BusinessService {
   }
 
   private boolean coreChanged(JsonNode order, JsonNode prior) {
+    if (isTaxDeclaration(order) != isTaxDeclaration(prior)) return true;
     for (String key : List.of("total", "customerId", "type", "items", "paymentDetails"))
       if (!same(order.path(key), prior.path(key))) return true;
     return !OrderWarehouse.same(order, prior) || !JushuitanCreditPushPolicy.samePlan(order, prior);
@@ -512,6 +523,17 @@ public class BusinessService {
     return save(body, actor, false, orderId);
   }
 
+  /** The transfer service owns the transaction that also creates its durable overseas task. */
+  JsonNode saveForTaxTransfer(JsonNode body, Actor actor, String orderId) {
+    require(orderId != null && !orderId.isBlank(), "海外退税订单编号不能为空");
+    var orders = index(body.path("data").path("orders"));
+    var order = orders.get(orderId);
+    require(isTaxDeclaration(order) && "销售订单".equals(order.path("type").asText())
+        && "审批中".equals(order.path("status").asText()) && money(order.path("paid"), true).signum() == 0,
+        "仅未收款的海外退税订单可提交海外审批");
+    return save(body, actor, false, "", null, orderId);
+  }
+
   private JsonNode save(JsonNode body, Actor actor, boolean migration) {
     return save(body, actor, migration, "");
   }
@@ -521,6 +543,11 @@ public class BusinessService {
   }
 
   private JsonNode save(JsonNode body, Actor actor, boolean migration, String submittingOrderId, VerifiedReceipt verifiedReceipt) {
+    return save(body, actor, migration, submittingOrderId, verifiedReceipt, "");
+  }
+
+  private JsonNode save(JsonNode body, Actor actor, boolean migration, String submittingOrderId, VerifiedReceipt verifiedReceipt,
+                        String taxSubmittingOrderId) {
     actor.require("business.read");
     actor.require("business.write");
     JsonNode approvedReceipt = verifiedReceipt == null ? null : verifiedReceipt.batch();
@@ -564,6 +591,7 @@ public class BusinessService {
     normalizeOrders(next, old.isNull() ? next : old);
     var oldOrders = index(old.path("orders"));
     var nextOrders = index(next.path("orders"));
+    protectTaxTransfers(oldOrders, nextOrders, taxSubmittingOrderId, false);
     normalizePrepaymentPaymentDetails(oldOrders, nextOrders);
     JsonNode paymentBatch = approvedReceipt;
     if (approvedReceipt == null && hasPaymentDetails(body.path("receiptVerification"))) {
@@ -941,6 +969,7 @@ public class BusinessService {
           "备份缺少或修改了旧客户收款及核销流水，请使用最新备份");
     }
     var restoredOrders = index(next.path("orders"));
+    protectTaxTransfers(index(old.path("orders")), restoredOrders, "", true);
     restoredOrders.values().forEach(OrderWarehouse::validateDraft);
     restoredOrders.values().forEach(JushuitanCreditPushPolicy::validateDraft);
     for (var current : old.path("orders")) {
@@ -1151,10 +1180,12 @@ public class BusinessService {
   }
 
   static boolean canStopFinancially(CrmRepository db, JsonNode order) {
+    if (isTaxDeclaration(order) && !"草稿".equals(order.path("status").asText())) return false;
     try {
       if (new BigDecimal(order.path("paid").asText("0")).signum() != 0) return false;
     } catch (NumberFormatException failure) { return false; }
     String id = order.path("id").asText();
+    if (isTaxDeclaration(order) && !db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", id).isEmpty()) return false;
     return !hasActiveReceiptApproval(db, id) && !hasJushuitanOrderLink(db, id) && db.rows(
         "SELECT id FROM receipts WHERE JSON_UNQUOTE(JSON_EXTRACT(payload,'$.order'))=? LIMIT 1", id).isEmpty();
   }
@@ -1258,8 +1289,61 @@ public class BusinessService {
   private static boolean canceledOrder(JsonNode order) { return order != null && CANCELED_ORDER.equals(order.path("status").asText()); }
   private static boolean deletedOrder(JsonNode order) { return order != null && order.hasNonNull("deletedAt"); }
 
+  private void protectTaxTransfers(Map<String, JsonNode> before, Map<String, JsonNode> after,
+                                   String submittingOrderId, boolean restoring) {
+    var submitted = new HashSet<String>();
+    for (var row : db.rows("SELECT order_id,JSON_EXTRACT(payload,'$.orderSnapshot') AS order_snapshot FROM overseas_tax_transfers")) {
+      String id = row.get("order_id").toString();
+      submitted.add(id);
+      var prior = before.get(id); var next = after.get(id);
+      require(row.get("order_snapshot") != null, "海外退税订单转交快照缺失，请联系管理员");
+      var snapshot = db.parse(row.get("order_snapshot").toString());
+      require(isTaxDeclaration(prior) && next != null && sameRecord(prior, next) && sameRecord(next, snapshot),
+          "已转交海外的海外退税订单不能修改、取消、删除或通过恢复备份回退");
+    }
+    for (var entry : after.entrySet()) {
+      var next = entry.getValue();
+      if (!isTaxDeclaration(next)) continue;
+      String id = entry.getKey();
+      require("销售订单".equals(next.path("type").asText()) && next.path("source").asText().isBlank()
+          && money(next.path("paid"), true).signum() == 0,
+          "海外退税订单仅支持未收款、未归档的普通销售订单，国内不能收款");
+      require(!hasDomesticExecution(id), "已有国内审批、收款或聚水潭记录的订单不能转为海外退税订单");
+      if (submitted.contains(id)) {
+        require("审批中".equals(next.path("status").asText()), "海外退税订单审批进度请在海外转交记录中查看");
+        continue;
+      }
+      var prior = before.get(id);
+      if (canceledOrder(next) || deletedOrder(next)) {
+        require(prior != null && canceledOrder(prior) && sameRecord(prior, next), "海外退税订单草稿请通过删除操作归档");
+        continue;
+      }
+      require(prior == null || ("草稿".equals(prior.path("status").asText())
+          && !prior.hasNonNull("deletedAt") && money(prior.path("paid"), true).signum() == 0),
+          "仅未提交的销售草稿可改为海外退税订单");
+      boolean trustedSubmission = !restoring && id.equals(submittingOrderId);
+      require(trustedSubmission ? "审批中".equals(next.path("status").asText()) : "草稿".equals(next.path("status").asText()),
+          "海外退税订单须通过转交海外入口提交，不能在国内审批或直接修改状态");
+    }
+  }
+
+  private boolean hasDomesticExecution(String id) {
+    return !db.rows("""
+        SELECT order_id FROM feishu_order_approvals WHERE order_id=?
+        UNION ALL SELECT order_id FROM jst_shipments WHERE order_id=?
+        UNION ALL SELECT order_id FROM jst_credit_pushes WHERE order_id=?
+        UNION ALL SELECT order_id FROM jst_document_sales WHERE order_id=?
+        UNION ALL SELECT order_id FROM jst_document_purchases WHERE order_id=?
+        UNION ALL SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.order')) AS order_id FROM receipts
+          WHERE JSON_UNQUOTE(JSON_EXTRACT(payload,'$.order'))=?
+        UNION ALL SELECT id AS order_id FROM feishu_receipt_approvals
+          WHERE JSON_SEARCH(JSON_EXTRACT(payload,'$.allocations'), 'one', ?, NULL, '$[*].orderId') IS NOT NULL
+        LIMIT 1
+        """, id, id, id, id, id, id, id).isEmpty();
+  }
+
   private boolean requiresFeishu(JsonNode order) {
-    return order != null && APPROVAL_TYPES.contains(order.path("type").asText());
+    return order != null && !isTaxDeclaration(order) && APPROVAL_TYPES.contains(order.path("type").asText());
   }
 
   private boolean onlyLegacyCustomerAssociationChanged(JsonNode next, JsonNode prior) {
@@ -1291,7 +1375,8 @@ public class BusinessService {
       require(previous != null && next != null, "有飞书审批历史的订单不能移除");
       if (!Set.of("QUEUED", "SUBMITTING", "UNKNOWN", "PENDING", "APPROVED").contains(row.get("status").toString())) continue;
       for (String field : APPROVAL_FIELDS)
-        require(same(previous.path(field), next.path(field)), "有飞书审批记录的订单不能修改审批状态及提交内容");
+        require(field.equals("taxDeclaration") ? isTaxDeclaration(previous) == isTaxDeclaration(next)
+            : same(previous.path(field), next.path(field)), "有飞书审批记录的订单不能修改审批状态及提交内容");
       if (!"APPROVED".equals(row.get("status").toString()) && "预收款订单".equals(previous.path("type").asText()))
         require(same(previous.path("method"), next.path("method")), "预收款审批尚未完成，不能修改已提交的收款方式");
     }

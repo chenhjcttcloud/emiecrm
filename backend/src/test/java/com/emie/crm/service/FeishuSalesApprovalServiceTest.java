@@ -65,6 +65,18 @@ class FeishuSalesApprovalServiceTest {
     assertEquals(2, state.path("revision").asInt());
     verify(db).state(state);
   }
+  @Test void taxOrderCannotCreateOrReuseDomesticFeishuApproval() {
+    ((ObjectNode) state.path("orders").get(0)).put("taxDeclaration", true);
+    var body = mapper.createObjectNode(); body.set("data", state.deepCopy());
+    assertTrue(assertThrows(ApiException.class, () -> service.createAndSubmit("o1", body, writer))
+        .getMessage().contains("转交海外"));
+    assertTrue(assertThrows(ApiException.class, () -> service.submit("o1", mapper.createObjectNode(), writer))
+        .getMessage().contains("转交海外"));
+    when(client.instance("instance")).thenReturn(instance("APPROVED"));
+    assertThrows(ApiException.class, () -> service.sync("o1", reader));
+    verify(client, never()).create(anyString(), anyString(), anyString(), any());
+    verify(db, never()).state(any(JsonNode.class));
+  }
   @Test void approvedCreditOrderKeepsItsRealPaidAmountAndEnqueuesOnlyOnce() throws Exception {
     var fixture = new JushuitanCreditPushPolicyTest();
     var order = fixture.order().put("status", "审批中");

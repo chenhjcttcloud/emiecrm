@@ -367,6 +367,7 @@ public class JushuitanDocumentService {
 
   private JsonNode requireMutableSalesOrder(String orderId, boolean lock) {
     var order = requireSalesOrder(orderId, lock);
+    require(!BusinessService.isTaxDeclaration(order), "海外退税订单已分流海外，国内不能修改聚水潭单据关联");
     require(!"已取消".equals(order.path("status").asText()) && !order.hasNonNull("deletedAt"),
         "已取消或删除的订单不能修改聚水潭单据关联");
     return order;

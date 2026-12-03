@@ -349,4 +349,27 @@ class FeishuApprovalClientTest {
     });
     return result.join();
   }
+
+  @Test void testEndpointRequiresBothTestModeAndADisposableDatabase() {
+    var client = client("sales-code", "prepayment-code");
+    assertEquals("https://open.feishu.cn/open-apis", org.springframework.test.util.ReflectionTestUtils.getField(client, "apiBase"));
+    client.configureTestBase("", "0", "business");
+    assertEquals("https://open.feishu.cn/open-apis", org.springframework.test.util.ReflectionTestUtils.getField(client, "apiBase"));
+    for (String[] rejected : new String[][]{{"0", "fixture_test"}, {"1", "emiecrm"}, {"1", "emiecrm_overseas"}, {"1", ""}})
+      assertThrows(IllegalArgumentException.class, () -> client.configureTestBase("http://feishu-fixture:3000/open-apis", rejected[0], rejected[1]));
+    client.configureTestBase("http://feishu-fixture:3000/open-apis/", "1", "fixture_test");
+    assertEquals("http://feishu-fixture:3000/open-apis", org.springframework.test.util.ReflectionTestUtils.getField(client, "apiBase"));
+  }
+
+  @Test void testEndpointRejectsPublicHostsCredentialsAndUnexpectedPaths() {
+    for (String address : new String[]{"https://open.feishu.cn/open-apis", "http://example.com/open-apis",
+        "http://feishu-fixture.example.com/open-apis", "http://feishu-fixture:3000/other",
+        "http://user:secret@feishu-fixture:3000/open-apis", "http://feishu-fixture:3000/open-apis?q=1",
+        "http://feishu-fixture:3000/open-apis#fragment", "not a URI"}) {
+      var client = client("sales-code", "prepayment-code");
+      assertThrows(IllegalArgumentException.class, () -> client.configureTestBase(address, "1", "fixture_test"));
+    }
+    for (String host : new String[]{"localhost", "127.0.0.1", "feishu-fixture"})
+      assertDoesNotThrow(() -> client("sales-code", "prepayment-code").configureTestBase("http://" + host + ":3000/open-apis", "1", "fixture_test"));
+  }
 }

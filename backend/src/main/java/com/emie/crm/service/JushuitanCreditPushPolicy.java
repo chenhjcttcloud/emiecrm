@@ -32,6 +32,7 @@ final class JushuitanCreditPushPolicy {
 
   static boolean ordinary(JsonNode order) {
     return order != null && "销售订单".equals(order.path("type").asText())
+        && !BusinessService.isTaxDeclaration(order)
         && !order.hasNonNull("deletedAt") && !JushuitanDocumentService.isSettlement(order);
   }
 

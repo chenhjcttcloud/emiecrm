@@ -1,3 +1,5 @@
+import {isTaxDeclarationOrder} from './taxTransferModel.js';
+
 export const approvalLabels = {
   QUEUED: '飞书审批待发起', SUBMITTING: '飞书审批提交中', PENDING: '飞书审批中',
   APPROVED: '飞书审批已通过', REJECTED: '飞书审批已驳回', CANCELED: '飞书审批已撤回',
@@ -5,10 +7,10 @@ export const approvalLabels = {
 };
 
 export const isSalesApprovalOrder = order => order?.source !== 'jushuitan-settlement' && ['销售订单', '海外提货单'].includes(order?.type);
-export const isCreditSalesOrder = order => order?.source !== 'jushuitan-settlement' && order?.type === '销售订单';
+export const isCreditSalesOrder = order => order?.source !== 'jushuitan-settlement' && order?.type === '销售订单' && !isTaxDeclarationOrder(order);
 export const isSettlementApprovalOrder = order => order?.source === 'jushuitan-settlement' && order?.type === '销售订单';
 export const isLegacyApprovedSettlement = (order, record) => isSettlementApprovalOrder(order) && order.status === '已批准' && !record;
-export const isApprovalOrder = order => isSalesApprovalOrder(order) || isSettlementApprovalOrder(order) || (order?.source !== 'jushuitan-settlement' && order?.type === '预收款订单');
+export const isApprovalOrder = order => !isTaxDeclarationOrder(order) && (isSalesApprovalOrder(order) || isSettlementApprovalOrder(order) || (order?.source !== 'jushuitan-settlement' && order?.type === '预收款订单'));
 export const approvalLocksOrder = record => ['QUEUED', 'SUBMITTING', 'PENDING', 'UNKNOWN', 'APPROVED'].includes(record?.status);
 export const completedApproval = record => ['APPROVED', 'REJECTED', 'CANCELED', 'DELETED'].includes(record?.status);
 
@@ -59,7 +61,7 @@ export function canCancelOrder(order, record, shipment) {
 }
 
 export function canDeleteOrder(order, record, shipment) {
-  if (!isSalesApprovalOrder(order) || order.deletedAt || shipment || record?.creditPush || moneyCents(order.paid ?? 0) !== 0) return false;
+  if (isTaxDeclarationOrder(order) || !isSalesApprovalOrder(order) || order.deletedAt || shipment || record?.creditPush || moneyCents(order.paid ?? 0) !== 0) return false;
   return record ? record.canDelete === true : ['草稿', '已取消'].includes(order.status);
 }
 

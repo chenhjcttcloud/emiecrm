@@ -1,0 +1,61 @@
+# Compose override for a separately authorized, bounded real-Feishu check.
+# Supply credentials through a task-specific private --env-file outside the repo.
+name: emiecrm-tax-live-e2e
+services:
+  domestic-mysql:
+    environment:
+      MYSQL_DATABASE: emiecrm_domestic_tax_live_test
+  overseas-mysql:
+    environment:
+      MYSQL_DATABASE: emiecrm_overseas_tax_live_test
+  domestic-crm:
+    ports: !reset []
+    environment:
+      CRM_TEST_MODE: '1'
+      CRM_DB_HOST: domestic-mysql
+      CRM_DB_NAME: emiecrm_domestic_tax_live_test
+      CRM_FEISHU_ENABLED: '0'
+      CRM_FEISHU_APP_ID: fixture-domestic-live-app
+      CRM_FEISHU_APP_SECRET: ''
+      CRM_FEISHU_SALES_APPROVAL_CODE: ''
+      CRM_FEISHU_PREPAYMENT_APPROVAL_CODE: ''
+      CRM_FEISHU_RECEIPT_APPROVAL_CODE: ''
+      CRM_FEISHU_TEST_BASE_URL: ''
+      CRM_FEISHU_LONG_CONNECTION: '0'
+      CRM_OVERSEAS_TAX_URL: http://overseas-crm:5174
+      CRM_JST_GATEWAY_URL: ''
+      CRM_JST_GATEWAY_TOKEN: ''
+      CRM_JST_READ_ONLY: 'true'
+      CRM_JST_CREDIT_ACCOUNTING_MODE: UNCONFIGURED
+    depends_on: !override
+      domestic-mysql: {condition: service_healthy}
+  overseas-crm:
+    environment:
+      CRM_TEST_MODE: '1'
+      CRM_DB_HOST: overseas-mysql
+      CRM_DB_NAME: emiecrm_overseas_tax_live_test
+      CRM_FEISHU_ENABLED: '1'
+      CRM_FEISHU_APP_ID: ${TAX_LIVE_OVERSEAS_FEISHU_APP_ID:?Set in the private task env-file}
+      CRM_FEISHU_APP_SECRET: ${TAX_LIVE_OVERSEAS_FEISHU_APP_SECRET:?Set in the private task env-file}
+      CRM_FEISHU_SALES_APPROVAL_CODE: ${TAX_LIVE_OVERSEAS_SALES_APPROVAL_CODE:?Set in the private task env-file}
+      CRM_FEISHU_PREPAYMENT_APPROVAL_CODE: ''
+      CRM_FEISHU_RECEIPT_APPROVAL_CODE: ''
+      CRM_FEISHU_TEST_BASE_URL: ''
+      CRM_FEISHU_LONG_CONNECTION: '0'
+      CRM_JST_GATEWAY_URL: ''
+      CRM_JST_GATEWAY_TOKEN: ''
+      CRM_JST_READ_ONLY: 'true'
+    depends_on: !override
+      overseas-mysql: {condition: service_healthy}
+  feishu-fixture:
+    profiles: [fixture-only]
+  runner:
+    profiles: [manual-live-runner]
+    command: ["node", "-e", "throw new Error('Live mode requires an explicit bounded runner command; the simulated-platform runner is disabled.')"]
+    volumes: !override
+      - ./artifacts/live:/artifacts
+  ui-proxy:
+    profiles: [manual-live-ui]
+networks:
+  fixture:
+    internal: false
