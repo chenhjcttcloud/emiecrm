@@ -10,7 +10,7 @@ export const isSalesApprovalOrder = order => order?.source !== 'jushuitan-settle
 export const isCreditSalesOrder = order => order?.source !== 'jushuitan-settlement' && order?.type === '销售订单' && !isTaxDeclarationOrder(order);
 export const isSettlementApprovalOrder = order => order?.source === 'jushuitan-settlement' && order?.type === '销售订单';
 export const isLegacyApprovedSettlement = (order, record) => isSettlementApprovalOrder(order) && order.status === '已批准' && !record;
-export const isApprovalOrder = order => !isTaxDeclarationOrder(order) && (isSalesApprovalOrder(order) || isSettlementApprovalOrder(order) || (order?.source !== 'jushuitan-settlement' && order?.type === '预收款订单'));
+export const isApprovalOrder = order => isSalesApprovalOrder(order) || isSettlementApprovalOrder(order) || (order?.source !== 'jushuitan-settlement' && order?.type === '预收款订单');
 export const approvalLocksOrder = record => ['QUEUED', 'SUBMITTING', 'PENDING', 'UNKNOWN', 'APPROVED'].includes(record?.status);
 export const completedApproval = record => ['APPROVED', 'REJECTED', 'CANCELED', 'DELETED'].includes(record?.status);
 
@@ -76,7 +76,7 @@ export function orderExecutionView(order, shipment) {
   const totalCents = moneyCents(total), paidCents = moneyCents(paid);
   return {total, paid, effective: Boolean(effective), executionItems: Array.isArray(effective?.items),
     items: Array.isArray(effective?.items) ? effective.items : Array.isArray(order.items) ? order.items : [],
-    unpaid: order.status === '已取消' && !creditExecuted ? 0 : totalCents === null || paidCents === null ? null : Math.max(0, totalCents - paidCents) / 100};
+    unpaid: isTaxDeclarationOrder(order) || order.status === '已取消' && !creditExecuted ? 0 : totalCents === null || paidCents === null ? null : Math.max(0, totalCents - paidCents) / 100};
 }
 
 export function approvalInstanceUrl(instanceCode) {

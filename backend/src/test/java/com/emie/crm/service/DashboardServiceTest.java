@@ -95,6 +95,19 @@ class DashboardServiceTest {
     assertEquals(0, new BigDecimal(expected).compareTo(new BigDecimal(actual.asText())), actual.toString());
   }
 
+  @Test void domesticallyApprovedTaxOrdersDoNotDuplicateOverseasSalesOrDomesticReceivables() {
+    order("ordinary", "2026-11-02", "100", "25");
+    order("tax-approved", "2026-11-03", "9999", "0").put("taxDeclaration", true);
+    order("tax-pending", "2026-11-04", "8888", "0").put("taxDeclaration", true).put("status", "审批中");
+    var result = sales();
+    assertEquals(1, result.path("summary").path("orderCount").asInt());
+    money("100", result.path("summary").path("orderAmount"));
+    money("25", result.path("summary").path("settledAmount"));
+    money("75", result.path("summary").path("outstandingAmount"));
+    assertEquals("ordinary", result.path("orders").get(0).path("id").asText());
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
   @Test void unapprovedFulfillmentIsVisibleSeparatelyWithoutInflatingApprovedSalesOrCash() {
     order("approved", "2026-11-02", "50", "0");
     order("rejected", "2026-11-03", "12200", "0").put("status","草稿");

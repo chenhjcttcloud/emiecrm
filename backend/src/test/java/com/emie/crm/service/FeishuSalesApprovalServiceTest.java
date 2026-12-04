@@ -65,17 +65,139 @@ class FeishuSalesApprovalServiceTest {
     assertEquals(2, state.path("revision").asInt());
     verify(db).state(state);
   }
-  @Test void taxOrderCannotCreateOrReuseDomesticFeishuApproval() {
+  @Test void legacyTransferredTaxOrderCannotCreateOrReuseDomesticFeishuApproval() {
     ((ObjectNode) state.path("orders").get(0)).put("taxDeclaration", true);
+    when(db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", "o1"))
+        .thenReturn(List.of(Map.of("order_id", "o1")));
     var body = mapper.createObjectNode(); body.set("data", state.deepCopy());
     assertTrue(assertThrows(ApiException.class, () -> service.createAndSubmit("o1", body, writer))
-        .getMessage().contains("转交海外"));
+        .getMessage().contains("已转交海外"));
     assertTrue(assertThrows(ApiException.class, () -> service.submit("o1", mapper.createObjectNode(), writer))
-        .getMessage().contains("转交海外"));
-    when(client.instance("instance")).thenReturn(instance("APPROVED"));
-    assertThrows(ApiException.class, () -> service.sync("o1", reader));
+        .getMessage().contains("已转交海外"));
     verify(client, never()).create(anyString(), anyString(), anyString(), any());
     verify(db, never()).state(any(JsonNode.class));
+  }
+
+  @Test void taxSubmissionUsesNativeDomesticApprovalAndFreezesOriginalInitiatorWithoutQueuingErpOrTransfer() throws Exception {
+    record = null;
+    var transfer = mock(OverseasTaxTransferService.class);
+    service = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, null, transfer);
+    ((ObjectNode) state.path("orders").get(0)).put("taxDeclaration", true);
+    when(client.definition("template")).thenReturn(FeishuApprovalFixtures.definition());
+    when(business.saveForFeishuApproval(any(), eq(writer), eq("o1"))).thenAnswer(call -> {
+      state = ((JsonNode) call.getArgument(0)).path("data").deepCopy(); return state;
+    });
+    var input = mapper.createObjectNode(); input.set("data", state.deepCopy());
+    assertEquals("QUEUED", service.createAndSubmit("o1", input, writer).path("approval").path("status").asText());
+    assertEquals("sales", record.path("submittedBy").asText());
+    assertEquals("ou_actor", record.path("openId").asText());
+    assertTrue(record.path("orderSnapshot").path("taxDeclaration").asBoolean());
+    verify(transfer).validateSubmission(eq(state), eq(state.path("orders").get(0)), eq("sales"));
+    verify(transfer, never()).enqueueApproved(any(), any(), any());
+    verify(jdbc, never()).update(startsWith("INSERT INTO jst_credit_pushes"), any(Object[].class));
+    verify(executor).execute(any(Runnable.class));
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false, true})
+  void taxNativeSubmissionPersistsVerifiedRecipientAndDiscountsBeforeTakingItsSnapshotAndCanReplay(boolean savedDraft) throws Exception {
+    record = null;
+    var transfer = mock(OverseasTaxTransferService.class);
+    service = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, null, transfer);
+    var source = (ObjectNode) state.path("orders").get(0);
+    source.put("taxDeclaration", true).put("status", savedDraft ? "草稿" : "审批中");
+    source.withObject("approvalDraft").put("recipientName", "旧收货人").put("recipientPhone", "旧电话")
+        .put("recipientAddress", "旧地址").put("creditFulfillment", false);
+    var definition = FeishuApprovalFixtures.definition();
+    ((com.fasterxml.jackson.databind.node.ArrayNode) definition.at("/form/5/children")).addObject()
+        .put("name", "折扣").put("type", "number").put("id", "discount").put("required", true);
+    var fields = definition.withArray("form");
+    fields.addObject().put("name", "收货人").put("type", "input").put("id", "recipientName").put("required", true);
+    fields.addObject().put("name", "收货电话").put("type", "input").put("id", "recipientPhone").put("required", true);
+    fields.addObject().put("name", "收货地址").put("type", "textarea").put("id", "recipientAddress").put("required", true);
+    when(client.definition("template")).thenReturn(definition);
+    when(client.create(eq("template"), eq("ou_actor"), anyString(), any())).thenReturn("instance");
+    when(business.saveForFeishuApproval(any(), eq(writer), eq("o1"))).thenAnswer(call -> {
+      state = ((JsonNode) call.getArgument(0)).path("data").deepCopy(); return state;
+    });
+    var details = mapper.createObjectNode().put("recipientName", " 新收货人 ").put("recipientPhone", " 13800138000 ")
+        .put("recipientAddress", " 新收货地址 ").put("creditFulfillment", true).put("shopId", "untrusted-shop");
+    details.putArray("discounts").add("2.500000");
+    details.putObject("shipment").put("status", "已发货");
+    doAnswer(call -> {
+      assertSame(state, call.getArgument(0));
+      assertSame(state.path("orders").get(0), call.getArgument(1));
+      assertEquals("新收货人", state.at("/orders/0/approvalDraft/recipientName").asText());
+      assertEquals(2.5, state.at("/orders/0/items/0/approvalDiscount").asDouble());
+      return null;
+    }).when(transfer).validateSubmission(any(), any(), eq("sales"));
+    var body = mapper.createObjectNode(); body.set("data", state.deepCopy()); body.set("approval", details.deepCopy());
+    var original = body.deepCopy();
+    if (savedDraft) assertEquals("PENDING", service.submit("o1", details, writer).path("status").asText());
+    else assertEquals("QUEUED", service.createAndSubmit("o1", body, writer).at("/approval/status").asText());
+    var order = state.path("orders").get(0);
+    assertEquals("13800138000", order.at("/approvalDraft/recipientPhone").asText());
+    assertEquals("新收货地址", order.at("/approvalDraft/recipientAddress").asText());
+    assertEquals(2.5, order.at("/approvalDraft/discounts/0").asDouble());
+    assertEquals(2.5, order.at("/items/0/approvalDiscount").asDouble());
+    assertEquals(2, order.at("/items/0/qty").asInt()); assertEquals(12, order.at("/items/0/price").asInt());
+    assertEquals(24, order.path("total").asInt()); assertEquals(0, order.path("paid").asInt());
+    assertFalse(order.at("/approvalDraft/creditFulfillment").asBoolean());
+    assertFalse(order.path("approvalDraft").has("shopId")); assertFalse(order.has("shipment"));
+    assertEquals(mapper.readTree(order.toString()), record.path("orderSnapshot"));
+    assertEquals(original, body);
+    var sequence = inOrder(transfer, db);
+    sequence.verify(transfer).validateSubmission(eq(state), eq(order), eq("sales"));
+    sequence.verify(db).state(state);
+    if (savedDraft) assertEquals("PENDING", service.submit("o1", details, writer).path("status").asText());
+    else assertEquals("QUEUED", service.createAndSubmit("o1", original, writer).at("/approval/status").asText());
+    verify(transfer, times(1)).validateSubmission(any(), any(), anyString());
+    verify(transfer, never()).enqueueApproved(any(), any(), any());
+    verify(client, times(savedDraft ? 1 : 0)).create(anyString(), anyString(), anyString(), any());
+    verify(client, times(1)).definition("template");
+  }
+
+  @Test void anApprovedTaxTransferCanReplayItsOriginalDomesticRequestWithoutStartingAnotherApproval() {
+    var order = (ObjectNode) state.path("orders").get(0); order.put("taxDeclaration", true).put("status", "已批准");
+    record.put("status", "APPROVED"); record.set("orderSnapshot", order.deepCopy());
+    when(db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", "o1"))
+        .thenReturn(List.of(Map.of("order_id", "o1")));
+    var body = mapper.createObjectNode(); body.set("data", state.deepCopy());
+    assertEquals("APPROVED", service.createAndSubmit("o1", body, writer).at("/approval/status").asText());
+    assertEquals("APPROVED", service.submit("o1", mapper.createObjectNode(), writer).path("status").asText());
+    verifyNoInteractions(business, executor, jdbc);
+    verify(client, never()).create(anyString(), anyString(), anyString(), any());
+    verify(client, never()).definition(anyString());
+  }
+
+  @Test void onlyActualDomesticApprovalQueuesTaxTransferOnceAfterApprovalPersistenceAndNeverQueuesErp() {
+    var transfer = mock(OverseasTaxTransferService.class);
+    service = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, null, transfer);
+    var order = (ObjectNode) state.path("orders").get(0); order.put("taxDeclaration", true);
+    record.put("submittedBy", "sales"); record.set("orderSnapshot", order.deepCopy());
+    when(client.instance("instance")).thenReturn(instance("APPROVED"));
+    assertEquals("APPROVED", service.sync("o1", reader).path("status").asText());
+    assertEquals("已批准", order.path("status").asText()); assertEquals(0, order.path("paid").asInt());
+    assertEquals("APPROVED", service.sync("o1", reader).path("status").asText());
+    var sequence = inOrder(jdbc, transfer);
+    sequence.verify(jdbc).update(startsWith("INSERT INTO feishu_order_approvals"), eq("o1"), eq("APPROVED"), eq("instance"), anyString());
+    sequence.verify(transfer).enqueueApproved(eq(state), eq(order), argThat(approval -> "sales".equals(approval.path("submittedBy").asText())
+        && "APPROVED".equals(approval.path("status").asText())));
+    verify(transfer, times(1)).enqueueApproved(any(), any(), any());
+    verify(jdbc, never()).update(startsWith("INSERT INTO jst_credit_pushes"), any(Object[].class));
+    verify(db, never()).receipt(any());
+    verify(client, never()).create(anyString(), anyString(), anyString(), any());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"PENDING", "REJECTED", "CANCELED"})
+  void taxOrdersNeverTransferBeforeDomesticApprovalAndTerminalRejectionReturnsADraft(String result) {
+    var transfer = mock(OverseasTaxTransferService.class);
+    service = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, null, transfer);
+    ((ObjectNode) state.path("orders").get(0)).put("taxDeclaration", true);
+    when(client.instance("instance")).thenReturn(instance(result));
+    assertEquals(result, service.sync("o1", reader).path("status").asText());
+    assertEquals(result.equals("PENDING") ? "审批中" : "草稿", state.at("/orders/0/status").asText());
+    verifyNoInteractions(transfer);
+    verify(jdbc, never()).update(startsWith("INSERT INTO jst_credit_pushes"), any(Object[].class));
   }
   @Test void approvedCreditOrderKeepsItsRealPaidAmountAndEnqueuesOnlyOnce() throws Exception {
     var fixture = new JushuitanCreditPushPolicyTest();

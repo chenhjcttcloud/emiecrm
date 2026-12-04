@@ -77,7 +77,8 @@ export default function OrderDetails({order, customer, products, approvals, ship
       </div>
       <div className="modal-body">
         <div className="order-detail-heading"><strong>{orderNumber(order)}</strong>
-          {taxOrder ? <TaxTransferStatus order={order} transfer={taxTransfer} Badge={Badge}/> : <ApprovalStatus order={order} record={approvals.records[order.id]} config={approvals.config} error={approvals.error} Badge={Badge}/>}
+          {(!taxOrder || record || !taxTransfer) && <ApprovalStatus order={order} record={record} config={approvals.config} error={approvals.error} Badge={Badge}/>}
+          {taxOrder && <TaxTransferStatus order={order} transfer={taxTransfer} Badge={Badge}/>}
         </div>
         {canceled && <p className="order-detail-source">{creditPush?.oId ? 'CRM订单已取消，聚水潭原单及真实应收须单独核对。' : '订单已取消，不再计入待回款金额。'}</p>}
         <dl className="order-detail-fields">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{display(value)}</dd></div>)}</dl>
@@ -132,7 +133,7 @@ export default function OrderDetails({order, customer, products, approvals, ship
           {order.attachments.map((image, index) => <BusinessImage key={`${image.url}-${index}`} link src={image.url}
             alt={image.name || `订单图片 ${index + 1}`} title={image.name} loading="lazy"/>)}
         </div></section>}
-        <ApprovalFlow order={order} approvals={approvals} api={api} Badge={Badge}/>
+        {(!taxOrder || record || !taxTransfer) && <ApprovalFlow order={order} approvals={approvals} api={api} Badge={Badge}/>}
         {problem && <p className="system-error" role="alert">{problem}</p>}
         {submitError && <p className="system-error" role="alert">{submitError}</p>}
         <section><OrderChangeLog key={order.id} orderId={order.id} orderNumber={orderNumber(order)} api={api}/></section>

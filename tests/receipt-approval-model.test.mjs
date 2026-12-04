@@ -14,6 +14,16 @@ test('receipt allocations conserve cents and never mutate orders before approval
   assert.deepEqual(data,before);assert.deepEqual(request.allocations,[{orderId:'o1',amount:20.01},{orderId:'o2',amount:9.99}]);
   assert.equal(request.amount,30);assert.equal(request.revision,5);assert.equal(request.requestId,'stable-request');
 });
+
+test('tax orders cannot be allocated domestic cash or credit even through stale or direct-booking form data',()=>{
+ const source=input();source.db.orders=structuredClone(orders);source.selected[0].taxDeclaration=true;
+ const before=structuredClone(source);
+ assert.ok(!receiptPaymentMethods(['银行转账'],source.selected).includes('预收款核销'));
+ assert.throws(()=>buildReceiptApprovalRequest(source),/海外 CRM/);
+ assert.throws(()=>buildReceiptApprovalRequest({...source,method:'预收款核销'}),/海外 CRM/);
+ assert.throws(()=>buildDirectReceiptChange({...source,config:{enabled:false,required:false}}),/海外 CRM/);
+ assert.deepEqual(source,before,'Rejected proposals never mutate ordinary orders or allocations');
+});
 test('receipt allocations always submit internal IDs when settlement orders have business numbers',()=>{
   const data=input();
   data.selected[0]={...data.selected[0],source:'jushuitan-settlement',orderNumber:'2026-11-00000001'};

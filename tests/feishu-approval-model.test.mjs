@@ -6,6 +6,16 @@ import {activeBusinessOrders, approvalDetails, approvalDiscount, approvalDraftVa
 const order = {id: '2026-11-00000001', type: '销售订单', status: '审批中'};
 const configured = {required: true, salesEnabled: true, salesCanSubmit: true};
 
+test('tax execution views preserve sale details without exposing domestic receivables', () => {
+  const tax = {...order, status: '已批准', taxDeclaration: true, total: 100, paid: 0, items: [{product: 'p1', qty: 1, price: 100}]};
+  assert.equal(orderExecutionView(tax, null).unpaid, 0);
+  assert.equal(orderExecutionView(tax, {effectiveOrder: {total: 900, paid: 0}}).unpaid, 0);
+  assert.deepEqual(orderExecutionView(tax, null).items, tax.items);
+  assert.equal(orderExecutionView({...tax,paid:5}, null).paid,5);
+  assert.equal(orderExecutionView(tax, null).total,100);
+  assert.equal(orderExecutionView({...tax, taxDeclaration: false}, null).unpaid, 100);
+});
+
 test('ordinary order types require Feishu even when the obsolete opt-out is supplied', () => {
   for (const type of ['销售订单','海外提货单','预收款订单']) {
     const ordinary = {...order,type};

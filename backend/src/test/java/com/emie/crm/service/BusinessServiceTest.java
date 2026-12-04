@@ -91,13 +91,12 @@ class BusinessServiceTest {
     verify(db, never()).state(any(JsonNode.class));
   }
 
-  @Test void taxSubmissionOnlyUsesTrustedTransferEntryAndNeverBooksDomesticMoney() {
+  @Test void taxSubmissionUsesNativeDomesticApprovalEntryAndNeverBooksDomesticMoney() {
     order(stored).put("status", "草稿");
     var next = draft(); order(next).put("taxDeclaration", true).put("status", "审批中");
-    assertTrue(assertThrows(ApiException.class, () -> save(next, admin)).getMessage().contains("转交海外"));
+    assertTrue(assertThrows(ApiException.class, () -> save(next, admin)).getMessage().contains("国内飞书审批"));
     var body = mapper.createObjectNode().put("revision", 1); body.set("data", next);
-    assertThrows(ApiException.class, () -> service.saveForFeishuApproval(body, admin, "o1"));
-    var result = service.saveForTaxTransfer(body, sales, "o1");
+    var result = service.saveForFeishuApproval(body, sales, "o1");
     assertEquals("审批中", order(result).path("status").asText());
     assertTrue(order(result).path("taxDeclaration").asBoolean());
     assertEquals(0, order(result).path("paid").asInt());
@@ -134,6 +133,30 @@ class BusinessServiceTest {
     assertThrows(ApiException.class, () -> service.deleteOrder("o1", admin));
     assertFalse(BusinessService.canStopFinancially(db, order(stored)));
     assertTrue(history.isEmpty());
+  }
+
+  @Test void domesticApprovedTaxSourceIsFrozenEvenBeforeAnOutboxIsVisible() {
+    order(stored).put("taxDeclaration", true).put("status", "已批准");
+    for (String field : List.of("note", "taxDeclaration", "status")) {
+      var next = draft();
+      if (field.equals("taxDeclaration")) order(next).put(field, false);
+      else order(next).put(field, field.equals("status") ? "草稿" : "修改备注");
+      assertTrue(assertThrows(ApiException.class, () -> save(next, admin)).getMessage().contains("已批准"));
+    }
+    assertFalse(BusinessService.canStopFinancially(db, order(stored)));
+  }
+
+  @Test void pendingTaxOrderRemainsFrozenAndCanUseNativeWithdrawalWithoutFinancialExecution() {
+    order(stored).put("taxDeclaration", true).put("status", "审批中");
+    when(db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", "o1")).thenReturn(List.of());
+    when(db.rows("SELECT id FROM receipts WHERE JSON_UNQUOTE(JSON_EXTRACT(payload,'$.order'))=? LIMIT 1", "o1")).thenReturn(List.of());
+    assertTrue(BusinessService.canStopFinancially(db, order(stored)));
+    assertEquals("审批中", order(save(draft(), sales)).path("status").asText());
+    var changed = draft(); order(changed).put("note", "待审批时不能改内容");
+    assertThrows(ApiException.class, () -> save(changed, sales));
+    order(stored).put("status", "草稿"); // Native REJECTED/CANCELED callback returns it to an editable draft.
+    var corrected = draft(); order(corrected).put("note", "更正后重提");
+    assertEquals("更正后重提", order(save(corrected, sales)).path("note").asText());
   }
 
   @Test void restoreCannotForgeSubmittedTaxOrdersOrRollBackTransferredSnapshots() throws Exception {

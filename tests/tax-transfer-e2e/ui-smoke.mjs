@@ -118,18 +118,22 @@ try {
       const before = path.join(artifactDir, tax ? 'checked-before-submit.png' : 'unchecked-before-submit.png');
       await animationsSettled(page);
       await page.screenshot({path: before, fullPage: true, animations: 'disabled'});
-      const match = tax ? /\/api\/tax-transfers\/orders\/[^/]+\/submit$/
-        : /\/api\/feishu\/approvals\/orders\/[^/]+\/create-and-submit$/;
+      const match = /\/api\/feishu\/approvals\/orders\/[^/]+\/create-and-submit$/;
       const responsePromise = page.waitForResponse(response => response.request().method() === 'POST' && match.test(new URL(response.url()).pathname));
       await dialog.locator('.modal-footer button[type="submit"]').click();
       const response = await responsePromise;
       const result = await response.json();
       assert.equal(laneRequests.length, 1, 'A single click must use exactly one submission lane');
       assert.equal(laneRequests[0].taxDeclaration, tax);
+      assert(!laneRequests.some(row => /\/tax-transfers\//.test(row.route)), 'Neither checkbox state may bypass domestic approval through a tax submit endpoint');
       if (tax) {
         assert.equal(response.status(), 200, result.error);
-        assert.equal(result.transfer?.orderId, laneRequests[0].orderId);
-        assert(result.transfer?.status, 'The real CRM API must create the durable transfer');
+        assert.equal(result.approval?.orderId, laneRequests[0].orderId);
+        assert(['QUEUED','SUBMITTING','PENDING'].includes(result.approval?.status), 'The real CRM API must create domestic native approval');
+        assert(!result.transfer, 'Domestic submission must not immediately transfer the order');
+        assert.match(laneRequests[0].route, /\/api\/feishu\/approvals\//);
+        const transfers = await api('/api/tax-transfers', undefined, login.token);
+        assert(!transfers.some(row => row.orderId === laneRequests[0].orderId), 'Pending domestic approval must not create an overseas transfer');
         await dialog.waitFor({state: 'hidden'});
         await animationsSettled(page);
         assert.equal(await page.locator('.dialog-layer').count(), 0, 'The submitted order drawer must finish closing');
@@ -145,8 +149,8 @@ try {
       assert.deepEqual(errors, [], 'The browser must have no uncaught JavaScript errors');
       await page.screenshot({path: path.join(artifactDir, tax ? 'checked-after-submit.png' : 'unchecked-after-submit.png'), fullPage: true, animations: 'disabled'});
       report.cases.push({checked: tax, passed: true, request: laneRequests[0], httpStatus: response.status(),
-        transferStatus: result.transfer?.status, readOnlyCatalogFixtures: !tax,
-        scope: tax ? 'Real browser -> real domestic transfer API accepted; receiver/Feishu progression checked by separate API E2E'
+        domesticApprovalStatus: result.approval?.status, readOnlyCatalogFixtures: !tax,
+        scope: tax ? 'Real browser -> real domestic native approval API accepted; pending domestic approval creates no transfer; approval-before-sync, approved overseas import and imported-order approval guards checked by API E2E'
           : 'Browser routes unchecked order to real domestic approval API; read-only UI catalogs supplied, backend ERP validation deliberately unavailable'});
     } catch (error) {
       await page.screenshot({path: path.join(artifactDir, tax ? 'checked-failure.png' : 'unchecked-failure.png'), fullPage: true}).catch(() => {});
@@ -154,6 +158,29 @@ try {
       throw error;
     } finally { await context.close(); }
   }
+  const transferred = (await api('/api/tax-transfers', undefined, login.token)).find(row => row.status === 'SYNCED' && row.domesticApprovalStatus === 'APPROVED');
+  assert(transferred, 'API E2E must first provide an approved domestic-origin transfer');
+  const context = await browser.newContext({viewport: {width: 1440, height: 1100}});
+  await context.addInitScript(token => sessionStorage.setItem('crm-token', token), login.token);
+  try {
+    const page = await context.newPage(); page.setDefaultTimeout(15_000);
+    await page.goto(endpoint('/#sales-orders'));
+    const orderLink = page.getByRole('button', {name: `查看订单 ${transferred.orderId}`, exact: true});
+    const row = page.getByRole('row').filter({has: orderLink});
+    const provenance = '国内已批准同步，无需海外再次订单审批';
+    await row.getByText(provenance, {exact: true}).waitFor();
+    await row.getByRole('button', {name: `订单 ${transferred.orderId} 的操作`, exact: true}).click();
+    const actions = page.getByRole('group', {name: '订单操作', exact: true});
+    assert.deepEqual((await actions.locator('button, a').allTextContents()).sort(), ['同步国内审批状态', '在飞书查看国内审批', '查看详情'].sort(), 'Approved transferred source must offer only read/sync actions');
+    await actions.getByRole('button', {name: '查看详情', exact: true}).click();
+    const details = page.getByRole('dialog', {name: '订单详情', exact: true});
+    await details.getByText(provenance, {exact: true}).first().waitFor();
+    assert.equal(await details.getByRole('button', {name: /发起.*审批|重试同步|收款|发货|聚水潭/}).count(), 0);
+    await animationsSettled(page);
+    await page.screenshot({path: path.join(artifactDir, 'approved-transfer-details.png'), fullPage: true, animations: 'disabled'});
+    report.cases.push({approvedTransfer: true, passed: true, sourceOrderId: transferred.orderId,
+      scope: 'Real domestic list and details show approved domestic provenance and no second overseas order approval; transferred source offers no editing or domestic financial/ERP execution'});
+  } finally { await context.close(); }
   report.passed = true;
 } catch (error) {
   report.passed = false; report.error = error.message; process.exitCode = 1;

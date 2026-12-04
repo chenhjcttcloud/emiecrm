@@ -168,6 +168,7 @@ public class DashboardService {
     // Ordinary orders win defensive duplicate checks before settlement totals are considered.
     var candidates = ordersById.values().stream()
         .filter(o -> !o.hasNonNull("deletedAt") && "销售订单".equals(o.path("type").asText())
+            && !BusinessService.isTaxDeclaration(o)
             && "已批准".equals(o.path("status").asText()))
         .sorted(Comparator.<JsonNode, Boolean>comparing(o -> "jushuitan-settlement".equals(o.path("source").asText()))
             .thenComparing(o -> o.path("id").asText())).toList();

@@ -25,6 +25,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.*;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /** Uses only the named disposable fixture, never either local business database. */
 @EnabledIfEnvironmentVariable(named="CRM_ORDER_APPROVAL_DB_TEST", matches="1")
@@ -63,7 +64,7 @@ class OverseasTaxTransferDatabaseTest {
     jdbc.update("INSERT INTO state(id,payload) VALUES(1,?)", db.encode(state));
   }
 
-  @AfterEach void stop() { if (server != null) server.stop(0); }
+  @AfterEach void stop() { if (server != null) server.stop(0); service.close(); }
 
   private ObjectNode proposal() {
     var state = (ObjectNode) db.state(false);
@@ -78,45 +79,81 @@ class OverseasTaxTransferDatabaseTest {
     input.set("data", state); return input;
   }
 
+  private ObjectNode approved() {
+    return new TransactionTemplate(manager).execute(transaction -> {
+      var state = (ObjectNode) db.state(true);
+      if (state.path("orders").isEmpty()) {
+        state = (ObjectNode) proposal().path("data"); state.put("revision", 2);
+      }
+      var order = (ObjectNode) state.path("orders").get(0); order.put("status", "已批准");
+      var original = order.deepCopy().put("status", "审批中");
+      var approval = mapper.createObjectNode().put("orderId", order.path("id").asText()).put("status", "APPROVED")
+          .put("uuid", "tax-domestic-approved-uuid-1").put("submittedBy", "sales").put("openId", "domestic-initiator")
+          .put("instanceCode", "domestic-approved-instance");
+      approval.set("orderSnapshot", original);
+      db.state(state);
+      jdbc.update("INSERT INTO feishu_order_approvals(order_id,status,instance_code,payload) VALUES(?,?,?,?)"
+          + " ON DUPLICATE KEY UPDATE status=VALUES(status),payload=VALUES(payload)", order.path("id").asText(), "APPROVED",
+          approval.path("instanceCode").asText(), db.encode(approval));
+      service.enqueueApproved(state, order, approval);
+      return service.list(writer).getFirst();
+    });
+  }
+
   private ObjectNode transfer() { return (ObjectNode) db.parse(jdbc.queryForObject("SELECT payload FROM overseas_tax_transfers", String.class)); }
   private void due() {
     var task = transfer(); task.put("nextAttemptAt", 0);
     jdbc.update("UPDATE overseas_tax_transfers SET payload=?", db.encode(task));
   }
   private void assertDomesticExecutionEmpty() {
-    for (String table : new String[]{"feishu_order_approvals", "feishu_receipt_approvals", "jst_credit_pushes", "jst_shipments", "receipts"})
+    for (String table : new String[]{"feishu_receipt_approvals", "jst_credit_pushes", "jst_shipments", "receipts"})
       assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class), table);
   }
 
-  @Test void transferCommitsOnceWithItsSourceOrderAndNeverCreatesDomesticApprovalErpOrReceipts() {
-    var input = proposal(); var result = service.submit("S-tax-fixture", input, writer);
-    assertEquals("QUEUED", result.at("/transfer/status").asText());
-    assertEquals("审批中", result.at("/state/orders/0/status").asText());
-    assertTrue(result.at("/state/orders/0/taxDeclaration").asBoolean());
-    assertEquals(0, result.at("/state/orders/0/paid").asInt());
-    var retry = service.submit("S-tax-fixture", input, writer);
-    assertEquals(result.path("transfer"), retry.path("transfer"));
+  @Test void nativeDomesticApprovalCreatesExactlyOneImmutableOutboxWithoutDomesticFulfillment() {
+    var result = approved();
+    assertEquals("QUEUED", result.path("status").asText());
+    assertEquals("已批准", db.state(false).at("/orders/0/status").asText());
+    assertEquals(result, approved());
     assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM overseas_tax_transfers", Integer.class));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_order_approvals", Integer.class));
     assertEquals(2, db.state(false).path("revision").asInt());
-    assertDomesticExecutionEmpty();
-    assertFalse(result.path("transfer").has("envelope")); assertFalse(result.path("transfer").has("orderSnapshot"));
-    var changed = input.deepCopy(); ((ObjectNode) changed.at("/data/orders/0")).put("note", "不同内容");
-    assertThrows(ApiException.class, () -> service.submit("S-tax-fixture", changed, writer));
+    assertEquals("sales", transfer().path("actor").asText());
+    assertEquals("APPROVED", transfer().at("/envelope/domesticApproval/status").asText());
+    assertEquals("已批准", transfer().at("/envelope/order/status").asText());
+    assertFalse(result.has("envelope")); assertFalse(result.has("orderSnapshot"));
     assertDomesticExecutionEmpty();
   }
 
-  @Test void invalidOrUnconfiguredRoutingCannotLeaveAnOrderOrOutboxBehind() {
-    var input = proposal(); ((ObjectNode) input.at("/data/orders/0")).put("taxDeclaration", false);
-    assertThrows(ApiException.class, () -> service.submit("S-tax-fixture", input, writer));
+  @Test void formerDirectTransferEndpointCannotCreateAnOrderOrBypassDomesticApproval() {
+    assertEquals(409, assertThrows(ApiException.class, () -> service.submit("S-tax-fixture", proposal(), writer)).status());
     assertTrue(db.state(false).path("orders").isEmpty());
     assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM overseas_tax_transfers", Integer.class));
     ReflectionTestUtils.setField(service, "syncKey", "");
-    assertEquals(503, assertThrows(ApiException.class, () -> service.submit("S-tax-fixture", proposal(), writer)).status());
+    var order = proposal().at("/data/orders/0");
+    service.validateSubmission(proposal().path("data"), order, writer.name());
+    assertEquals("QUEUED", approved().path("status").asText(), "Missing overseas connection never rolls back domestic approval");
+    service.dispatch();
+    assertEquals(0, transfer().path("attempts").asInt());
+    assertDomesticExecutionEmpty();
+  }
+
+  @Test void pendingOrRejectedDomesticApprovalCannotCreateAnOutboxAndQueueRollsBackAtomically() {
+    for (String status : new String[]{"PENDING", "REJECTED", "CANCELED"}) {
+      assertThrows(ApiException.class, () -> new TransactionTemplate(manager).execute(transaction -> {
+        var state = (ObjectNode) proposal().path("data"); var order = (ObjectNode) state.path("orders").get(0);
+        var approval = mapper.createObjectNode().put("orderId", "S-tax-fixture").put("status", status)
+            .put("uuid", "tax-domestic-approved-uuid-1"); approval.set("orderSnapshot", order.deepCopy());
+        db.state(state); service.enqueueApproved(state, order, approval); return null;
+      }));
+      assertTrue(db.state(false).path("orders").isEmpty());
+      assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM overseas_tax_transfers", Integer.class));
+    }
     assertDomesticExecutionEmpty();
   }
 
   @Test void statusListsAndSourceFreezeChecksDoNotLoadLargeEnvelopeBodies() {
-    var submitted = service.submit("S-tax-fixture", proposal(), writer);
+    var submitted = approved();
     var task = transfer();
     ((ObjectNode) task.path("envelope")).put("fixtureLargeAttachment", "A".repeat(2 * 1024 * 1024));
     jdbc.update("UPDATE overseas_tax_transfers SET payload=?", db.encode(task));
@@ -135,7 +172,7 @@ class OverseasTaxTransferDatabaseTest {
     try {
       var status = measuredService.list(writer);
       assertEquals(1, status.size());
-      assertEquals(submitted.path("transfer"), status.getFirst(), "Public status fields and their JSON types/omissions must stay unchanged");
+      assertEquals(submitted, status.getFirst(), "Public status fields and their JSON types/omissions must stay unchanged");
       var before = measuredBusiness.state();
       var body = mapper.createObjectNode().put("revision", before.path("revision").asLong()); body.set("data", before.deepCopy());
       measuredBusiness.save(body, writer);
@@ -149,7 +186,7 @@ class OverseasTaxTransferDatabaseTest {
     } finally { measuredService.close(); }
   }
 
-  @Test void failedAndLostResponsesRetryTheSameEnvelopeAndPollingNeverApprovesTheDomesticOrder() throws Exception {
+  @Test void failedAndLostResponsesRetryTheSameEnvelopeAndPollingNeverMutatesDomesticApproval() throws Exception {
     var posts = new AtomicInteger(); var gets = new AtomicInteger(); var logicalImports = new AtomicInteger();
     var original = new String[1];
     server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -165,21 +202,57 @@ class OverseasTaxTransferDatabaseTest {
         if (posts.incrementAndGet() == 1) { exchange.close(); return; } // Receiver committed; acknowledgement was lost.
       }
       String json = "{\"received\":true,\"sourceOrderId\":\"S-tax-fixture\",\"orderId\":\"DT-receiver-fixture\","
-          + "\"status\":\"" + (poll ? "已批准" : "审批中") + "\",\"approvalStatus\":\"" + (poll ? "APPROVED" : "QUEUED") + "\"}";
+          + "\"status\":\"已批准\",\"approvalStatus\":\"\",\"domesticApprovalStatus\":\"APPROVED\"}";
       byte[] bytes = json.getBytes(StandardCharsets.UTF_8); exchange.sendResponseHeaders(200, bytes.length);
       exchange.getResponseBody().write(bytes); exchange.close();
     }); server.start();
     ReflectionTestUtils.setField(service, "overseasUrl", "http://127.0.0.1:" + server.getAddress().getPort());
-    service.submit("S-tax-fixture", proposal(), writer); service.dispatch();
+    approved(); service.dispatch();
     assertEquals("FAILED", transfer().path("status").asText());
     service.retry("S-tax-fixture", writer); service.dispatch();
     assertEquals("SYNCED", transfer().path("status").asText());
     assertEquals("DT-receiver-fixture", transfer().path("targetOrderId").asText());
     assertEquals(1, logicalImports.get());
     due(); service.dispatch();
-    assertEquals(1, gets.get()); assertEquals("APPROVED", transfer().path("approvalStatus").asText());
+    assertEquals(1, gets.get()); assertEquals("", transfer().path("approvalStatus").asText());
+    assertEquals("APPROVED", transfer().path("domesticApprovalStatus").asText());
+    assertEquals("APPROVED", service.list(writer).getFirst().path("domesticApprovalStatus").asText());
+    assertEquals("已批准", db.state(false).at("/orders/0/status").asText());
+    assertDomesticExecutionEmpty();
+  }
+
+  @Test void legacyUnconfirmedTransferOnlyQueriesTheTargetAndNeverPostsOrCreatesDomesticApproval() throws Exception {
+    approved();
+    var task = transfer(); task.remove("workflow"); task.put("status", "FAILED");
+    var state = (ObjectNode) db.state(false); ((ObjectNode) state.at("/orders/0")).put("status", "审批中");
+    task.set("orderSnapshot", state.at("/orders/0").deepCopy()); db.state(state);
+    jdbc.update("DELETE FROM feishu_order_approvals");
+    jdbc.update("UPDATE overseas_tax_transfers SET status='FAILED',payload=?", db.encode(task));
+    var gets = new AtomicInteger(); var posts = new AtomicInteger();
+    server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/api/integrations/domestic-tax/orders", exchange -> {
+      if (exchange.getRequestMethod().equals("GET")) gets.incrementAndGet(); else posts.incrementAndGet();
+      byte[] bytes = "{\"error\":\"not received\"}".getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(404, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+    }); server.start();
+    ReflectionTestUtils.setField(service, "overseasUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+    service.dispatch(); assertEquals(1, gets.get()); assertEquals(0, posts.get());
+    assertEquals("REVIEW_REQUIRED", transfer().path("status").asText());
+    service.retry("S-tax-fixture", writer); service.dispatch();
+    assertEquals(2, gets.get()); assertEquals(0, posts.get());
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_order_approvals", Integer.class));
     assertEquals("审批中", db.state(false).at("/orders/0/status").asText());
     assertDomesticExecutionEmpty();
+  }
+
+  @Test void changedDomesticApprovalBlocksDeliveryAndRetryRatherThanPostingAnUnapprovedOrder() {
+    approved();
+    var approval = (ObjectNode) db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_approvals", String.class));
+    approval.put("status", "REJECTED"); jdbc.update("UPDATE feishu_order_approvals SET status='REJECTED',payload=?", db.encode(approval));
+    service.dispatch();
+    assertEquals("BLOCKED", transfer().path("status").asText());
+    assertEquals(0, transfer().path("attempts").asInt());
+    assertEquals(400, assertThrows(ApiException.class, () -> service.retry("S-tax-fixture", writer)).status());
   }
 
   @Test void aPeerThatSendsHeadersButHangsItsBodyCannotBlockTheTransferWorker() throws Exception {
@@ -193,7 +266,7 @@ class OverseasTaxTransferDatabaseTest {
     }); server.start();
     ReflectionTestUtils.setField(service, "overseasUrl", "http://127.0.0.1:" + server.getAddress().getPort());
     ReflectionTestUtils.setField(service, "httpTimeoutMillis", 250L);
-    service.submit("S-tax-fixture", proposal(), writer);
+    approved();
     long started = System.nanoTime();
     try { service.dispatch(); } finally { release.countDown(); }
     assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 3000);

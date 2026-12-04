@@ -1,4 +1,5 @@
 import {moneyCents,orderTotal} from './orderMoney.js';
+import {isTaxDeclarationOrder} from './taxTransferModel.js';
 
 const moneyFormat=new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY'});
 export const receiptProductMoney=value=>value===null||value===undefined||value===''||!Number.isFinite(Number(value))?'—':moneyFormat.format(Number(value));
@@ -30,7 +31,7 @@ export function productDetailsText(items=[]){
  ].filter(Boolean).join('；')).join('\n');
 }
 export function canReceiveOrder(order){
- if(!order?.customerId||order.status!=='已批准'||order.deletedAt!=null)return false;
+ if(isTaxDeclarationOrder(order)||!order?.customerId||order.status!=='已批准'||order.deletedAt!=null)return false;
  const total=moneyCents(order.total),paid=moneyCents(order.paid??0);
  return total!==null&&paid!==null&&paid<total;
 }

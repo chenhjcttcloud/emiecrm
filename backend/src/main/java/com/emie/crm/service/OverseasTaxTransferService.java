@@ -8,6 +8,7 @@ import com.emie.crm.security.Actor;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -27,13 +28,14 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Durable one-way handoff. The domestic order never acquires an overseas approval or payment. */
+/** Domestic approval commits an immutable outbox; overseas operators submit their own approvals. */
 @Service
 public class OverseasTaxTransferService {
   private static final long LEASE_MS = 90_000;
+  private static final String WORKFLOW = "DOMESTIC_APPROVAL_FIRST";
   private static final int MAX_REQUEST_BYTES = 29 * 1024 * 1024;
   private static final List<String> PUBLIC_FIELDS = List.of("orderId", "requestId", "status", "message", "targetOrderId",
-      "targetStatus", "approvalStatus", "createdAt", "updatedAt", "attempts");
+      "targetStatus", "approvalStatus", "domesticApprovalStatus", "createdAt", "updatedAt", "attempts");
   private final CrmRepository db;
   private final BusinessService business;
   private final AssetService assets;
@@ -54,7 +56,7 @@ public class OverseasTaxTransferService {
 
   public Map<String, Object> config(Actor actor) {
     actor.require("business.read");
-    return Map.of("enabled", configured(), "salesRecipientRequired", true, "salesDiscountRequired", true);
+    return Map.of("enabled", configured(), "afterDomesticApproval", true, "automaticOverseasApproval", false);
   }
 
   private boolean configured() {
@@ -84,6 +86,7 @@ public class OverseasTaxTransferService {
           JSON_EXTRACT(payload,'$.targetOrderId') AS targetOrderId,
           JSON_EXTRACT(payload,'$.targetStatus') AS targetStatus,
           JSON_EXTRACT(payload,'$.approvalStatus') AS approvalStatus,
+          JSON_EXTRACT(payload,'$.domesticApprovalStatus') AS domesticApprovalStatus,
           JSON_EXTRACT(payload,'$.createdAt') AS createdAt,
           JSON_EXTRACT(payload,'$.updatedAt') AS updatedAt,
           JSON_EXTRACT(payload,'$.attempts') AS attempts
@@ -98,44 +101,85 @@ public class OverseasTaxTransferService {
         }).toList();
   }
 
+  /** Old clients may read a completed handoff, but cannot bypass domestic approval. */
   public ObjectNode submit(String orderId, JsonNode body, Actor actor) {
     actor.require("business.read"); actor.require("business.write");
-    if (!configured()) throw new ApiException(503, "海外退税订单同步未配置，请联系管理员配置海外 CRM 连接");
-    String requestId = body.path("requestId").asText();
-    require(requestId.matches("[A-Za-z0-9_-]{8,64}"), "海外退税订单提交标识无效，请重新打开表单");
     return tx.execute(transaction -> {
-      db.state(true);
+      var state = db.state(true);
       var prior = load(orderId, true);
-      if (prior != null) {
-        require(actor.name().equals(prior.path("actor").asText()) && requestId.equals(prior.path("requestId").asText()),
-            "该订单已经转交海外，请刷新查看原同步记录");
+      if (prior != null && actor.name().equals(prior.path("actor").asText())
+          && body.path("requestId").asText().equals(prior.path("requestId").asText())) {
         var incoming = findOrder(body.path("data"), orderId);
-        require(incoming.equals(prior.path("proposalSnapshot")) || incoming.equals(prior.path("orderSnapshot")), "海外退税订单已转交，不能用修改后的内容重复提交");
-        return response(business.state(), prior);
+        require(incoming.equals(prior.path("proposalSnapshot")) || incoming.equals(prior.path("orderSnapshot")),
+            "订单已转交海外，不能覆盖原同步内容");
+        return response(state, prior);
       }
-      var proposed = findOrder(body.path("data"), orderId);
-      require(proposed.path("taxDeclaration").isBoolean() && proposed.path("taxDeclaration").booleanValue()
-          && "销售订单".equals(proposed.path("type").asText()), "仅勾选海外退税订单的销售订单可以转交海外");
-      require(requestId.equals(proposed.path("approvalRequestId").asText()), "海外退税订单提交标识不一致");
-      JsonNode saved = business.saveForTaxTransfer(body, actor, orderId);
-      JsonNode order = findOrder(saved, orderId);
-      var envelope = envelope(saved, order, actor, requestId);
-      require(db.encode(envelope).getBytes(StandardCharsets.UTF_8).length <= MAX_REQUEST_BYTES,
-          "订单及附件超过跨系统同步容量，请减少附件后重新提交");
-      String now = CrmRepository.now();
-      var transfer = db.object().put("orderId", orderId).put("requestId", requestId).put("actor", actor.name())
-          .put("status", "QUEUED").put("attempts", 0).put("createdAt", now).put("updatedAt", now)
-          .put("message", "待同步到海外 CRM 并发起海外审批");
-      transfer.set("orderSnapshot", order.deepCopy()); transfer.set("envelope", envelope);
-      transfer.set("proposalSnapshot", proposed.deepCopy());
-      db.jdbc().update("INSERT INTO overseas_tax_transfers(order_id,status,payload) VALUES(?,?,?)",
-          orderId, "QUEUED", db.encode(transfer));
-      db.audit(actor.name(), "海外退税订单转交海外审批：" + orderId);
-      return response(saved, transfer);
+      throw new ApiException(409, "海外退税订单已改为先走国内飞书审批，请刷新页面后从国内审批入口提交");
     });
   }
 
-  private ObjectNode envelope(JsonNode state, JsonNode order, Actor actor, String requestId) {
+  boolean hasTransfer(String orderId) {
+    return !db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", orderId).isEmpty();
+  }
+
+  private static boolean unpaid(JsonNode order) {
+    try { return new BigDecimal(order.path("paid").asText("0")).signum() == 0; }
+    catch (NumberFormatException invalid) { return false; }
+  }
+
+  /** Local validation only: missing overseas configuration must not block domestic approval. */
+  void validateSubmission(JsonNode state, JsonNode order, String actor) {
+    require(BusinessService.isTaxDeclaration(order) && "销售订单".equals(order.path("type").asText())
+        && !order.hasNonNull("deletedAt") && unpaid(order),
+        "仅未收款的海外退税销售订单可提交国内审批");
+    require(db.encode(envelope(state, order, actor, "00000000-0000-0000-0000-000000000000"))
+        .getBytes(StandardCharsets.UTF_8).length <= MAX_REQUEST_BYTES - 2048,
+        "订单及附件超过跨系统同步容量，请减少附件后重新提交国内审批");
+  }
+
+  /** Called inside the native APPROVED transaction, after its verified instance is persisted. */
+  void enqueueApproved(JsonNode state, ObjectNode order, ObjectNode approval) {
+    String orderId = order.path("id").asText();
+    require(BusinessService.isTaxDeclaration(order) && "销售订单".equals(order.path("type").asText())
+        && "已批准".equals(order.path("status").asText()) && !order.hasNonNull("deletedAt")
+        && unpaid(order)
+        && "APPROVED".equals(approval.path("status").asText())
+        && orderId.equals(approval.path("orderId").asText()), "海外同步须由国内销售审批通过后触发");
+    var original = approval.path("orderSnapshot");
+    require(original.isObject() && BusinessService.isTaxDeclaration(original), "国内审批缺少原海外退税订单快照");
+    ObjectNode expected = original.deepCopy(); ObjectNode actual = order.deepCopy();
+    expected.remove(List.of("status", "updated")); actual.remove(List.of("status", "updated"));
+    require(expected.equals(actual), "国内审批内容与海外退税订单不一致，不能转交海外");
+    String requestId = approval.path("uuid").asText();
+    require(requestId.matches("[A-Za-z0-9_-]{8,64}"), "国内审批申请编号无效，无法创建海外同步记录");
+    var prior = load(orderId, true);
+    if (prior != null) {
+      require(!WORKFLOW.equals(prior.path("workflow").asText()) || requestId.equals(prior.path("requestId").asText()),
+          "该订单已有不同审批的海外同步记录，请核对原订单");
+      return;
+    }
+    String actor = approval.path("submittedBy").asText();
+    if (actor.isBlank()) {
+      var identities = db.rows("SELECT user_name FROM feishu_identities WHERE app_id=? AND open_id=?", domesticAppId,
+          approval.path("openId").asText());
+      if (identities.size() == 1) actor = identities.getFirst().get("user_name").toString();
+    }
+    var envelope = envelope(state, order, actor, requestId);
+    var proof = envelope.putObject("domesticApproval").put("status", "APPROVED").put("uuid", requestId);
+    for (String key : List.of("instanceCode", "updatedAt")) if (approval.has(key)) proof.set(key, approval.path(key));
+    require(db.encode(envelope).getBytes(StandardCharsets.UTF_8).length <= MAX_REQUEST_BYTES,
+        "已批准订单超过跨系统同步容量，请联系管理员核对附件");
+    String now = CrmRepository.now();
+    var transfer = db.object().put("orderId", orderId).put("requestId", requestId).put("actor", actor)
+        .put("workflow", WORKFLOW).put("status", "QUEUED").put("attempts", 0)
+        .put("createdAt", now).put("updatedAt", now)
+        .put("message", "国内审批已通过，待同步海外 CRM，无需再次发起海外订单审批");
+    transfer.set("orderSnapshot", order.deepCopy()); transfer.set("envelope", envelope);
+    db.jdbc().update("INSERT INTO overseas_tax_transfers(order_id,status,payload) VALUES(?,?,?)", orderId, "QUEUED", db.encode(transfer));
+    db.audit(actor.isBlank() ? "国内飞书审批" : actor, "国内审批通过，登记海外退税订单同步：" + orderId);
+  }
+
+  private ObjectNode envelope(JsonNode state, JsonNode order, String actor, String requestId) {
     var result = db.object().put("version", 1).put("sourceSystem", "domestic")
         .put("sourceOrderId", order.path("id").asText()).put("requestId", requestId);
     result.set("order", order.deepCopy());
@@ -158,10 +202,10 @@ public class OverseasTaxTransferService {
     require(productIds.isEmpty(), "海外退税订单商品资料不完整");
     var imageState = db.object(); imageState.putArray("products"); imageState.putArray("orders").add(order.deepCopy());
     result.set("assets", db.tree(assets.backup(imageState)));
-    var sourceActor = result.putObject("sourceActor").put("userName", actor.name());
-    var profiles = db.rows("SELECT display_name FROM user_profiles WHERE name=? AND status='启用'", actor.name());
+    var sourceActor = result.putObject("sourceActor").put("userName", actor);
+    var profiles = db.rows("SELECT display_name FROM user_profiles WHERE name=? AND status='启用'", actor);
     if (!profiles.isEmpty()) sourceActor.put("displayName", profiles.getFirst().get("display_name").toString());
-    var identities = db.rows("SELECT feishu_user_id FROM feishu_identities WHERE app_id=? AND user_name=?", domesticAppId, actor.name());
+    var identities = db.rows("SELECT feishu_user_id FROM feishu_identities WHERE app_id=? AND user_name=?", domesticAppId, actor);
     if (identities.size() == 1) sourceActor.put("feishuUserId", identities.getFirst().get("feishu_user_id").toString());
     return result;
   }
@@ -170,8 +214,14 @@ public class OverseasTaxTransferService {
     actor.require("business.read"); actor.require("business.write");
     if (!configured()) throw new ApiException(503, "海外退税订单同步未配置，请联系管理员");
     return tx.execute(transaction -> {
-      db.state(true);
+      var state = db.state(true);
       var transfer = load(orderId, true); require(transfer != null, "找不到海外退税订单同步记录");
+      if (!WORKFLOW.equals(transfer.path("workflow").asText())) {
+        if (!"SYNCED".equals(transfer.path("status").asText())) transfer.put("status", "REVIEW_REQUIRED");
+        transfer.put("nextAttemptAt", 0).put("message", "旧版转交记录将只核对海外接收情况，不会重复送审；请联系管理员核对");
+        store(transfer); return publicRecord(transfer);
+      }
+      require(domesticApproved(state, transfer), "国内审批尚未通过或原审批已变化，不能重试海外同步");
       if (!"SYNCED".equals(transfer.path("status").asText())
           && !("SENDING".equals(transfer.path("status").asText()) && transfer.path("leaseUntil").asLong() > System.currentTimeMillis())) {
         transfer.put("status", "QUEUED").put("nextAttemptAt", 0).put("message", "已安排重试原海外退税订单");
@@ -183,13 +233,36 @@ public class OverseasTaxTransferService {
 
   private record Work(String orderId, String claimId, boolean poll, ObjectNode transfer) {}
 
+  private boolean domesticApproved(JsonNode state, JsonNode transfer) {
+    JsonNode order;
+    try { order = findOrder(state, transfer.path("orderId").asText()); }
+    catch (ApiException missing) { return false; }
+    if (!BusinessService.isTaxDeclaration(order) || !"已批准".equals(order.path("status").asText())
+        || !order.equals(transfer.path("orderSnapshot"))) return false;
+    var records = db.rows("SELECT payload FROM feishu_order_approvals WHERE order_id=?", transfer.path("orderId").asText());
+    if (records.size() != 1) return false;
+    var approval = db.parse(records.getFirst().get("payload").toString());
+    return "APPROVED".equals(approval.path("status").asText())
+        && transfer.path("requestId").asText().equals(approval.path("uuid").asText());
+  }
+
   private Work claim(String orderId) {
     return tx.execute(transaction -> {
+      var state = db.state(true);
       var transfer = load(orderId, true);
       if (transfer == null) return null;
       long now = System.currentTimeMillis(); String status = transfer.path("status").asText();
       if (transfer.path("nextAttemptAt").asLong() > now || transfer.path("leaseUntil").asLong() > now) return null;
-      boolean poll = "SYNCED".equals(status);
+      boolean legacy = !WORKFLOW.equals(transfer.path("workflow").asText());
+      boolean poll = "SYNCED".equals(status) || legacy;
+      if (!poll && !domesticApproved(state, transfer)) {
+        transfer.put("status", "BLOCKED").put("message", "国内原审批或订单状态已变化，已暂停海外同步，请联系管理员核对")
+            .put("nextAttemptAt", now + 60_000);
+        store(transfer); return null;
+      }
+      if (legacy && !"SYNCED".equals(status)) {
+        transfer.put("status", "REVIEW_REQUIRED").put("message", "旧版转交记录仅核对海外接收情况，待人工核对国内审批");
+      }
       String claimId = UUID.randomUUID().toString();
       transfer.put("claimId", claimId).put("leaseUntil", now + LEASE_MS);
       if (!poll) transfer.put("status", "SENDING").put("attempts", transfer.path("attempts").asInt() + 1);
@@ -277,8 +350,10 @@ public class OverseasTaxTransferService {
           throw new ApiException("海外来源单关联发生冲突，请联系管理员核对");
         current.put("status", "SYNCED").put("targetOrderId", response.path("orderId").asText())
             .put("targetStatus", response.path("status").asText()).put("approvalStatus", response.path("approvalStatus").asText())
-            .put("message", response.path("message").asText("已转交海外 CRM，使用海外审批流程"))
+            .put("message", response.path("message").asText("已同步海外 CRM，沿用国内审批结果，无需海外再次订单审批"))
             .put("nextAttemptAt", System.currentTimeMillis() + 60_000);
+        if (response.has("domesticApprovalStatus"))
+          current.put("domesticApprovalStatus", response.path("domesticApprovalStatus").asText());
       } else {
         if (!work.poll()) current.put("status", "FAILED");
         current.put("message", error).put("nextAttemptAt", System.currentTimeMillis() + (work.poll() ? 60_000 : 30_000));

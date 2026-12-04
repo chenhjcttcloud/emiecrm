@@ -28,6 +28,18 @@ test('order collection status uses the effective amount and exact cents',()=>{
  assert.equal(salesOrderFinance({total:'unknown',paid:0}).status,'待核对');
 });
 
+test('approved tax orders do not become domestic receivables through financial summaries or ERP execution views',()=>{
+ const ordinary={type:'销售订单',status:'已批准',total:100,paid:10};
+ const tax={...ordinary,taxDeclaration:true,paid:0};
+ const expected={status:'海外处理',tone:'cyan',paid:0,outstanding:0};
+ assert.deepEqual(salesOrderFinance(tax),expected);
+ assert.deepEqual(salesOrderFinance(tax,{total:9000,paid:0},true),expected);
+ assert.equal(salesOrderFinance({...tax,paid:5},{paid:9000}).paid,5,'A source payment value is not replaced by ERP money or fabricated zero');
+ const total=[ordinary,tax].reduce((sum,order)=>sum+salesOrderFinance(order).outstanding,0);
+ assert.equal(total,90);
+ assert.equal(salesOrderFinance({...ordinary,taxDeclaration:false}).outstanding,90);
+});
+
 test('target department filtering uses IDs and combines with owner search',()=>{
  const first={owner:'Alice',departmentId:'d1',department:'销售部',departmentStatus:'assigned'};
  const sameName={owner:'Alina',departmentId:'d2',department:'销售部',departmentStatus:'assigned'};

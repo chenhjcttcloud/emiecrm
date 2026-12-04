@@ -18,6 +18,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -53,6 +54,7 @@ public class FeishuSalesApprovalService {
   private final BusinessService business;
   private final AsyncTaskExecutor executor;
   private final JushuitanService warehouseDirectory;
+  private final OverseasTaxTransferService taxTransfers;
   @Value("${CRM_JST_ENV:sandbox}")
   private String jstEnvironment = "sandbox";
   private final Map<String, Readiness> readiness = new java.util.concurrent.ConcurrentHashMap<>();
@@ -63,10 +65,17 @@ public class FeishuSalesApprovalService {
     this(db, client, mapper, manager, business, executor, null);
   }
 
-  @Autowired
   public FeishuSalesApprovalService(CrmRepository db, FeishuApprovalClient client, ObjectMapper mapper,
       PlatformTransactionManager manager, BusinessService business,
       @Qualifier("applicationTaskExecutor") AsyncTaskExecutor executor, JushuitanService warehouseDirectory) {
+    this(db, client, mapper, manager, business, executor, warehouseDirectory, null);
+  }
+
+  @Autowired
+  public FeishuSalesApprovalService(CrmRepository db, FeishuApprovalClient client, ObjectMapper mapper,
+      PlatformTransactionManager manager, BusinessService business,
+      @Qualifier("applicationTaskExecutor") AsyncTaskExecutor executor, JushuitanService warehouseDirectory,
+      OverseasTaxTransferService taxTransfers) {
     this.db = db;
     this.client = client;
     this.mapper = mapper;
@@ -74,6 +83,7 @@ public class FeishuSalesApprovalService {
     this.business = business;
     this.executor = executor;
     this.warehouseDirectory = warehouseDirectory;
+    this.taxTransfers = taxTransfers;
   }
 
   public Map<String, Object> config(Actor actor) {
@@ -150,16 +160,15 @@ public class FeishuSalesApprovalService {
 
   /** The order snapshot and durable queue entry commit together, before any external request. */
   public ObjectNode createAndSubmit(String orderId, JsonNode input, Actor actor) {
-    for (var candidate : input.path("data").path("orders"))
-      if (orderId.equals(candidate.path("id").asText()))
-        require(!BusinessService.isTaxDeclaration(candidate), "海外退税订单须转交海外审批，不能发起国内飞书审批");
     String openId = submissionOpenId(actor);
     var existing = load(orderId, false);
     if (reuseSubmission(existing, false)) {
       var current = db.state(false);
+      requireReusableTransferredApproval(orderId, existing, approvalOrder(current, orderId));
       requireSameCreation(current, existing, input, openId, orderId);
       return result(current, existing);
     }
+    requireNotTransferred(orderId);
     requireSubmissionVersion(existing, input.path("approval"), false);
     var requestedOrder = approvalOrder(input.path("data"), orderId);
     var requestId = requestedOrder.path("approvalRequestId");
@@ -188,7 +197,7 @@ public class FeishuSalesApprovalService {
       var order = approvalOrder(state, orderId);
       require(orderType.equals(order.path("type").asText()), "订单类型已更新，请刷新后重新发起审批");
       require("审批中".equals(order.path("status").asText()), "订单须提交后才能自动发起飞书审批");
-      var record = newSubmission(openId, approvalCode, definition, order, state.path("products"), submissionInput.path("approval"), actor)
+      var record = newSubmission(openId, approvalCode, definition, order, state, submissionInput.path("approval"), actor)
           .put("status", "QUEUED").put("automatic", true);
       preserveHistory(previous, record);
       store(record);
@@ -238,7 +247,7 @@ public class FeishuSalesApprovalService {
   /** The settlement creator owns the transaction containing the order, ERP links and approval queue. */
   ObjectNode queueSettlement(JsonNode state, JsonNode order, JsonNode input, Actor actor, SettlementPreparation prepared) {
     var record = newSubmission(prepared.openId(), prepared.approvalCode(), prepared.definition(), order,
-        state.path("products"), input, actor).put("status", "QUEUED").put("automatic", true);
+        state, input, actor).put("status", "QUEUED").put("automatic", true);
     store(record);
     return result(state, record);
   }
@@ -275,11 +284,12 @@ public class FeishuSalesApprovalService {
   }
 
   public ObjectNode submit(String orderId, JsonNode input, Actor actor) {
-    require(!BusinessService.isTaxDeclaration(approvalOrder(db.state(false), orderId)), "海外退税订单须转交海外审批，不能发起国内飞书审批");
     String openId = submissionOpenId(actor);
     boolean retryOriginal = input.path("retryOriginal").booleanValue();
     var existing = load(orderId, false);
     var requestedOrder = approvalOrder(db.state(false), orderId);
+    if (reuseSubmission(existing, retryOriginal)) requireReusableTransferredApproval(orderId, existing, requestedOrder);
+    else requireNotTransferred(orderId);
     String orderType = requestedOrder.path("type").asText();
     String approvalCode = null;
     JsonNode definition;
@@ -324,7 +334,7 @@ public class FeishuSalesApprovalService {
         db.state(state);
       }
       if ("草稿".equals(order.path("status").asText())) updateOrderStatus(state, order, "审批中");
-      var next = newSubmission(openId, selectedCode, definition, order, state.path("products"),
+      var next = newSubmission(openId, selectedCode, definition, order, state,
           OrderWarehouse.approval(input, selectedWarehouse), actor);
       preserveHistory(record, next);
       return claim(next, false);
@@ -333,9 +343,10 @@ public class FeishuSalesApprovalService {
     return dispatch(claim);
   }
 
-  private ObjectNode newSubmission(String openId, String approvalCode, JsonNode definition, JsonNode order, JsonNode products,
+  private ObjectNode newSubmission(String openId, String approvalCode, JsonNode definition, JsonNode order, JsonNode state,
       JsonNode input, Actor actor) {
-    require(!BusinessService.isTaxDeclaration(order), "海外退税订单须转交海外审批，不能发起国内飞书审批");
+    requireNotTransferred(order.path("id").asText());
+    JsonNode products = state.path("products");
     String orderId = order.path("id").asText();
     JsonNode approval = input;
     if ("预收款订单".equals(order.path("type").asText())) {
@@ -363,8 +374,14 @@ public class FeishuSalesApprovalService {
     }
     String ownerOpenId = FeishuSalesApprovalForm.requiresOwnerIdentity(mapper, definition) ? ownerOpenId(order) : "";
     var form = FeishuSalesApprovalForm.build(mapper, definition, order, products, approval, ownerOpenId);
+    if (BusinessService.isTaxDeclaration(order)) {
+      retainTaxApprovalDetails((ObjectNode) order, approval);
+      Objects.requireNonNull(taxTransfers, "Tax transfer service").validateSubmission(state, order, actor.name());
+      db.state(state);
+    }
     var record = db.object().put("orderId", orderId).put("orderType", order.path("type").asText()).put("approvalCode", approvalCode)
         .put("uuid", UUID.randomUUID().toString()).put("openId", openId).put("createdAt", CrmRepository.now());
+    if (BusinessService.isTaxDeclaration(order)) record.put("submittedBy", actor.name());
     // New multi-row proposals send the durable JSON number representation on their first call as well.
     record.set("form", PrepaymentPaymentDetails.hasDetails(order) ? db.parse(db.encode(form)) : form);
     record.set("orderSnapshot", order.deepCopy());
@@ -372,10 +389,55 @@ public class FeishuSalesApprovalService {
       var evidence = FeishuApprovalEvidence.plan(mapper, definition, order.path("attachments"));
       if (evidence != null) record.set(FeishuApprovalEvidence.FIELD, evidence);
     }
-    JushuitanCreditPushPolicy.markSubmission(record, order, products, jstEnvironment);
-    JushuitanCreditPushService.registerSubmission(db, record, order, products, jstEnvironment);
+    if (!BusinessService.isTaxDeclaration(order)) {
+      JushuitanCreditPushPolicy.markSubmission(record, order, products, jstEnvironment);
+      JushuitanCreditPushService.registerSubmission(db, record, order, products, jstEnvironment);
+    }
     db.audit(actor.name(), "发起飞书" + order.path("type").asText() + "审批：" + OrderNumbers.display(order));
     return record;
+  }
+
+  /** Keep the approved recipient and discounts in the source snapshot used by the overseas draft. */
+  private void retainTaxApprovalDetails(ObjectNode order, JsonNode input) {
+    for (String key : List.of("recipientName", "recipientPhone", "recipientAddress")) {
+      if (!input.has(key)) continue;
+      String value = input.path(key).asText().strip();
+      int max = switch (key) { case "recipientName" -> 100; case "recipientPhone" -> 50; default -> 500; };
+      require(value.length() <= max, "收货信息过长，请重新填写");
+      order.withObject("approvalDraft").put(key, value);
+    }
+    if (!input.has("discounts")) return;
+    var discounts = input.path("discounts");
+    var items = order.path("items");
+    require(discounts.isArray() && discounts.size() == items.size(), "请逐项填写商品折扣");
+    var saved = mapper.createArrayNode();
+    for (int i = 0; i < discounts.size(); i++) {
+      var value = discounts.get(i);
+      require((value.isNumber() || value.isTextual()) && value.asText().length() <= 64, "请填写有效的折扣");
+      BigDecimal discount;
+      try { discount = new BigDecimal(value.asText()).stripTrailingZeros(); }
+      catch (NumberFormatException invalid) { throw new ApiException("请填写有效的折扣"); }
+      require(discount.signum() >= 0 && discount.scale() <= 6
+          && discount.compareTo(new BigDecimal("999999999999.99")) <= 0, "请填写有效的折扣");
+      if (discount.scale() < 0) discount = discount.setScale(0);
+      saved.add(discount);
+      ((ObjectNode) items.get(i)).put("approvalDiscount", discount);
+    }
+    order.withObject("approvalDraft").set("discounts", saved);
+  }
+
+  private void requireNotTransferred(String orderId) {
+    require(db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", orderId).isEmpty(),
+        "订单已转交海外处理，不能重新发起国内审批");
+  }
+
+  private void requireReusableTransferredApproval(String orderId, JsonNode approval, JsonNode order) {
+    if (db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", orderId).isEmpty()) return;
+    require(approval != null && "APPROVED".equals(approval.path("status").asText())
+        && !approval.path("instanceCode").asText().isBlank() && !approval.path("uuid").asText().isBlank()
+        && BusinessService.isTaxDeclaration(approval.path("orderSnapshot"))
+        && BusinessService.isTaxDeclaration(order) && "已批准".equals(order.path("status").asText()),
+        "订单已转交海外处理，不能重新发起国内审批");
   }
 
   private String ownerOpenId(JsonNode order) {
@@ -730,7 +792,6 @@ public class FeishuSalesApprovalService {
       } else if (!instanceCode.equals(current.path("instanceCode").asText())
           || !current.path("status").asText().equals("PENDING")) return current;
       var order = approvalOrder(state, orderId);
-      require(!BusinessService.isTaxDeclaration(order), "海外退税订单不能通过国内飞书审批变更状态");
       require(SUBMITTABLE.contains(order.path("status").asText()), "CRM 订单状态已变化，请核对后处理");
       boolean completed = COMPLETED.contains(result);
       if (result.equals("CANCELED") && current.hasNonNull("cancelRequestedBy")) {
@@ -745,9 +806,13 @@ public class FeishuSalesApprovalService {
       if (!order.path("status").asText().equals(orderStatus)) updateOrderStatus(state, order, orderStatus);
       current.put("status", completed ? result : "PENDING");
       if (completed) current.remove(List.of("cancelRequestedBy", "cancelAttempt", "cancelLeaseUntil"));
-      if ("APPROVED".equals(result)) JushuitanCreditPushPolicy.enqueue(current, order);
-      JushuitanCreditPushService.registerLegacy(db, current);
+      if (!BusinessService.isTaxDeclaration(order)) {
+        if ("APPROVED".equals(result)) JushuitanCreditPushPolicy.enqueue(current, order);
+        JushuitanCreditPushService.registerLegacy(db, current);
+      }
       store(current);
+      if ("APPROVED".equals(result) && BusinessService.isTaxDeclaration(order))
+        Objects.requireNonNull(taxTransfers, "Tax transfer service").enqueueApproved(state, order, current);
       if (completed) db.audit("飞书审批", approvalAudit(result, order.path("type").asText()) + "：" + OrderNumbers.display(order));
       return current;
     });
@@ -852,7 +917,7 @@ public class FeishuSalesApprovalService {
     if (order == null) return false;
     var snapshot = record.path("orderSnapshot");
     if (!snapshot.isObject()) return false;
-    for (String field : List.of("id", "type", "customerId", "customer", "owner", "items", "total", "method", "note", "attachments", "approvalDraft", "paymentDetails"))
+    for (String field : List.of("id", "type", "customerId", "customer", "owner", "items", "total", "method", "note", "attachments", "approvalDraft", "paymentDetails", "taxDeclaration"))
       if (!snapshot.path(field).equals((left, right) -> left.isNumber() && right.isNumber()
           ? left.decimalValue().compareTo(right.decimalValue()) : left.equals(right) ? 0 : 1, order.path(field))) return false;
     return true;

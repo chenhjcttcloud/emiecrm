@@ -1,6 +1,7 @@
 import {moneyCents} from './orderMoney.js';
 import {copyReceiptVouchers} from './receiptVoucherModel.js';
 import {canonicalReceiptPaymentDetails,validReceiptDate} from './receiptPaymentDetailsModel.js';
+import {isTaxDeclarationOrder} from './taxTransferModel.js';
 export {validReceiptDate} from './receiptPaymentDetailsModel.js';
 
 export const receiptApprovalLabels = {
@@ -14,7 +15,7 @@ export const receiptApprovalCompletionKey = record => `${record.id}:${record.sta
 export const reservedReceiptOrderIds = rows => new Set((rows || []).filter(receiptApprovalActive)
   .flatMap(record => (record.allocations || []).map(line => line.orderId)));
 export const canWriteOffReceipt = orders => Boolean(orders?.length) && orders.every(order =>
-  ['销售订单','海外提货单'].includes(order.type) && order.source !== 'jushuitan-settlement');
+  !isTaxDeclarationOrder(order) && ['销售订单','海外提货单'].includes(order.type) && order.source !== 'jushuitan-settlement');
 export const receiptPaymentMethods = (methods, orders) => [...new Set([
   ...(methods || []).filter(method => method !== '预收款核销'), ...(canWriteOffReceipt(orders) ? ['预收款核销'] : []),
 ])];
@@ -35,6 +36,7 @@ export function buildReceiptApprovalRequest(input) {
   if (problem) throw Error(problem);
   const customer = db.customers.find(row => row.id === customerId);
   if (!customer) throw Error('请选择有效客户');
+  if (selected.some(isTaxDeclarationOrder)) throw Error('海外退税订单的收款和核销在海外 CRM 处理');
   if (!selected.length || selected.some(order => order.customerId !== customerId || order.status !== '已批准' || order.deletedAt))
     throw Error('请选择该客户已批准且未结清的订单');
   const reserved = reservedReceiptOrderIds(records);

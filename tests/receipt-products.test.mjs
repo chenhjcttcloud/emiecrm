@@ -11,6 +11,14 @@ test('receipt eligibility excludes canceled and deleted orders without changing 
  assert.equal(canReceiveOrder({...order,deletedAt:null}),true);
 });
 
+test('domestically approved tax orders never enter independent domestic receipt selection',()=>{
+ const tax={...order,type:'销售订单',taxDeclaration:true};
+ assert.equal(canReceiveOrder(tax),false);
+ assert.deepEqual([order,tax].filter(canReceiveOrder),[order]);
+ assert.equal(canReceiveOrder({...tax,taxDeclaration:false}),true);
+ assert.equal(canReceiveOrder({...order,type:'海外提货单'}),true,'Existing overseas pickup orders retain domestic eligibility');
+});
+
 test('a receipt snapshot keeps historical product values when the current catalog changes',()=>{
  const items=[{product:'p1',name:'历史商品',sku:'OLD-SKU',model:'旧型号',qty:'2',price:'4.00'}];
  assert.deepEqual(receiptProducts({items,itemsSource:'snapshot'},order,products),{items,itemsSource:'snapshot'});

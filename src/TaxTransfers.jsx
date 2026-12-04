@@ -58,11 +58,16 @@ export function TaxTransferSummary({order, transfer, error, problem, busy, onRet
   if (!view) return null;
   return <section className="tax-transfer-summary" aria-label="海外退税订单同步状态"><h3>海外退税订单 · 海外处理</h3>
     <TaxTransferStatus order={order} transfer={transfer} Badge={Badge}/>
-    <p>正式提交后同步至海外 CRM，并发起海外飞书审批。后续审批、收款和发货由海外 CRM 处理。</p>
+    <p>先完成国内飞书销售审批，通过后同步为海外已批准订单，无需海外再次发起订单审批。后续收款和发货由海外人员处理。</p>
+    <p>海外人员手工新建的订单、预收款和收款等仍按海外原流程审批。</p>
+    {transfer && transfer.domesticApprovalStatus !== 'APPROVED' && (order.status !== '已批准' || transfer.targetOrderId) && <p>{transfer.targetOrderId || transfer.status === 'SYNCED'
+      ? '此订单保留历史转交记录，海外状态以现有记录为准，不会自动补发或提升审批结果。' : '此订单保留旧版转交记录，请先核对海外接收情况再处理。'}</p>}
     {view.targetOrderId && <p>海外订单编号：{view.targetOrderId}</p>}
     {view.message && <p role={view.canRetry ? 'status' : undefined}>{view.message}</p>}
+    {transfer?.status === 'REVIEW_REQUIRED' && <p role="status">原转交结果需要人工核对，请先确认海外是否已有订单，避免重复创建。</p>}
+    {transfer?.status === 'BLOCKED' && <p role="status">同步已暂停，请联系管理员核对原国内审批和转交记录。</p>}
     {problem && <p className="system-error" role="status">{problem}</p>}
-    {error && <p className="system-error" role="alert">同步状态读取失败：{error}</p>}
+    {error && (order.status === '已批准' || transfer) && <p className="system-error" role="alert">同步状态读取失败：{error}</p>}
     {view.canRetry && onRetry && <button type="button" className="secondary" disabled={busy} onClick={onRetry}>{busy ? '正在重试…' : '重试同步海外'}</button>}
   </section>;
 }
