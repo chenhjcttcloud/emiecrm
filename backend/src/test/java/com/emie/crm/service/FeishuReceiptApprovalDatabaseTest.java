@@ -325,7 +325,7 @@ class FeishuReceiptApprovalDatabaseTest {
     var transaction = new org.springframework.transaction.support.TransactionTemplate(manager);
     assertTrue(assertThrows(ApiException.class, () -> transaction.execute(status -> business.save(body, finance)))
         .getMessage().contains("收款须通过飞书审批"));
-    var backup = mapper.valueToTree(business.backup());
+    var backup = mapper.valueToTree(business.backup(finance));
     ((ObjectNode) backup.at("/state/orders/0")).put("paid", 25);
     ((com.fasterxml.jackson.databind.node.ArrayNode) backup.path("receipts")).addObject()
         .put("id", "forged").put("order", "sale-1").put("amount", 25).put("customerId", "c1")
@@ -394,7 +394,7 @@ class FeishuReceiptApprovalDatabaseTest {
     assertEquals(100,db.state(false).at("/orders/0/paid").asInt());
     assertEquals(30,db.state(false).at("/orders/1/paid").asInt());
     assertEquals(30,db.state(false).at("/customers/0/balance").asInt());
-    var backup=(ObjectNode)mapper.valueToTree(business.backup());
+    var backup=(ObjectNode)mapper.valueToTree(business.backup(finance));
     assertEquals(java.util.Base64.getEncoder().encodeToString(proof),backup.path("assets")
         .path(proofUrl.substring(AssetService.PREFIX.length())).path("data").asText());
     assertTrue(backup.path("assets").has(oldUrl.substring(AssetService.PREFIX.length())),"原订单移除附件后，收款审批冻结快照仍须备份原图");
@@ -823,6 +823,57 @@ class FeishuReceiptApprovalDatabaseTest {
     verify(client, never()).create(any(), any(), any(), any());
   }
 
+  @Test void approvedCreditFreightIsCollectedOnceWithoutRewritingTheOriginalOrderOrSalesApproval() {
+    var state = db.state(false); var originalOrder = (ObjectNode) state.at("/orders/0");
+    originalOrder.put("total", 1000); ((ObjectNode) originalOrder.path("items").get(0)).put("price", 1000);
+    db.state(state); var originalApproval = originalSalesApproval().deepCopy();
+    var shipment = ApprovedCreditExecutionTest.approvedShipment(mapper, originalOrder, 1020, 20);
+    jdbc.update("INSERT INTO jst_shipments(order_id,payload) VALUES('sale-1',?)", db.encode(shipment));
+    var input = input("credit-freight-receipt", false).put("amount", 1020);
+    ((ObjectNode) input.at("/allocations/0")).put("amount", 1020);
+    first.create(input, finance); var pending = record("credit-freight-receipt");
+    assertEquals(1020, pending.at("/allocations/0/executionSnapshot/total").asInt());
+    assertEquals(20, pending.at("/allocations/0/executionSnapshot/freight").asInt());
+    assertEquals(0, db.state(false).at("/orders/0/paid").asInt()); assertTrue(db.documents("receipts", false, 0).isEmpty());
+    when(client.instance(pending.path("instanceCode").asText())).thenReturn(approvedInstance(pending));
+    assertTrue(first.sync("credit-freight-receipt", reader).path("approval").path("booked").asBoolean());
+    first.sync("credit-freight-receipt", reader);
+    assertEquals(1000, db.state(false).at("/orders/0/total").asInt());
+    assertEquals(1020, db.state(false).at("/orders/0/paid").asInt());
+    assertEquals(1, db.documents("receipts", false, 0).size());
+    assertEquals(1020, db.documents("receipts", false, 0).getFirst().path("amount").asInt());
+    assertEquals(originalApproval, originalSalesApproval());
+    var backup = mapper.valueToTree(business.backup(finance));
+    var transaction = new org.springframework.transaction.support.TransactionTemplate(manager);
+    transaction.execute(status -> { business.restore(backup, finance); return null; });
+    assertEquals(1020, db.state(false).at("/orders/0/paid").asInt());
+    ((ObjectNode) backup.at("/jstShipments/0/executionApproval")).put("instanceCode", "forged-change-instance");
+    assertThrows(ApiException.class, () -> transaction.execute(status -> { business.restore(backup, finance); return null; }));
+    assertEquals(1020, db.state(false).at("/orders/0/paid").asInt());
+  }
+
+  @Test void anOlderReceiptCannotBookAfterAChangedCreditContractHasBeenApplied() {
+    first.create(input("credit-before-change", false), finance); var pending = record("credit-before-change");
+    var shipment = ApprovedCreditExecutionTest.approvedShipment(mapper, db.state(false).at("/orders/0"), 120, 20);
+    jdbc.update("INSERT INTO jst_shipments(order_id,payload) VALUES('sale-1',?)", db.encode(shipment));
+    when(client.instance(pending.path("instanceCode").asText())).thenReturn(approvedInstance(pending));
+    var result = first.sync("credit-before-change", reader).path("approval");
+    assertEquals("APPROVED", result.path("status").asText()); assertFalse(result.path("booked").asBoolean());
+    assertTrue(result.path("bookingError").asText().contains("执行信息已变化"));
+    assertEquals(0, db.state(false).at("/orders/0/paid").asInt()); assertTrue(db.documents("receipts", false, 0).isEmpty());
+  }
+
+  @Test void aBackupCannotImportAClaimedChangeApprovalIntoAnUnverifiedShipment() {
+    var shipment = ApprovedCreditExecutionTest.approvedShipment(mapper, db.state(false).at("/orders/0"), 120, 20);
+    jdbc.update("INSERT INTO jst_shipments(order_id,payload) VALUES('sale-1',?)", db.encode(shipment));
+    var backup = mapper.valueToTree(business.backup(finance)); jdbc.update("DELETE FROM jst_shipments");
+    var transaction = new org.springframework.transaction.support.TransactionTemplate(manager);
+    var failure = assertThrows(ApiException.class,
+        () -> transaction.execute(status -> { business.restore(backup, finance); return null; }));
+    assertTrue(failure.getMessage().contains("不能从备份导入未经核对的飞书订单变更审批"));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM jst_shipments", Integer.class));
+  }
+
   @Test void latestBackupAfterCustomerRenameCanRestoreButCannotAlterApprovedMoney() {
     jdbc.update("DELETE FROM feishu_order_approvals");
     first.create(input("rename-then-backup", false), finance);
@@ -833,7 +884,7 @@ class FeishuReceiptApprovalDatabaseTest {
     var body = mapper.createObjectNode().put("revision", current.path("revision").asLong()); body.set("data", current);
     var transaction = new org.springframework.transaction.support.TransactionTemplate(manager);
     transaction.execute(status -> business.save(body, finance));
-    var backup = mapper.valueToTree(business.backup());
+    var backup = mapper.valueToTree(business.backup(finance));
     assertEquals("新客户名称", backup.at("/receipts/0/customer").asText());
     transaction.execute(status -> {business.restore(backup, finance); return null;});
     assertEquals(100, db.state(false).at("/orders/0/paid").asInt());

@@ -1,0 +1,265 @@
+// Synthetic browser regression: every API response is local fixture data.
+// Never connects to a business database, production CRM, Feishu, or ERP.
+// PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs UI_BROWSER_EXECUTABLE=/path/to/chrome node tests/order-revision-ui.mjs
+import assert from 'node:assert/strict';
+import {fileURLToPath} from 'node:url';
+import {createServer} from 'vite';
+
+const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
+const root = fileURLToPath(new URL('../', import.meta.url));
+const orderId = 'fixture-order';
+const orderNumber = 'N2612110014';
+const oldSoId = orderNumber;
+const newSoId = 'CRM-00112233445566778899aabbccddeeff';
+const revisionPath = 'orders/' + orderId + '/revisions';
+const reopenLabel = '核对并开始修改';
+const scenarios = ['reopen', 'reopen-read-fails', 'paused', 'direct', 'non-credit', 'direct-funded', 'unknown', 'not-cancelled', 'has-receipt', 'stale', 'history'];
+const blockedReasons = {
+  'not-cancelled': '聚水潭原单尚未取消，不能修改订单核心资料',
+  'has-receipt': '订单已有收款，不能开始修订',
+  'direct-funded': '订单已有收款，不能开始修订',
+  'unknown': '原聚水潭推单结果待核对，请先核对原任务',
+};
+let scenario, stored, reopened;
+const requests = [], errors = [], unexpected = [], externalRequests = [], reports = [];
+
+function fixture() {
+  return {revision: 17,
+    customers: [
+      {id: 'c1', name: '原客户', owner: '测试员', balance: 0},
+      {id: 'c2', name: '新客户', owner: '测试员', balance: 0},
+    ],
+    products: [{id: 'p1', name: '测试商品', model: '测试型号', source: 'jushuitan',
+      enabled: true, jstSku: 'TEST', price: 100}],
+    orders: [{id: orderId, orderNumber, type: '销售订单', status: '草稿',
+      customerId: 'c1', customer: '原客户', owner: '测试员', total: 100,
+      paid: ['has-receipt','direct-funded'].includes(scenario) ? 5 : 0,
+      items: [{product: 'p1', qty: 1, price: 100}], note: '原备注', attachments: [],
+      approvalDraft: {creditFulfillment: scenario !== 'non-credit', shopId: '15', shopName: '测试员',
+        warehouseId: '1', warehouseName: '测试仓库', logisticsMode: 'WAREHOUSE',
+        recipientName: '原收件人', recipientPhone: '00000000000',
+        recipientProvince: '广东省', recipientCity: '深圳市', recipientDistrict: '龙岗区',
+        recipientAddress: '隔离测试路10号'},
+      created: '2026-12-11 15:00:00', updated: '2026-12-11 15:25:21'}]};
+}
+
+function revision(status = 'DRAFT') {
+  return {id: 'revision-1', orderId, revisionNo: 1, status, oldSoId, oldOId: 123,
+    newSoId, approvalStatus: 'REJECTED', operator: '测试员', createdAt: '2026-12-11T08:00:00Z'};
+}
+
+function approval() {
+  return {orderId, status: 'REJECTED', instanceCode: 'fixture-instance', retryVersion: 'fixture-version',
+    ...(reopened || ['direct','non-credit','direct-funded'].includes(scenario) ? {} : {creditPush: {status: scenario === 'paused' ? 'PAUSED' : scenario === 'unknown' ? 'UNKNOWN' : 'ACCEPTED', soId: oldSoId, ...(scenario === 'paused' || scenario === 'unknown' ? {} : {oId: 123})}})};
+}
+
+function shipment() {
+  return reopened || ['direct','non-credit','direct-funded','paused','unknown'].includes(scenario) ? null : {orderId, status: scenario === 'not-cancelled' ? 'ACCEPTED' : 'CANCELLED',
+    nativeStatus: scenario === 'not-cancelled' ? 'WaitPay' : 'Cancelled',
+    soId: oldSoId, oId: 123, creditFulfillment: true, shipments: []};
+}
+
+function revisionResponse() {
+  const historical = scenario === 'history';
+  return {canReopen: !reopened && ['reopen', 'reopen-read-fails', 'paused', 'stale'].includes(scenario),
+    editMode: reopened ? 'ACTIVE_REVISION' : scenario === 'direct' ? 'DIRECT' : ['reopen','reopen-read-fails','paused','stale'].includes(scenario) ? 'REVISION' : 'BLOCKED',
+    canEditCore: reopened || scenario === 'direct', nextStep: scenario === 'direct' ? '原订单未产生 ERP 执行任务，可直接修改后重新提交。' : scenario === 'paused' ? '原推送任务尚未发送，可以归档后开始修改。' : '',
+    reason: blockedReasons[scenario] || '', activeRevision: reopened ? revision() : null,
+    rows: reopened ? [revision()] : historical ? [revision('SUBMITTED')] : []};
+}
+
+const server = await createServer({root, configFile: false, logLevel: 'error',
+  server: {host: '127.0.0.1', port: 0, hmr: false},
+  plugins: [{name: 'order-revision-fixture', configureServer(server) {
+    server.middlewares.use(async (req, res, next) => {
+      if (!req.url.startsWith('/api/')) return next();
+      const url = new URL(req.url, 'http://127.0.0.1'), path = url.pathname.slice(5);
+      const request = {scenario, path, method: req.method};
+      requests.push(request);
+      const respond = (status, data) => {
+        res.writeHead(status, {'Content-Type': 'application/json'});
+        res.end(JSON.stringify(data));
+      };
+      try {
+        if (req.method !== 'GET') {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          request.body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+          if (req.method === 'POST' && path === revisionPath) {
+            assert(['reopen', 'reopen-read-fails', 'paused', 'stale'].includes(scenario), 'Blocked scenarios must not request a revision');
+            assert.equal(request.body.revision, stored.revision);
+            if (scenario === 'stale') return respond(409, {error: '数据已由其他操作更新，请刷新后重试'});
+            assert.equal(reopened, false, 'One click must not create a second revision');
+            reopened = true;
+            stored = {...stored, revision: stored.revision + 1};
+            return respond(200, {state: stored, revision: revision()});
+          }
+          if (req.method === 'POST' && path === 'state' && ['reopen','paused','direct','non-credit'].includes(scenario)) {
+            assert(reopened || ['direct','non-credit'].includes(scenario), 'Core draft changes require a confirmed revision or an order without any execution task');
+            assert.equal(request.body.revision, stored.revision);
+            assert.equal(request.body.data.orders.length, 1);
+            assert.equal(request.body.data.orders[0].id, orderId);
+            assert.equal(request.body.data.orders[0].orderNumber, orderNumber);
+            assert.equal(request.body.data.orders[0].status, '草稿');
+            assert.equal(request.body.data.orders[0].paid, 0);
+            stored = {...request.body.data, revision: stored.revision + 1};
+            return respond(200, stored);
+          }
+          unexpected.push(request);
+          return respond(405, {error: 'Synthetic fixture forbids this write'});
+        }
+
+        const record = approval(), ship = shipment();
+        let data;
+        if (path === 'status') data = {setup: true, loginRequired: true, testMode: true};
+        else if (path === 'me') data = {name: 'fixture', displayName: '测试员', role: '销售',
+          permissions: ['business.read', 'business.write', 'payment.write']};
+        else if (path === 'state') data = stored;
+        else if (path === revisionPath) {
+          if (scenario === 'reopen-read-fails' && reopened) return respond(503,{error:'读取修订条件失败，请重试'});
+          data = revisionResponse();
+        }
+        else if (path === 'orders/list') data = {displayOnly: true, rows: stored.orders,
+          total: 1, page: 1, pageSize: 20, summary: {orderCount: 1, pendingCount: 0, total: '100.00'},
+          options: {customers: ['原客户', '新客户'], owners: ['测试员'], statuses: ['草稿']},
+          shipments: ship ? {[orderId]: ship} : {}};
+        else if (path === 'feishu/approvals') data = [record];
+        // The draft path must work without an available approval submission route.
+        else if (path === 'feishu/approvals/config') data = {enabled: false, canSubmit: false, salesEnabled: false};
+        else if (path === 'jst/shipments') data = ship ? [ship] : [];
+        else if (path === 'jst/config') data = {configured: true, environment: 'sandbox'};
+        else if (path === 'jst/credit-shipping-options') data = {enabled: true, mode: 'CREDIT',
+          accountingMode: 'ON_ACCOUNT_TENDER', creditTermDescription: '隔离测试账期设置',
+          shops: [{id: 15, name: '测试员'}], warehouses: [{id: 1, name: '测试仓库'}]};
+        else if (path.endsWith('/history')) data = {entries: []};
+        else if (path.endsWith('/flow')) data = {nodes: [], timeline: []};
+        else if (['auth/feishu/config', 'feishu/receipt-approvals/config', 'tax-transfers/config'].includes(path)) data = {enabled: false};
+        else if (path === 'system/users') data = [{name: 'fixture', displayName: '测试员', status: '启用'}];
+        else if (path === 'jst/warehouses') data = [{id: 1, name: '测试仓库'}];
+        else if (['system/payment-methods', 'feishu/receipt-approvals', 'tax-transfers', 'jst/logistics-companies'].includes(path)) data = [];
+        else {unexpected.push(request); return respond(404, {error: 'Unknown synthetic fixture API'});}
+        return respond(200, data);
+      } catch (error) {
+        unexpected.push({...request, error: error.message});
+        return respond(500, {error: 'Synthetic fixture assertion failed: ' + error.message});
+      }
+    });
+  }}]});
+
+let browser;
+try {
+  await server.listen();
+  const origin = new URL(server.resolvedUrls.local[0]).origin;
+  browser = await chromium.launch({headless: true, ...(process.env.UI_BROWSER_EXECUTABLE ?
+    {executablePath: process.env.UI_BROWSER_EXECUTABLE} : {})});
+  for (scenario of scenarios) {
+    stored = fixture(); reopened = false;
+    const before = structuredClone(stored), start = requests.length;
+    const context = await browser.newContext({viewport: {width: 1440, height: 1200}, serviceWorkers: 'block'});
+    await context.addInitScript(() => sessionStorage.setItem('crm-token', 'synthetic-order-revision-fixture'));
+    await context.route('**/*', route => {
+      if (new URL(route.request().url()).origin === origin) return route.continue();
+      externalRequests.push(route.request().url());
+      return route.abort();
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    page.on('pageerror', error => errors.push({scenario, error: error.message}));
+    page.on('console', message => {
+      if (/Encountered two children with the same key/.test(message.text())) errors.push({scenario, error: message.text()});
+    });
+    await page.goto(origin + '/#sales-orders');
+    await page.locator('.order-menu-trigger').first().click();
+    const menu=page.getByRole('group', {name: '订单操作', exact: true});
+    assert.equal(await menu.getByRole('button', {name:'修改并重新提交', exact:true}).count(),scenario === 'non-credit' ? 0 : 1);
+    assert.equal(await menu.getByRole('button', {name:'重新发起飞书审批', exact:true}).count(),0);
+    assert.equal(await menu.getByRole('button', {name:'修改备注和附件', exact:true}).count(),0);
+    await page.getByRole('group', {name: '订单操作', exact: true})
+      .getByRole('button', {name: scenario === 'non-credit' ? '编辑' : '修改并重新提交', exact: true}).click();
+    const dialog = page.getByRole('dialog', {name: '订单与收款表单', exact: true});
+    await dialog.waitFor();
+    const panel = dialog.getByRole('region', {name: '订单修订与重审', exact: true});
+    if (scenario !== 'non-credit') await panel.waitFor();
+    const quantity = dialog.getByRole('spinbutton', {name: '数量', exact: true});
+    const price = dialog.getByRole('spinbutton', {name: '销售价', exact: true});
+    const customer = dialog.getByRole('button', {name: /^客户名称，/});
+    const recipient = dialog.getByRole('textbox', {name: '收货人', exact: true});
+    const phone = dialog.getByRole('textbox', {name: '收货电话', exact: true});
+    const address = dialog.getByRole('textbox', {name: '详细地址', exact: true});
+    const coreFields=scenario === 'non-credit' ? [quantity,price,customer] : [quantity,price,customer,recipient,phone,address];
+    if (scenario === 'direct') await page.waitForFunction(() => !document.querySelector('input[aria-label="数量"]').disabled);
+    for (const field of coreFields) assert.equal(await field.isDisabled(), !['direct','non-credit'].includes(scenario));
+    if (!['direct','non-credit'].includes(scenario)) {
+      assert(await dialog.getByRole('button', {name: '请先核对并开始修改', exact:true}).isDisabled());
+      assert.equal(await dialog.getByRole('button', {name: '保存备注和附件', exact:true}).isDisabled(), false);
+    }
+
+    if (scenario === 'reopen-read-fails') {
+      await panel.getByRole('button', {name: reopenLabel, exact:true}).click();
+      await panel.getByRole('alert').filter({hasText:'读取修订条件失败，请重试'}).waitFor();
+      for (const field of coreFields) assert(await field.isDisabled());
+      assert(await dialog.getByRole('button', {name:'请先核对并开始修改',exact:true}).isDisabled());
+      assert.equal(stored.orders[0].customerId,before.orders[0].customerId);
+      assert.deepEqual(stored.orders[0].items,before.orders[0].items);
+    } else if (['reopen','paused','direct','non-credit'].includes(scenario)) {
+      if (!['direct','non-credit'].includes(scenario)) {
+        const confirmed=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/'+revisionPath&&response.request().method()==='GET');
+        await panel.getByRole('button', {name: reopenLabel, exact: true}).click();
+        assert.equal((await confirmed).status(),200);
+      }
+      else if (scenario === 'direct') {
+        await panel.getByText('原订单未产生 ERP 执行任务，可直接修改后重新提交。', {exact:true}).waitFor();
+        assert.equal(await panel.getByRole('button', {name: reopenLabel, exact:true}).count(), 0);
+      }
+      await page.waitForFunction(() => !document.querySelector('input[aria-label="数量"]').disabled);
+      for (const field of coreFields) assert.equal(await field.isDisabled(), false);
+      if (!['direct','non-credit'].includes(scenario)) assert.match(await panel.innerText(), /保留原\s*CRM\s*单号/);
+      await quantity.fill('3'); await price.fill('42.8333');
+      await customer.click();
+      await page.getByRole('option', {name: '新客户', exact: true}).click();
+      if (scenario !== 'non-credit') {await recipient.fill('新收件人'); await phone.fill('11111111111'); await address.fill('隔离测试新路20号');}
+      assert.equal(await quantity.inputValue(), '3'); assert.equal(await price.inputValue(), '42.8333');
+      if (scenario !== 'non-credit') {assert.equal(await recipient.inputValue(), '新收件人'); assert.equal(await address.inputValue(), '隔离测试新路20号');}
+      const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/state' && response.request().method() === 'POST');
+      await dialog.getByRole('button', {name: '保存草稿', exact: true}).click();
+      assert.equal((await saved).status(), 200);
+      await page.waitForFunction(() => !document.querySelector('.dialog-layer.is-open'));
+      const order = stored.orders[0];
+      assert.equal(order.id, before.orders[0].id); assert.equal(order.orderNumber, orderNumber);
+      assert.equal(order.customerId, 'c2'); assert.equal(order.customer, '新客户');
+      assert.equal(Number(order.items[0].qty), 3); assert.equal(Number(order.items[0].price), 42.8333);
+      assert.equal(order.total, 128.5); assert.equal(order.paid, 0); assert.equal(order.status, '草稿');
+      if (scenario !== 'non-credit') {
+        assert.equal(order.approvalDraft.recipientName, '新收件人');
+        assert.equal(order.approvalDraft.recipientPhone, '11111111111');
+        assert.equal(order.approvalDraft.recipientAddress, '隔离测试新路20号');
+      }
+      assert.deepEqual(stored.customers, before.customers); assert.deepEqual(stored.products, before.products);
+    } else if (scenario === 'stale') {
+      await panel.getByRole('button', {name: reopenLabel, exact: true}).click();
+      await panel.getByRole('alert').filter({hasText: '数据已由其他操作更新，请刷新后重试'}).waitFor();
+      for (const field of coreFields) assert(await field.isDisabled());
+      assert.deepEqual(stored, before);
+    } else if (scenario === 'history') {
+      await panel.getByText(newSoId, {exact: true}).waitFor();
+      assert((await panel.innerText()).includes(oldSoId));
+      assert.equal(await panel.getByRole('button', {name: reopenLabel, exact: true}).count(), 0);
+      assert.deepEqual(stored, before);
+    } else {
+      await panel.getByText(blockedReasons[scenario], {exact: true}).waitFor();
+      assert.equal(await panel.getByRole('button', {name: reopenLabel, exact: true}).count(), 0);
+      for (const field of coreFields) assert(await field.isDisabled());
+      assert.deepEqual(stored, before);
+    }
+    const writes = requests.slice(start).filter(request => request.method !== 'GET');
+    assert.deepEqual(writes.map(request => request.path), ['reopen','paused'].includes(scenario) ? [revisionPath, 'state'] : ['direct','non-credit'].includes(scenario) ? ['state'] : ['stale','reopen-read-fails'].includes(scenario) ? [revisionPath] : []);
+    reports.push({scenario, coreEditable: ['reopen','paused','direct','non-credit'].includes(scenario), crmIdentityRetained: true,
+      writes: writes.map(request => ({method: request.method, path: request.path}))});
+    await context.close();
+  }
+  assert.deepEqual(errors, []); assert.deepEqual(unexpected, []); assert.deepEqual(externalRequests, []);
+  console.log(JSON.stringify({passed: true, reports, externalNetworkRequests: 0,
+    approvalOrErpOrReceiptWrites: 0}, null, 2));
+} finally {
+  await browser?.close(); await server.close();
+}

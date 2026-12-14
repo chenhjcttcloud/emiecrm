@@ -132,7 +132,7 @@ class JushuitanCreditOrderTransportTest {
     when(client.query(eq("/open/orders/single/query"), any())).thenThrow(new ApiException("lookup unavailable"));
     assertThrows(JushuitanCreditPushService.Blocked.class, () -> transport.push(numbered(NUMBER, "number-first")));
     assertFalse(saved().path("upstreamAttempted").asBoolean());
-    verify(client, never()).upload(any()); verify(queue, never()).renew(any());
+    verify(client, never()).upload(any()); verify(queue, times(4)).renew(any());
   }
 
   @Test void unknownNumberedUploadOnlyQueriesTheFrozenShopAndNeverResends() throws Exception {
@@ -150,7 +150,7 @@ class JushuitanCreditOrderTransportTest {
     });
     assertEquals("SHIPPED", transport.push(retry).path("status").asText());
     assertEquals(original, saved().path("request")); verify(client, times(1)).upload(any());
-    verify(queue, times(1)).renew(any()); verify(client, times(2)).query(eq("/open/orders/single/query"), any());
+    verify(queue, times(3)).renew(any()); verify(client, times(2)).query(eq("/open/orders/single/query"), any());
   }
 
   @Test void anUnrelatedBusinessNumberCannotAuthorizeOrReplaceThePersistedFrozenSnapshot() throws Exception {
@@ -201,7 +201,7 @@ class JushuitanCreditOrderTransportTest {
     });
     assertEquals("ACCEPTED", transport.push(numbered(SO, "legacy-recovery")).path("status").asText());
     assertEquals(frozen, saved().path("request")); assertEquals(SO + "-PAY", saved().at("/request/pay/outer_pay_id").asText());
-    verify(client, never()).upload(any()); verify(queue, never()).renew(any()); verify(shipments, never()).validateCreditRequest(any());
+    verify(client, never()).upload(any()); verify(queue, times(1)).renew(any()); verify(shipments, never()).validateCreditRequest(any());
   }
 
   private JushuitanCreditPushService.Submission submitted(String approvalUuid,String instanceCode,String identity) throws Exception {
@@ -295,7 +295,7 @@ class JushuitanCreditOrderTransportTest {
     assertEquals(OLD_REMARK,saved().path("request").path("remark").asText());
     assertFalse(saved().path("request").has("labels"));
     assertEquals(SO+"-PAY",saved().path("request").path("pay").path("outer_pay_id").asText());
-    verify(client,never()).upload(any());verify(shipments,never()).validateCreditRequest(any());verify(queue,never()).renew(any());
+    verify(client,never()).upload(any());verify(shipments,never()).validateCreditRequest(any());verify(queue,times(1)).renew(any());
     verify(db,never()).receipt(any());verify(db,never()).state(any(JsonNode.class));
   }
 
@@ -315,7 +315,7 @@ class JushuitanCreditOrderTransportTest {
       return upload(true,"123",SO);
     });
     assertEquals("ACCEPTED",transport.push(retry).path("status").asText());assertEquals(original,saved().path("request"));
-    verify(client,times(1)).upload(any());verify(queue).renew(retry);verify(client,never()).query(eq("/open/orders/single/query"),any());
+    verify(client,times(1)).upload(any());verify(queue,times(2)).renew(retry);verify(client,never()).query(eq("/open/orders/single/query"),any());
     assertEquals(0,saved().path("snapshot").path("paid").asInt());verify(db,never()).receipt(any());verify(db,never()).state(any(JsonNode.class));
   }
 
@@ -367,7 +367,7 @@ class JushuitanCreditOrderTransportTest {
       assertEquals(10,actual.path("pay").path("amount").asInt());
       assertEquals("账期挂账（非实收）",actual.path("pay").path("payment").asText());
       assertEquals(0,record.path("snapshot").path("paid").asInt()); assertFalse(record.has("effectiveOrder"));
-      verify(queue).renew(submission);
+      verify(queue,times(2)).renew(submission);
       return upload(true,"123",SO);
     });
     var result=transport.push(submission);
@@ -388,10 +388,11 @@ class JushuitanCreditOrderTransportTest {
     doThrow(new ApiException("仓库不存在")).when(shipments).validateCreditRequest(any());
     assertThrows(JushuitanCreditPushService.Blocked.class,()->transport.push(submission()));
     assertFalse(saved().path("upstreamAttempted").asBoolean()); assertFalse(saved().path("busy").asBoolean());
-    verify(queue,never()).renew(any()); verify(client,never()).upload(any());
+    verify(queue,times(1)).renew(any()); verify(client,never()).upload(any());
+    String beforeLostLease = persisted;
     doNothing().when(shipments).validateCreditRequest(any()); when(queue.renew(any())).thenReturn(false);
     assertThrows(JushuitanCreditPushService.Blocked.class,()->transport.push(submission()));
-    assertFalse(saved().path("upstreamAttempted").asBoolean()); verify(client,never()).upload(any());
+    assertEquals(beforeLostLease,persisted); verify(client,never()).upload(any());
   }
 
   @Test void refusesOtherShipmentIdentityOrExistingSalesDocument() throws Exception {
@@ -416,7 +417,7 @@ class JushuitanCreditOrderTransportTest {
     });
     var result=transport.push(retry);
     assertEquals("SHIPPED",result.path("status").asText()); assertEquals("Sent",result.path("nativeStatus").asText());
-    assertEquals(first,saved().path("request")); verify(client,times(1)).upload(any()); verify(queue,times(1)).renew(any());
+    assertEquals(first,saved().path("request")); verify(client,times(1)).upload(any()); verify(queue,times(3)).renew(any());
   }
 
   @Test void uploadSuccessRequiresMatchingSoAndStrictPositiveIntegralOrderId() throws Exception {
@@ -451,7 +452,7 @@ class JushuitanCreditOrderTransportTest {
     });
     assertEquals("ACCEPTED",transport.push(retry).path("status").asText());
     verify(client,times(2)).upload(any()); verify(client,never()).query(eq("/open/orders/single/query"),any());
-    verify(queue).renew(retry);
+    verify(queue,times(2)).renew(retry);
     verify(db,times(1)).audit(eq("SYSTEM"),eq("飞书审批自动账期推送：o1"),any(JsonNode.class));
   }
 
@@ -466,7 +467,7 @@ class JushuitanCreditOrderTransportTest {
     var failure=assertThrows(JushuitanCreditPushService.Blocked.class,()->transport.push(retry));
     assertTrue(failure.getMessage().contains("不能修改冻结请求")); assertEquals(frozen,saved().path("request"));
     assertTrue(saved().path("confirmedRejected").asBoolean()); assertTrue(saved().path("upstreamAttempted").asBoolean());
-    verify(client,times(1)).upload(any()); verify(queue,never()).renew(retry);
+    verify(client,times(1)).upload(any()); verify(queue,times(1)).renew(retry);
   }
 
   @Test void staleUploadCompletionCannotOverwriteNewerReconciledShipmentStatus() throws Exception {
@@ -543,5 +544,180 @@ class JushuitanCreditOrderTransportTest {
     persisted=previous.toString();
     assertThrows(JushuitanCreditPushService.Blocked.class,()->transport.push(submission()));
     assertEquals("SF.5",saved().path("request").path("lc_id").asText());verify(client,never()).upload(any());
+  }
+
+  @Test void revisionRechecksTheArchivedCancellationBeforeUploadButUnknownRecoveryOnlyQueriesTheNewIdentity() throws Exception {
+    var submission = submitted("revision-approval", "", "revision-submission");
+    var origin = mapper.createObjectNode().put("soId", "N2611260001").put("oId", 99);
+    try (var revisions = mockStatic(OrderRevisionService.class)) {
+      revisions.when(() -> OrderRevisionService.executionOrigin(db, "o1", SO)).thenReturn(origin);
+      doAnswer(call -> {
+        assertFalse(saved().path("upstreamAttempted").asBoolean());
+        verify(client, never()).upload(any());
+        return null;
+      }).when(shipments).verifyCancelledCreditRevision(origin);
+      when(client.upload(any())).thenAnswer(call -> {
+        verify(shipments).verifyCancelledCreditRevision(origin);
+        verify(queue,times(2)).renew(submission);
+        assertEquals(SO, ((JsonNode) call.getArgument(0)).get(0).path("so_id").asText());
+        throw new ApiException("isolated uncertain write");
+      });
+
+      assertEquals("UNKNOWN", transport.push(submission).path("status").asText());
+      assertEquals("ACCEPTED", transport.reconcile(submission).path("status").asText());
+
+      revisions.verify(() -> OrderRevisionService.executionOrigin(db, "o1", SO), times(1));
+      verify(shipments, times(1)).verifyCancelledCreditRevision(origin);
+      verify(client, times(1)).upload(any());
+      assertEquals(SO, saved().path("soId").asText());
+      assertEquals("o1", saved().path("snapshot").path("id").asText());
+      verify(db, never()).receipt(any());
+    }
+  }
+
+  @Test void restoredOrUnverifiableOldCancellationBlocksRevisionBeforeAnyNewErpWrite() throws Exception {
+    var submission = submitted("revision-approval", "", "revision-submission");
+    var origin = mapper.createObjectNode().put("soId", "N2611260001").put("oId", 99);
+    try (var revisions = mockStatic(OrderRevisionService.class)) {
+      revisions.when(() -> OrderRevisionService.executionOrigin(db, "o1", SO)).thenReturn(origin);
+      doThrow(new ApiException("原聚水潭单不再是已取消状态，不能推送修订单"))
+          .when(shipments).verifyCancelledCreditRevision(origin);
+
+      var failure = assertThrows(JushuitanCreditPushService.Blocked.class, () -> transport.push(submission));
+
+      assertTrue(failure.getMessage().contains("已取消"));
+      assertFalse(saved().path("upstreamAttempted").asBoolean());
+      assertEquals("FAILED", saved().path("status").asText());
+      verify(queue, times(1)).renew(any());
+      verify(client, never()).upload(any());
+    }
+  }
+
+  @Test void aDefinitelyRejectedRevisionRetriesItsReservedExternalIdentityWithoutAnotherShipmentOrCashEntry() throws Exception {
+    var first = submitted("revision-approval", "", "revision-submission");
+    var origin = mapper.createObjectNode().put("soId", "N2611260001").put("oId", 99);
+    try (var revisions = mockStatic(OrderRevisionService.class)) {
+      revisions.when(() -> OrderRevisionService.executionOrigin(db, "o1", SO)).thenReturn(origin);
+      when(client.upload(any())).thenReturn(upload(false, "0", SO), upload(true, "123", SO));
+      assertEquals("FAILED", transport.push(first).path("status").asText());
+      var frozen = saved().path("request").deepCopy();
+      var retry = new JushuitanCreditPushService.Submission(first.orderId(), first.soId(), first.approvalUuid(),
+          first.instanceCode(), first.environment(), first.orderSnapshot(), first.products(), first.input(),
+          "revision-retry-attempt", first.policyVersion(), first.trigger(), first.submissionId());
+
+      assertEquals("ACCEPTED", transport.push(retry).path("status").asText());
+      assertEquals("ACCEPTED", transport.push(retry).path("status").asText());
+
+      assertEquals(SO, saved().path("soId").asText());
+      assertEquals("o1", saved().path("orderId").asText());
+      assertEquals(frozen, saved().path("request"));
+      assertEquals(0, saved().path("snapshot").path("paid").asInt());
+      verify(shipments, times(2)).verifyCancelledCreditRevision(origin);
+      verify(client, times(2)).upload(any());
+      verify(jdbc, times(1)).update(startsWith("INSERT INTO jst_shipments"), eq("o1"), anyString());
+      verify(db, never()).receipt(any());
+      verify(db, never()).state(any(JsonNode.class));
+    }
+  }
+
+  @Test void failureToReadRevisionOriginBlocksInsteadOfAssumingAnOrdinaryOrder() throws Exception {
+    var submission = submitted("revision-approval", "", "revision-submission");
+    try (var revisions = mockStatic(OrderRevisionService.class)) {
+      revisions.when(() -> OrderRevisionService.executionOrigin(db, "o1", SO))
+          .thenThrow(new IllegalStateException("isolated revision lookup unavailable"));
+
+      assertThrows(JushuitanCreditPushService.Blocked.class, () -> transport.push(submission));
+
+      assertFalse(saved().path("upstreamAttempted").asBoolean());
+      verify(shipments, never()).verifyCancelledCreditRevision(any());
+      verify(queue, times(1)).renew(any());
+      verify(client, never()).upload(any());
+    }
+  }
+
+  @Test void oldRevisionUploadCompletionCannotOverwriteAReplacementShipment() throws Exception {
+    var replacement = new java.util.concurrent.atomic.AtomicReference<ObjectNode>();
+    when(client.upload(any())).thenAnswer(call -> {
+      var newer = saved();
+      newer.put("soId", "CRM-ffffffffffffffffffffffffffffffff").put("submissionId", "revision-new")
+          .put("attemptId", "revision-new-attempt").put("transportVersion", "revision-new-transport");
+      ((ObjectNode) newer.path("request")).put("so_id", newer.path("soId").asText());
+      persisted = newer.toString(); replacement.set(newer.deepCopy());
+      return upload(true, "123", SO);
+    });
+
+    transport.push(submitted("old-approval", "", "old-submission"));
+
+    assertEquals(replacement.get(), saved());
+    assertFalse(saved().has("oId"));
+    assertEquals("SUBMITTING", saved().path("status").asText());
+    verify(client, times(1)).upload(any());
+  }
+
+  @Test void anArchivedClaimCannotRecreateItsDeletedShipmentBeforeTheLeaseIsChecked() throws Exception {
+    var old = submitted("archived-approval", "", "archived-submission");
+    when(queue.renew(old)).thenReturn(false);
+
+    assertThrows(JushuitanCreditPushService.Blocked.class, () -> transport.push(old));
+
+    assertNull(persisted, "An archived worker must not resurrect an old ERP identity");
+    var order = inOrder(db, queue);
+    order.verify(db).state(true);
+    order.verify(queue).renew(old);
+    verify(db, never()).rows(startsWith("SELECT payload FROM jst_shipments"), eq("o1"));
+    verify(jdbc, never()).update(anyString(), any(Object[].class));
+    verify(shipments, never()).validateCreditRequest(any());
+    verify(client, never()).query(anyString(), any());
+    verify(client, never()).upload(any());
+  }
+
+  @Test void anExpiredClaimCannotRewriteAnExistingOriginalOrReplacementShipment() throws Exception {
+    var old = submitted("archived-approval", "", "archived-submission");
+    when(queue.renew(old)).thenReturn(false);
+    for (String so : List.of(SO, "CRM-ffffffffffffffffffffffffffffffff")) {
+      persisted = oldFrozenRecord("CANCELLED", false).put("soId", so).toString();
+      String before = persisted;
+
+      assertThrows(JushuitanCreditPushService.Blocked.class, () -> transport.push(old));
+
+      assertEquals(before, persisted);
+    }
+    verify(db, never()).rows(startsWith("SELECT payload FROM jst_shipments"), eq("o1"));
+    verify(jdbc, never()).update(anyString(), any(Object[].class));
+    verify(shipments, never()).validateCreditRequest(any());
+    verify(client, never()).query(anyString(), any());
+    verify(client, never()).upload(any());
+  }
+
+  @Test void approvalChangesAtTheFinalPersistenceBoundaryAreCheckedUnderTheSameStateLock() throws Exception {
+    var submission = submitted("current-approval", "", "current-submission");
+    var rejected = new java.util.concurrent.atomic.AtomicBoolean();
+    var locks = new java.util.concurrent.atomic.AtomicInteger();
+    when(db.state(true)).thenAnswer(call -> {
+      if (locks.incrementAndGet() == 2) rejected.set(true);
+      return mapper.createObjectNode();
+    });
+    when(queue.renew(submission)).thenAnswer(call -> !rejected.get());
+
+    assertThrows(JushuitanCreditPushService.Blocked.class, () -> transport.push(submission));
+
+    verify(queue, times(2)).renew(submission);
+    assertFalse(saved().path("upstreamAttempted").asBoolean());
+    assertFalse(saved().path("busy").asBoolean());
+    verify(client, never()).upload(any());
+  }
+
+  @Test void losingTheLeaseAfterSlowValidationStillBlocksTheFinalUploadBoundary() throws Exception {
+    var submission = submitted("current-approval", "", "current-submission");
+    when(queue.renew(submission)).thenReturn(true, false);
+
+    assertThrows(JushuitanCreditPushService.Blocked.class, () -> transport.push(submission));
+
+    verify(queue, times(2)).renew(submission);
+    verify(shipments).validateCreditRequest(any());
+    assertFalse(saved().path("upstreamAttempted").asBoolean());
+    assertFalse(saved().path("busy").asBoolean());
+    assertEquals("FAILED", saved().path("status").asText());
+    verify(client, never()).upload(any());
   }
 }

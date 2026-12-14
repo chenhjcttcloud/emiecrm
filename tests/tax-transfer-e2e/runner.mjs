@@ -49,8 +49,14 @@ async function execute(){
     tokens[kind]=(await api(kind,'login',{name:'e2e-admin',password:'fixture-e2e-password'})).token;
     assert.ok(tokens[kind]);
     await pools[kind].query("INSERT INTO user_profiles(name,display_name,status) VALUES('e2e-admin','E2E测试发起人','启用') ON DUPLICATE KEY UPDATE display_name=VALUES(display_name),status='启用'");
-    if(kind==='domestic')await pools[kind].query('INSERT INTO feishu_identities(app_id,open_id,user_name,feishu_user_id) VALUES(?,?,?,?)',
-      [`fixture-${kind}-app`,`ou_fixture_${kind}`,'e2e-admin','fixture-stable-user']);
+    if(kind==='domestic'){
+      assert.equal((await api(kind,'me')).canDeclareOverseasTax,false);
+      await pools[kind].query("INSERT INTO departments(id,name,status) VALUES('fixture-overseas','海外事业部','启用')");
+      await pools[kind].query("UPDATE user_profiles SET department_id='fixture-overseas' WHERE name='e2e-admin'");
+      assert.equal((await api(kind,'me')).canDeclareOverseasTax,true);
+      await pools[kind].query('INSERT INTO feishu_identities(app_id,open_id,user_name,feishu_user_id) VALUES(?,?,?,?)',
+        [`fixture-${kind}-app`,`ou_fixture_${kind}`,'e2e-admin','fixture-stable-user']);
+    }
   }
   pass('Both real applications and SQL connections are confined to independent disposable test databases');
   for(const kind of ['domestic','overseas']){

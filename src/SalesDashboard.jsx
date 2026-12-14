@@ -1,47 +1,65 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import Pagination from './Pagination';
+import {apiCacheScope} from './authApi';
+import {dashboardReports,dashboardReportKey,DASHBOARD_FILTER_DELAY_MS} from './dashboardReportCache';
 import {orderNumber,orderNumberForId} from './orderNumber';
-import{DASHBOARD_FILTER_KEY,currentDashboardMonth,shiftDashboardMonth,normalizeDashboardFilters,targetProgress,dashboardMoney,dashboardTime,dashboardDetailRows,sumDashboardMoney}from'./dashboardModel';
+import{DASHBOARD_FILTER_KEY,currentDashboardMonth,shiftDashboardMonth,normalizeDashboardFilters,targetProgress,dashboardTargetAchievedAmount,dashboardMoney,dashboardTime,dashboardDetailRows,sumDashboardMoney}from'./dashboardModel';
 import {approvalLabels,jstNativeStatusLabel} from './feishuApprovalModel';
 import './dashboard.css';
 
 const loadFilters=()=>{try{return normalizeDashboardFilters(JSON.parse(localStorage.getItem(DASHBOARD_FILTER_KEY)))}catch{return normalizeDashboardFilters(null)}};
 const metricTitles={orders:'订单明细',settled:'已结清订单',pending:'待回款订单',amount:'订单金额明细',paid:'累计已回款明细',outstanding:'待回款明细',advance:'新增预收款明细',day:'每日订单明细'};
+const count=value=>value!==null&&value!==undefined&&Number.isFinite(Number(value))?Number(value).toLocaleString('zh-CN'):'—';
 
 export default function SalesDashboard({api,Icon,DialogLayer,canManageTargets=false,onManageTargets,onSalesTargets}){
- const[filters,setFilters]=useState(loadFilters),[data,setData]=useState(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[refresh,setRefresh]=useState(0),[selection,setSelection]=useState(null),[detailPage,setDetailPage]=useState(1);
- const request=useRef(0);
- const filterKey=JSON.stringify(filters);
+ const[filters,setFilters]=useState(loadFilters),[refresh,setRefresh]=useState(0),[selection,setSelection]=useState(null),[detailPage,setDetailPage]=useState(1);
+ const filterKey=JSON.stringify(filters),key=dashboardReportKey(filters),scope=apiCacheScope();
+ const cached=dashboardReports.peek(api,key,scope);
+ const[report,setReport]=useState(()=>({api,key,scope,data:cached?.data||null,loading:!cached?.fresh,error:''}));
+ const request=useRef(0),previous=useRef({api,key,scope,refresh});
+ const matching=report.api===api&&report.key===key&&report.scope===scope;
+ const data=matching?report.data:cached?.data||null;
+ const loading=matching?report.loading:!cached?.fresh,error=matching?report.error:'';
  useEffect(()=>{try{localStorage.setItem(DASHBOARD_FILTER_KEY,filterKey)}catch{}},[filterKey]);
  useEffect(()=>{
-  const id=++request.current;let active=true;
-  setLoading(true);setError('');setSelection(null);setData(null);
-  api('dashboard/sales?'+new URLSearchParams(filters)).then(next=>{
+  const id=++request.current,prior=previous.current;
+  const force=prior.refresh!==refresh,changedFilters=prior.api===api&&prior.scope===scope&&prior.key!==key;
+  previous.current={api,key,scope,refresh};
+  setSelection(null);
+  const entry=dashboardReports.peek(api,key,scope);
+  if(entry?.fresh&&!force){setReport({api,key,scope,data:entry.data,loading:false,error:''});return}
+  setReport(current=>({api,key,scope,data:entry?.data||(current.api===api&&current.key===key&&current.scope===scope?current.data:null),loading:true,error:''}));
+  const controller=new AbortController();let active=true,timer;
+  const load=()=>dashboardReports.read(api,key,{scope,getScope:apiCacheScope,signal:controller.signal,force}).then(next=>{
+   if(active&&request.current===id)setReport({api,key,scope,data:next,loading:false,error:''});
+  }).catch(problem=>{
    if(!active||request.current!==id)return;
-   if(!next?.summary||!next?.target||!Array.isArray(next.daily)||!Array.isArray(next.orders)||!Array.isArray(next.advanceReceipts)||!Array.isArray(next.options?.owners)||!Array.isArray(next.options?.customers))throw Error('看板数据格式无效，请重试');
-   setData(next);
-  }).catch(e=>{if(active&&request.current===id)setError(e.message||'加载失败，请重试')}).finally(()=>{if(active&&request.current===id)setLoading(false)});
-  return()=>{active=false};
- },[api,filterKey,refresh]);
+   if(problem?.name==='AbortError'){
+    // A write or background /me can change scope without a parent render. A
+    // single render picks up that new scope; cancelled effects never retry.
+    if(!controller.signal.aborted&&apiCacheScope()!==scope)
+     setReport(current=>({...current,loading:false,error:''}));
+    return;
+   }
+   setReport(current=>({...current,loading:false,error:problem.message||'加载失败，请重试'}));
+  });
+  if(changedFilters&&!force)timer=setTimeout(load,DASHBOARD_FILTER_DELAY_MS);else void load();
+  return()=>{active=false;clearTimeout(timer);controller.abort()};
+ },[api,key,scope,refresh]);
  const update=(key,value)=>setFilters(previous=>({...previous,[key]:value}));
  const currentMonth=currentDashboardMonth();
  const hasFilters=Boolean(filters.owner||filters.customerId);
  const options=data?.options||{owners:[],customers:[]};
- const progress=targetProgress(data?.summary?.orderAmount,data?.target?.amount,data?.targetApplicable);
- const selectedTargetScope=data?.target?.scope?.mode==='selected';
- const emptyTargetScope=selectedTargetScope&&!data?.target?.scope?.departmentIds?.length;
- const automaticTarget=data?.target?.source==='personnel'||selectedTargetScope;
  const maxAmount=Math.max(0,...(data?.daily||[]).map(day=>Number(day.amount)||0));
- const detailRows=useMemo(()=>dashboardDetailRows(data,selection),[data,selection]);
+ const detailRows=useMemo(()=>dashboardDetailRows(data,matching?selection:null),[data,selection,matching]);
  const currentDetailPage=Math.min(detailPage,Math.max(1,Math.ceil(detailRows.length/20)));
  const visibleDetails=detailRows.slice((currentDetailPage-1)*20,currentDetailPage*20);
  function openDetails(kind,date){setDetailPage(1);setSelection({kind,date})}
  const selectedCustomer=options.customers.find(customer=>customer.id===filters.customerId)?.name;
  const context=[filters.month,filters.owner||'全部签单人',selectedCustomer||(filters.customerId?'所选客户':'全部客户')].join(' · ');
- const count=value=>value!==null&&value!==undefined&&Number.isFinite(Number(value))?Number(value).toLocaleString('zh-CN'):'—';
  const fulfillmentRows=Array.isArray(data?.fulfillmentExceptions?.rows)?data.fulfillmentExceptions.rows:[];
  const fulfillmentCount=data?.fulfillmentExceptions?.count??data?.summary?.fulfillmentExceptionCount??fulfillmentRows.length;
- return <div className="sales-dashboard">
+ return <div className="sales-dashboard" aria-busy={loading}>
   <div className="page-heading"><div><div className="breadcrumb">经营看板 <span>/</span> 销售看板</div><h1>销售看板</h1><p>目标、销售与回款进度，一屏掌握。</p></div><div className="dashboard-heading-actions">{canManageTargets&&<button type="button" className="secondary" onClick={onManageTargets}><Icon name="settings" size={16}/>业绩目标</button>}</div></div>
   <section className="dashboard-filters" aria-label="销售看板筛选">
    <div className="dashboard-filter-controls">
@@ -62,9 +80,9 @@ export default function SalesDashboard({api,Icon,DialogLayer,canManageTargets=fa
     </div>
    </div>
   </section>
-  {error&&<div className="dashboard-state dashboard-error" role="alert"><Icon name="clock" size={25}/><strong>看板加载失败</strong><p>{error}</p><button type="button" className="secondary" onClick={()=>setRefresh(value=>value+1)}>重新加载</button></div>}
-  {loading&&<div className="dashboard-state" role="status" aria-live="polite"><span className="dashboard-loading-mark"/><strong>正在汇总销售数据…</strong><p>读取订单、回款与预收款记录</p></div>}
-  {!loading&&!error&&data&&<>
+  {error&&<div className="dashboard-state dashboard-error" role="alert"><Icon name="clock" size={25}/><strong>{data?'看板更新失败，当前保留上次数据':'看板加载失败'}</strong><p>{error}</p><button type="button" className="secondary" onClick={()=>setRefresh(value=>value+1)}>重新加载</button></div>}
+  {loading&&!data&&<div className="dashboard-state" role="status" aria-live="polite"><span className="dashboard-loading-mark"/><strong>正在汇总销售数据…</strong><p>读取订单、回款与预收款记录</p></div>}
+  {data&&<>
    {Number(fulfillmentCount)>0&&<details className="dashboard-fulfillment-exceptions" aria-label="聚水潭执行与飞书审批异常">
     <summary>聚水潭已有执行、飞书审批待核对（{count(fulfillmentCount)} 笔）</summary>
     <p>以下订单保留聚水潭原单和真实应收，单独列示；正常已批准销售绩效保持原口径。</p>
@@ -76,20 +94,7 @@ export default function SalesDashboard({api,Icon,DialogLayer,canManageTargets=fa
     </table></div>
    </details>}
    <div className="dashboard-canvas">
-    <div className="dashboard-top-grid">
-     <section className="dashboard-goal-card" aria-label="公司月度业绩目标"><div className="dashboard-card-heading"><h2>业绩目标</h2><span>{selectedTargetScope?'参与部门目标汇总':automaticTarget?'销售目标自动汇总':'公司月度目标'}</span></div>
-      {progress.state==='active'?<><strong className="dashboard-goal-percent">{progress.percent.toLocaleString('zh-CN',{maximumFractionDigits:1})}<small>%</small></strong><div className="dashboard-progress" role="progressbar" aria-label="月度业绩目标完成率" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress.width} aria-valuetext={progress.percent.toFixed(1)+'%'}><span style={{width:progress.width+'%'}}/></div><div className="dashboard-goal-amounts"><span>当前 {dashboardMoney(data.summary.orderAmount)}</span><span>目标 {dashboardMoney(data.target.amount)}</span></div></>:<div className="dashboard-goal-empty"><strong>{progress.state==='filtered'?'当前筛选不计算公司完成率':progress.state==='zero'?(emptyTargetScope?'暂无参与部门':'本月目标为 0 元'):'本月目标未设置'}</strong><span>{progress.state==='filtered'?'切换全部签单人与客户，查看公司目标进度。':progress.state==='zero'?(emptyTargetScope?'请先选择参与部门，再设置人员目标。':automaticTarget?'调整参与范围或人员目标后显示完成率。':'设置大于零的目标后显示完成率。'):'设置销售人员月目标，自动汇总公司目标。'}</span>{canManageTargets&&!onSalesTargets&&!automaticTarget&&progress.state!=='filtered'&&<button type="button" className="link-btn" onClick={onManageTargets}>设置公司目标 <Icon name="arrow" size={14}/></button>}</div>}
-      <div className="dashboard-goal-source"><span>{automaticTarget?<>{selectedTargetScope&&'参与范围内 · '}已设置 {count(data.target.personCount)} 人{progress.state==='filtered'&&<> · 公司目标 {dashboardMoney(data.target.amount)}</>}</>:data.target.source==='manual'?'独立公司目标':'人员目标按月自动汇总'}</span>{onSalesTargets&&<button type="button" className="link-btn" onClick={()=>onSalesTargets(filters.month)}>{selectedTargetScope&&data.target.personCount===0?'查看参与范围':canManageTargets?(automaticTarget?'调整人员目标':'设置人员目标'):'查看人员目标'}<Icon name="arrow" size={13}/></button>}</div>
-     </section>
-     <button type="button" className="dashboard-count-card dashboard-count-settled" onClick={()=>openDetails('settled')}><span>已结清订单数量</span><strong>{count(data.summary.settledCount)}</strong><small>查看订单 <Icon name="arrow" size={14}/></small></button>
-     <button type="button" className="dashboard-count-card dashboard-count-pending" onClick={()=>openDetails('pending')}><span>待回款订单数量</span><strong>{count(data.summary.pendingCount)}</strong><small>包含部分回款 <Icon name="arrow" size={14}/></small></button>
-    </div>
-    <div className="dashboard-money-grid">
-     <Metric title="订单总金额" value={data.summary.orderAmount} note={'已批准销售订单 · '+count(data.summary.orderCount)+' 笔'} tone="orange" Icon={Icon} onClick={()=>openDetails('amount')}/>
-     <Metric title="订单累计已回款" value={data.summary.settledAmount} note="截至当前，包含预收款核销" tone="blue" Icon={Icon} onClick={()=>openDetails('paid')}/>
-     <Metric title="本月新增预收款" value={data.summary.advanceReceived} note="按收款登记日期统计" tone="olive" Icon={Icon} onClick={()=>openDetails('advance')}/>
-     <Metric title="待回款金额" value={data.summary.outstandingAmount} note="所选月份订单截至当前未结清金额" tone="blue" Icon={Icon} onClick={()=>openDetails('outstanding')}/>
-    </div>
+    <DashboardOverview data={data} month={filters.month} Icon={Icon} canManageTargets={canManageTargets} onManageTargets={onManageTargets} onSalesTargets={onSalesTargets} onOpenDetails={openDetails}/>
     <section className="dashboard-chart-card"><div className="dashboard-chart-heading"><div><h2>每日订单金额</h2><p>已批准销售订单，金额单位：元</p></div><button type="button" className="link-btn" onClick={()=>openDetails('orders')}>全部订单明细 <Icon name="arrow" size={14}/></button></div>
      <div className="dashboard-chart" role="group" aria-label={filters.month+'每日订单金额柱状图，点击日期查看明细'}>
       <div className="dashboard-chart-y" aria-hidden="true">{[1,.75,.5,.25,0].map(scale=><span key={scale}>{axisAmount(maxAmount*scale)}</span>)}</div>
@@ -100,9 +105,35 @@ export default function SalesDashboard({api,Icon,DialogLayer,canManageTargets=fa
    </div>
    <div className="dashboard-footnotes"><div><Icon name="cash" size={17}/><span>当前预收款余额 <strong>{dashboardMoney(data.summary.advanceBalance)}</strong><small>{data.summary.advanceBalance===null?'签单人筛选下不分摊客户余额':'按当前客户余额统计，不随月份回溯'}</small></span></div><p>普通订单按创建日期归属；订单回款为截至当前的累计结算，后续补收会更新历史月份。</p></div>
    {data.warnings?.length>0&&<details className="dashboard-warnings"><summary>统计口径与数据提示（{data.warnings.length}）</summary><ul>{data.warnings.map((warning,index)=><li key={index}>{warning}</li>)}</ul></details>}
-   <DialogLayer open={Boolean(selection)} onClose={()=>setSelection(null)} kind="drawer" label="看板统计明细"><div className="drawer dashboard-detail"><div className="modal-title"><h2>{selection?.kind==='day'?selection.date+' 订单明细':metricTitles[selection?.kind]||'统计明细'}</h2><button type="button" aria-label="关闭明细" onClick={()=>setSelection(null)}><Icon name="close" size={18}/></button></div><div className="modal-body"><p className="dashboard-detail-context">{context}</p><div className="dashboard-detail-total">共 {detailRows.length} 条记录 <strong>{dashboardMoney(sumDashboardMoney(detailRows.map(row=>selection?.kind==='advance'?row.amount:selection?.kind==='paid'?row.paid:selection?.kind==='outstanding'?row.outstanding:row.total)))}</strong></div><div className="table-scroll"><table className="dashboard-detail-table"><thead><tr>{(selection?.kind==='advance'?['登记日期','编号 / 客户','收款方式','收款金额']:['归属日期','订单 / 客户','签单人','订单金额','累计已回款','待回款']).map(header=><th key={header}>{header}</th>)}</tr></thead><tbody>{visibleDetails.map(row=>selection?.kind==='advance'?<tr key={row.id}><td>{row.date}</td><td>{row.orderNumber||orderNumberForId(row.order,data.orders)}<small>{row.customer}</small></td><td>{row.method}</td><td>{dashboardMoney(row.amount)}</td></tr>:<tr key={row.id}><td>{row.date}</td><td>{orderNumber(row)}<small>{row.customer}</small>{row.source==='jushuitan-settlement'&&<small>结算补录</small>}</td><td>{row.owner||'—'}</td><td>{dashboardMoney(row.total)}</td><td>{dashboardMoney(row.paid)}</td><td>{dashboardMoney(row.outstanding)}</td></tr>)}</tbody></table></div>{!detailRows.length&&<div className="empty">暂无符合条件的记录</div>}<Pagination total={detailRows.length} page={currentDetailPage} pageSize={20} onPage={setDetailPage} label="看板明细分页"/><p className="dashboard-detail-context">订单金额使用已生效的执行金额；回款包含核销，金额不代表本月现金流入。</p></div><div className="modal-footer"><button type="button" className="secondary" onClick={()=>setSelection(null)}>关闭明细</button></div></div></DialogLayer>
+   <DialogLayer open={Boolean(selection)&&matching} onClose={()=>setSelection(null)} kind="drawer" label="看板统计明细"><div className="drawer dashboard-detail"><div className="modal-title"><h2>{selection?.kind==='day'?selection.date+' 订单明细':metricTitles[selection?.kind]||'统计明细'}</h2><button type="button" aria-label="关闭明细" onClick={()=>setSelection(null)}><Icon name="close" size={18}/></button></div><div className="modal-body"><p className="dashboard-detail-context">{context}</p><div className="dashboard-detail-total">共 {detailRows.length} 条记录 <strong>{dashboardMoney(sumDashboardMoney(detailRows.map(row=>selection?.kind==='advance'?row.amount:selection?.kind==='paid'?row.paid:selection?.kind==='outstanding'?row.outstanding:row.total)))}</strong></div><div className="table-scroll"><table className="dashboard-detail-table"><thead><tr>{(selection?.kind==='advance'?['登记日期','编号 / 客户','收款方式','收款金额']:['归属日期','订单 / 客户','签单人','订单金额','累计已回款','待回款']).map(header=><th key={header}>{header}</th>)}</tr></thead><tbody>{visibleDetails.map(row=>selection?.kind==='advance'?<tr key={row.id}><td>{row.date}</td><td>{row.orderNumber||orderNumberForId(row.order,data.orders)}<small>{row.customer}</small></td><td>{row.method}</td><td>{dashboardMoney(row.amount)}</td></tr>:<tr key={row.id}><td>{row.date}</td><td>{orderNumber(row)}<small>{row.customer}</small>{row.source==='jushuitan-settlement'&&<small>结算补录</small>}</td><td>{row.owner||'—'}</td><td>{dashboardMoney(row.total)}</td><td>{dashboardMoney(row.paid)}</td><td>{dashboardMoney(row.outstanding)}</td></tr>)}</tbody></table></div>{!detailRows.length&&<div className="empty">暂无符合条件的记录</div>}<Pagination total={detailRows.length} page={currentDetailPage} pageSize={20} onPage={setDetailPage} label="看板明细分页"/><p className="dashboard-detail-context">订单金额使用已生效的执行金额；回款包含核销，金额不代表本月现金流入。</p></div><div className="modal-footer"><button type="button" className="secondary" onClick={()=>setSelection(null)}>关闭明细</button></div></div></DialogLayer>
   </>}
  </div>;
+}
+
+export function DashboardOverview({data,month,Icon,canManageTargets=false,onManageTargets,onSalesTargets,onOpenDetails}){
+ const achievedAmount=dashboardTargetAchievedAmount(data);
+ const progress=targetProgress(achievedAmount,data.target.amount,data.targetApplicable);
+ const selectedTargetScope=data.target.scope?.mode==='selected';
+ const emptyTargetScope=selectedTargetScope&&!data.target.scope?.departmentIds?.length;
+ const automaticTarget=data.target.source==='personnel'||selectedTargetScope;
+ const historicalPerformance=['legacy-monthly','legacy-unavailable'].includes(data.target.performanceBasis);
+ const historicalAsOf=typeof data.target.historicalAsOf==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(data.target.historicalAsOf)?data.target.historicalAsOf:'';
+ return <>
+  <div className="dashboard-top-grid">
+   <section className="dashboard-goal-card" aria-label="公司月度业绩目标"><div className="dashboard-card-heading"><h2>业绩目标</h2><span>{historicalPerformance?'原表月度绩效':selectedTargetScope?'参与部门目标汇总':automaticTarget?'销售目标自动汇总':'公司月度目标'}</span></div>
+    {progress.state==='active'?<><strong className="dashboard-goal-percent">{progress.percent.toLocaleString('zh-CN',{maximumFractionDigits:1})}<small>%</small></strong><div className="dashboard-progress" role="progressbar" aria-label="月度业绩目标完成率" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress.width} aria-valuetext={progress.percent.toFixed(1)+'%'}><span style={{width:progress.width+'%'}}/></div><div className="dashboard-goal-amounts"><span>当前 {dashboardMoney(achievedAmount)}</span><span>目标 {dashboardMoney(data.target.amount)}</span></div></>:<div className="dashboard-goal-empty"><strong>{progress.state==='filtered'?'当前筛选不计算公司完成率':progress.state==='unavailable'?'完成业绩待核对':progress.state==='zero'?(emptyTargetScope?'暂无参与部门':'本月目标为 0 元'):'本月目标未设置'}</strong><span>{progress.state==='filtered'?'切换全部签单人与客户，查看公司目标进度。':progress.state==='unavailable'?'暂不计算完成率，请核对月度绩效数据。':progress.state==='zero'?(emptyTargetScope?'请先选择参与部门，再设置人员目标。':automaticTarget?'调整参与范围或人员目标后显示完成率。':'设置大于零的目标后显示完成率。'):'设置销售人员月目标，自动汇总公司目标。'}</span>{canManageTargets&&!onSalesTargets&&!automaticTarget&&['unset','zero'].includes(progress.state)&&<button type="button" className="link-btn" onClick={onManageTargets}>设置公司目标 <Icon name="arrow" size={14}/></button>}</div>}
+    <div className="dashboard-goal-source"><span>{automaticTarget?<>{selectedTargetScope&&'参与范围内 · '}已设置 {count(data.target.personCount)} 人{progress.state==='filtered'&&<> · 公司目标 {dashboardMoney(data.target.amount)}</>}</>:data.target.source==='manual'?'独立公司目标':'人员目标按月自动汇总'}{historicalPerformance&&<><br/>{historicalAsOf&&<>截至 {historicalAsOf} · </>}订单与回款的当前统计另列。</>}</span>{onSalesTargets&&<button type="button" className="link-btn" onClick={()=>onSalesTargets(month)}>{selectedTargetScope&&data.target.personCount===0?'查看参与范围':canManageTargets?(automaticTarget?'调整人员目标':'设置人员目标'):'查看人员目标'}<Icon name="arrow" size={13}/></button>}</div>
+   </section>
+   <button type="button" className="dashboard-count-card dashboard-count-settled" onClick={()=>onOpenDetails('settled')}><span>已结清订单数量</span><strong>{count(data.summary.settledCount)}</strong><small>查看订单 <Icon name="arrow" size={14}/></small></button>
+   <button type="button" className="dashboard-count-card dashboard-count-pending" onClick={()=>onOpenDetails('pending')}><span>待回款订单数量</span><strong>{count(data.summary.pendingCount)}</strong><small>包含部分回款 <Icon name="arrow" size={14}/></small></button>
+  </div>
+  <div className="dashboard-money-grid">
+   <Metric title="订单总金额" value={data.summary.orderAmount} note={'已批准销售订单 · '+count(data.summary.orderCount)+' 笔'} tone="orange" Icon={Icon} onClick={()=>onOpenDetails('amount')}/>
+   <Metric title="订单累计已回款" value={data.summary.settledAmount} note="截至当前，包含预收款核销" tone="blue" Icon={Icon} onClick={()=>onOpenDetails('paid')}/>
+   <Metric title="本月新增预收款" value={data.summary.advanceReceived} note="按收款登记日期统计" tone="olive" Icon={Icon} onClick={()=>onOpenDetails('advance')}/>
+   <Metric title="待回款金额" value={data.summary.outstandingAmount} note="所选月份订单截至当前未结清金额" tone="blue" Icon={Icon} onClick={()=>onOpenDetails('outstanding')}/>
+  </div>
+ </>;
 }
 
 function Metric({title,value,note,tone,Icon,onClick}){

@@ -23,8 +23,9 @@ public class AssetController {
 
   @GetMapping("/{id}")
   public ResponseEntity<byte[]> image(@PathVariable String id, HttpServletRequest request) {
-    auth.actor(request).require("business.read");
-    var asset = assets.read(id);
+    var actor = auth.actor(request);
+    actor.require("business.read");
+    var asset = assets.read(id, actor);
     return ResponseEntity.ok().contentType(MediaType.parseMediaType(asset.contentType()))
         .header("Cache-Control", "private, no-store").header("X-Content-Type-Options", "nosniff")
         .body(asset.content());

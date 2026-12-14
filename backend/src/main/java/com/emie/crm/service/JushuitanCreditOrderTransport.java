@@ -61,18 +61,19 @@ public class JushuitanCreditOrderTransport implements JushuitanCreditPushService
       if (!prepared.frozen()) record.set("request", canonicalRequest(validated));
       // Human-readable numbers can already belong to another ERP order. Never adopt or overwrite that order.
       JushuitanOrderIdentity.requireUnused(client, mapper, record.path("request"));
+      // A correction owns a new ERP identity, but its archived original must still be safely canceled.
+      var origin = OrderRevisionService.executionOrigin(db, submission.orderId(), submission.soId());
+      if (origin != null) shipments.verifyCancelledCreditRevision(origin);
     } catch (RuntimeException failure) {
       finish(record, "FAILED", "账期推单资料校验未通过，请核对店铺、仓库及商品", record.path("upstreamAttempted").asBoolean());
       throw new JushuitanCreditPushService.Blocked(failure instanceof ApiException ? failure.getMessage()
           : "聚水潭校验暂不可用，尚未发送账期订单");
     }
-    if (!queue.renew(submission)) {
-      finish(record, "FAILED", "审批推单任务已变化，本次未发送订单", record.path("upstreamAttempted").asBoolean());
+    boolean previouslyAttempted = record.path("upstreamAttempted").asBoolean();
+    if (!beginUpload(submission, record)) {
+      finish(record, "FAILED", "审批推单任务已变化，本次未发送订单", previouslyAttempted);
       throw new JushuitanCreditPushService.Blocked("审批推单任务已变化，本次未发送订单");
     }
-    // The renewal is after slow read-only validation, immediately before the write boundary.
-    record.put("upstreamAttempted", true).put("confirmedRejected", false);
-    if (!save(record)) throw new JushuitanCreditPushService.Blocked("推单记录已变化，本次未发送订单");
     try {
       var response = client.upload(mapper.createArrayNode().add(record.path("request").deepCopy()));
       JsonNode match = uploadMatch(response, submission.soId());
@@ -159,6 +160,9 @@ public class JushuitanCreditOrderTransport implements JushuitanCreditPushService
   private Prepared prepare(JushuitanCreditPushService.Submission submission) {
     return tx.execute(transaction -> {
       db.state(true);
+      // Archive/reopen shares this lock: reject an obsolete claim before recreating or changing any shipment row.
+      if (!queue.renew(submission))
+        throw new JushuitanCreditPushService.Blocked("审批推单任务已变化，本次未登记或发送订单");
       var record = load(submission.orderId(), true);
       boolean frozen = false;
       if (record != null) {
@@ -223,6 +227,16 @@ public class JushuitanCreditOrderTransport implements JushuitanCreditPushService
   private ObjectNode load(String orderId, boolean lock) {
     var rows = db.rows("SELECT payload FROM jst_shipments WHERE order_id=?" + (lock ? " FOR UPDATE" : ""), orderId);
     return rows.isEmpty() ? null : (ObjectNode)db.parse(rows.getFirst().get("payload").toString());
+  }
+
+  /** Serialize the last approval/lease check with the durable external-write boundary. */
+  private boolean beginUpload(JushuitanCreditPushService.Submission submission, ObjectNode record) {
+    return Boolean.TRUE.equals(tx.execute(transaction -> {
+      db.state(true);
+      if (!queue.renew(submission)) return false;
+      record.put("upstreamAttempted", true).put("confirmedRejected", false);
+      return save(record);
+    }));
   }
 
   /** Merge transport fields only, preserving any concurrently saved warehouse/external history. */

@@ -77,12 +77,138 @@ class SalesServiceTest {
   private ObjectNode line(ObjectNode order, String quantity, String price) {
     return order.withArray("items").addObject().put("product", "p1").put("qty", quantity).put("price", price);
   }
+
+  @Test void approvedCreditFreightRemainsReceivableButIsNotAllocatedToProductRevenue() {
+    var order = order("o1", "1000", "0"); line(order, "10", "100");
+    var shipment = ApprovedCreditExecutionTest.approvedShipment(mapper, order, 1020, 20);
+    shipments.add(Map.of("order_id", "o1", "payload", shipment.toString()));
+    var result = service.items(1, 20, "", "2026-11", "", "", reader);
+    var rows = (List<Map<String, Object>>) result.get("rows");
+    assertEquals(1, rows.size()); assertEquals("1000.00", rows.getFirst().get("amount"));
+    assertEquals("1000.00", ((Map<?, ?>) result.get("summary")).get("amount"));
+    assertEquals(1020, shipment.path("effectiveOrder").path("total").asInt());
+    assertEquals("0", order.path("paid").asText());
+  }
   private ObjectNode receipt(String id, String order, String amount, String method, String time) {
     var row = mapper.createObjectNode().put("id", id).put("order", order).put("customerId", "c1")
         .put("customer", "客户甲").put("type", "销售订单").put("amount", amount).put("method", method)
         .put("time", time).put("operator", "operator");
     receipts.add(row); return row;
   }
+  @Test void previousBusinessNumbersFindCurrentOrderItemsAndReceiptsWithoutChangingTheirLinks() {
+    var current = order("stable-link", "100", "20").put("orderNumber", "N2611020001");
+    current.putArray("previousOrderNumbers").add("2026-11-00014700");
+    line(current, "1", "100");
+    var originalReceipt = receipt("r1", "stable-link", "20", "银行转账", "2026-11-03 09:00:00")
+        .put("orderNumber", "2026-11-00014700");
+    var originalState = state.deepCopy(); var frozenReceipt = originalReceipt.deepCopy();
+    for (String query : List.of("2026-11-00014700", "N2611020001", "stable-link")) {
+      var products = items(1, 20, query, "", "", "");
+      assertEquals(1, products.path("total").asInt(), query);
+      assertEquals("N2611020001", products.at("/rows/0/orderNumber").asText());
+      assertEquals("stable-link", products.at("/rows/0/orderId").asText());
+      var cash = receiptList(1, 20, query, "", "", "", "");
+      assertEquals(1, cash.path("total").asInt(), query);
+      assertEquals("N2611020001", cash.at("/rows/0/orderNumber").asText());
+      assertEquals("2026-11-00014700", cash.at("/rows/0/recordedOrderNumber").asText());
+      assertEquals("stable-link", cash.at("/rows/0/orderId").asText());
+    }
+    assertEquals(originalState, state); assertEquals(frozenReceipt, originalReceipt);
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
+  @Test void receiptsWithoutALiveOrderRemainSearchableByTheirRecordedBusinessNumber() {
+    receipt("orphan", "missing-internal", "20", "银行转账", "2026-11-03 09:00:00")
+        .put("orderNumber", "2026-11-00014701");
+    var result = receiptList(1, 20, "2026-11-00014701", "", "", "", "");
+    assertEquals(1, result.path("total").asInt());
+    assertEquals("2026-11-00014701", result.at("/rows/0/orderNumber").asText());
+  }
+
+  @Test void historicalReceiptPrecisionIsPreservedAndSummedBeforeRoundingWithoutPostingToBalance() {
+    order("o1", "100", "20");
+    ((ObjectNode) state.path("customers").get(0)).put("balance", "25.00");
+    receipt("new", "o1", "10.00", "银行转账", "2026-11-12 09:00:00");
+    var historicRows = new ArrayList<Map<String,Object>>();
+    for (String id : List.of("old1", "old2")) {
+      var old = mapper.createObjectNode().put("id", id).put("order", "o1").put("customerId", "c1")
+          .put("customer", "客户甲").put("type", "历史收款").put("amount", "0.0049")
+          .put("method", "旧收款渠道").put("receivedOn", "2026-11-03").put("time", "2026-11-03 09:00:00");
+      old.putObject("legacySource").put("system", "legacy-feishu-crm");
+      historicRows.add(Map.of("payload", old.toString()));
+    }
+    when(db.rows(contains("legacy_history_receipts"), any(Object[].class))).thenReturn(historicRows);
+    var result = receiptList(1, 20, "", "2026-11", "", "", "");
+    assertEquals(3, result.path("total").asInt());
+    money("10.01", result.path("summary").path("amount"));
+    assertEquals(2, java.util.stream.StreamSupport.stream(result.path("rows").spliterator(), false)
+        .filter(row -> "0.0049".equals(row.path("amount").asText())).count());
+    assertEquals("25.00", state.path("customers").get(0).path("balance").asText());
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
+  @Test void historicalFourteenDecimalPriceRemainsVisibleInProductDetails() {
+    var old = order("history", "0.12", "0").put("status", "草稿");
+    old.putObject("legacySource").put("system", "legacy-feishu-crm");
+    line(old, "1", "0.12345678901234");
+    var result = items();
+    assertEquals(1, result.path("total").asInt());
+    assertEquals("0.12345678901234", result.path("rows").get(0).path("price").asText());
+    money("0.12", result.path("summary").path("amount"));
+  }
+
+  @Test void decimalUnitPricesRemainVisibleWithRoundedOrderAmounts() {
+    line(order("decimal", "1285.00", "0"), "30", "42.8333");
+    var result = items();
+    assertEquals(1, result.path("total").asInt());
+    var row = result.path("rows").get(0);
+    assertEquals("42.8333", row.path("price").asText());
+    money("1285.00", row.path("amount"));
+    money("1285.00", result.path("summary").path("amount"));
+  }
+
+  @Test void fractionalCentLineRemainderKeepsProductSummaryEqualToOrderTotal() {
+    var order = order("fractions", "0.01", "0");
+    line(order, "1", "0.0049"); line(order, "1", "0.0049");
+    var result = items();
+    assertEquals(2, result.path("total").asInt());
+    money("0.01", result.path("summary").path("amount"));
+    var amount = BigDecimal.ZERO;
+    for (var row : result.path("rows")) {
+      assertEquals("0.0049", row.path("price").asText());
+      amount = amount.add(new BigDecimal(row.path("amount").asText()));
+    }
+    assertEquals(0, amount.compareTo(new BigDecimal("0.01")));
+  }
+
+  @Test void ordinaryProductDetailsRejectSevenDecimalUnitPrices() {
+    line(order("invalid", "1.12", "0"), "1", "1.1234567");
+    var result = items();
+    assertEquals(0, result.path("total").asInt());
+    assertTrue(result.path("warnings").toString().contains("单价"));
+  }
+
+  @Test void historicalOrphanNumberAndConflictingCustomerAreNotSilentlyReassigned() {
+    order("o1", "100", "20");
+    var orphan = mapper.createObjectNode().put("id", "orphan").put("order", "").put("orderNumber", "OLD-ORPHAN")
+        .put("customer", "原始客户乙").put("owner", "原签单人").put("amount", "2.00").put("time", "2026-11-03 09:00:00");
+    orphan.putObject("legacySource").put("system", "legacy-feishu-crm");
+    var conflicting = orphan.deepCopy().put("id", "conflicting").put("order", "o1").put("customerId", "c1")
+        .put("customerAssociationUnresolved", true);
+    when(db.rows(contains("legacy_history_receipts"), any(Object[].class))).thenReturn(List.of(
+        Map.of("payload", orphan.toString()), Map.of("payload", conflicting.toString())));
+    var result = receiptList(1, 20, "", "2026-11", "", "", "");
+    assertEquals(2, result.path("total").asInt());
+    var rows = java.util.stream.StreamSupport.stream(result.path("rows").spliterator(), false).toList();
+    var orphanRow = rows.stream().filter(r -> "orphan".equals(r.path("id").asText())).findFirst().orElseThrow();
+    assertEquals("OLD-ORPHAN", orphanRow.path("orderNumber").asText());
+    assertEquals("原签单人", orphanRow.path("owner").asText());
+    var conflictRow = rows.stream().filter(r -> "conflicting".equals(r.path("id").asText())).findFirst().orElseThrow();
+    assertEquals("原始客户乙", conflictRow.path("customer").asText());
+    assertEquals("", conflictRow.path("customerId").asText());
+    assertEquals("待核对", conflictRow.path("status").asText());
+  }
+
   private JsonNode items() { return items(1, 100, "", "2026-11", "", ""); }
   private JsonNode items(int page, int pageSize, String q, String month, String owner, String customer) {
     return mapper.valueToTree(service.items(page, pageSize, q, month, owner, customer, reader));
@@ -90,6 +216,41 @@ class SalesServiceTest {
   private JsonNode targets() { return mapper.valueToTree(service.targets("2026-11", reader)); }
   private JsonNode receiptList(int page, int pageSize, String q, String month, String owner, String customer, String method) {
     return mapper.valueToTree(service.receipts(page, pageSize, q, month, owner, customer, method, reader));
+  }
+
+  @Test void onlyOverseasAccountsSeeTaxProductRowsTotalsAndOrderDerivedOwnerChoices() {
+    var overseas = new Actor("overseas", "销售观察员", Set.of("business.read"), true);
+    line(order("t1", "600", "0").put("taxDeclaration", true).put("owner", "退税签单人"), "3", "200");
+    line(order("o1", "40", "0"), "1", "40");
+    JsonNode all = mapper.valueToTree(service.items(1, 20, "", "2026-11", "", "", overseas));
+    assertEquals(2, all.path("total").asInt());
+    money("640", all.at("/summary/amount"));
+    assertTrue(all.at("/options/owners").toString().contains("退税签单人"));
+
+    var limited = items(2, 1, "", "2026-11", "", "");
+    assertEquals(1, limited.path("page").asInt());
+    assertEquals(1, limited.path("total").asInt());
+    assertEquals("o1", limited.at("/rows/0/orderId").asText());
+    money("40", limited.at("/summary/amount"));
+    assertEquals("1", limited.at("/summary/quantity").asText());
+    assertFalse(limited.at("/options/owners").toString().contains("退税签单人"));
+    assertTrue(items(1, 20, "t1", "", "", "").path("rows").isEmpty());
+    assertFalse(targets().toString().contains("退税签单人"));
+    assertTrue(service.targets("2026-11", overseas).toString().contains("退税签单人"));
+  }
+
+  @Test void receiptsOfHiddenOrdersCannotResurfaceAsUnlinkedEntriesInReportsOrExports() {
+    order("tax-only", "300", "0").put("taxDeclaration", true);
+    receipt("r1", "tax-only", "300", "退税单专用", "2026-11-12 09:00:00");
+    receipt("r2", "unknown", "25", "现金", "2026-11-11 09:00:00");
+    var page = receiptList(1, 20, "", "", "", "", "");
+    JsonNode exported = mapper.valueToTree(service.exportReceipts("", "", "", "", "", reader));
+    for (var result : List.of(page, exported)) {
+      assertEquals(1, result.path("total").asInt());
+      assertEquals("r2", result.at("/rows/0/id").asText());
+      money("25", result.at("/summary/amount"));
+      assertFalse(result.at("/options/methods").toString().contains("退税单专用"));
+    }
   }
 
   @Test void splitReceiptsFilterByEachRealMethodAndArrivalMonthAndExposeTheirApprovalLine() {
@@ -370,6 +531,32 @@ class SalesServiceTest {
     var names = new ArrayList<>(byOwner.keySet()); Collections.sort(names);
     var actual = new ArrayList<String>(); report.path("rows").forEach(row -> actual.add(row.path("owner").asText()));
     assertEquals(names, actual);
+  }
+
+  @Test void personnelTargetsReadOneDocumentPerRequestAndDoNotCacheOrMutateIt() {
+    order("first", "100", "20");
+    order("tax-hidden", "900", "0").put("taxDeclaration", true).put("owner", "仅退税订单负责人");
+    var original = state.deepCopy();
+    var first = targets();
+    verify(db, times(1)).state(false);
+    assertEquals(1, first.path("rows").size());
+    money("100", first.at("/rows/0/orderAmount"));
+    money("20", first.at("/rows/0/settledAmount"));
+    assertFalse(first.toString().contains("仅退税订单负责人"));
+    assertEquals(original, state);
+
+    order("second", "50", "10");
+    clearInvocations(db);
+    var second = targets();
+    verify(db, times(1)).state(false);
+    money("150", second.at("/rows/0/orderAmount"));
+    money("30", second.at("/rows/0/settledAmount"));
+    assertFalse(second.toString().contains("仅退税订单负责人"));
+
+    clearInvocations(db);
+    var overseas = new Actor("overseas", "销售观察员", Set.of("business.read"), true);
+    assertTrue(service.targets("2026-11", overseas).toString().contains("仅退税订单负责人"));
+    verify(db, times(1)).state(false);
   }
 
   @Test void personnelAchievementReusesSettlementPeriodAndErpDeduplication() {

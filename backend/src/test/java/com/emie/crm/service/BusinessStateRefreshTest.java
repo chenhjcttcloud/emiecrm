@@ -35,6 +35,7 @@ class BusinessStateRefreshTest {
     assertEquals(2, result.size());
     assertTrue(result.path("unchanged").asBoolean());
     assertEquals(12L, result.path("revision").asLong());
+    verify(db).rows("SELECT revision_value AS revision FROM state WHERE id=1");
     verify(db, never()).state(anyBoolean());
     verify(db, never()).parse(anyString());
     verify(db, never()).state(any(JsonNode.class));
@@ -65,5 +66,13 @@ class BusinessStateRefreshTest {
     assertThrows(ApiException.class, () -> service.state(-1L));
     verify(db, never()).rows(anyString());
     verify(db, never()).state(anyBoolean());
+  }
+
+  @Test void storedRevisionsRetainExactStringComparisonWithoutNumericCoercion() {
+    for (String revision : List.of("012", "12.0", "12e0", "-1", "null", "true", "[]", "9223372036854775808")) {
+      when(db.rows(anyString())).thenReturn(List.of(Map.of("revision", revision)));
+      assertFalse(service.state(12L).has("unchanged"), revision);
+    }
+    verify(db, times(8)).state(false);
   }
 }

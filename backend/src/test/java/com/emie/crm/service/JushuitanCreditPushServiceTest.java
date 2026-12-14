@@ -61,6 +61,26 @@ class JushuitanCreditPushServiceTest {
     when(transport.unavailableMessage()).thenReturn("账期接口尚未启用");
     service=new JushuitanCreditPushService(db,manager,provider,"sandbox");
   }
+  @Test void importedOrderCannotQueueOrExecuteShipmentBeforeHistoricalErpReview() {
+    parallelTask();
+    var current = (ObjectNode) state.path("orders").get(0);
+    current.putObject("legacySource").put("system", "legacy-feishu-crm");
+    task.set("orderSnapshot", current.deepCopy());
+    approval.set("orderSnapshot", current.deepCopy());
+    var policy = mapper.createObjectNode().put("approvalReady", true).put("shipmentVerified", false);
+    policy.putArray("issues"); policy.set("baseline", current.deepCopy());
+    when(db.rows(contains("legacy_history_order_policy"), any(Object[].class)))
+        .thenReturn(List.of(Map.of("order_id", "o1", "payload", policy.toString())));
+    var failure = assertThrows(ApiException.class, () -> JushuitanCreditPushService.registerSubmission(
+        db, approval, current, state.path("products"), "sandbox"));
+    assertTrue(failure.getMessage().contains("原ERP单"));
+    verify(jdbc, never()).update(startsWith("INSERT INTO jst_credit_pushes"), any(Object[].class));
+    when(transport.ready()).thenReturn(true);
+    service.process("o1");
+    verify(transport, never()).push(any());
+    verify(transport, never()).reconcile(any());
+  }
+
   ObjectNode push(){return task;}
   ObjectNode response(JushuitanCreditPushService.Submission submission,String status){
     return mapper.createObjectNode().put("orderId",submission.orderId()).put("soId",submission.soId()).put("oId",123)
@@ -216,7 +236,14 @@ class JushuitanCreditPushServiceTest {
 
   @Test void explicitRejectionRequiresAnExplicitRetryAndKeepsTheSameIdentity() {
     when(transport.ready()).thenReturn(true);
-    when(transport.push(any())).thenAnswer(call->response(call.getArgument(0),"FAILED").put("oId",0));
+    when(transport.push(any())).thenAnswer(call -> {
+      var shipment = mapper.createObjectNode().put("orderId", "o1").put("environment", "sandbox")
+          .put("soId", task.path("soId").asText()).put("status", "FAILED")
+          .put("upstreamAttempted", true).put("confirmedRejected", true);
+      when(db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", "o1"))
+          .thenReturn(List.of(Map.of("payload", shipment.toString())));
+      return response(call.getArgument(0), "FAILED").put("oId", 0);
+    });
     String so=push().path("soId").asText();
     service.process("o1");service.process("o1");verify(transport,times(1)).push(any());
     assertEquals("FAILED",push().path("status").asText());
@@ -355,8 +382,122 @@ class JushuitanCreditPushServiceTest {
     task=JushuitanCreditPushPolicy.intentForSubmission(approval,current,state.path("products"),"sandbox");
   }
 
-  @Test void parallelSubmissionPushesWithNoNativeInstanceAndSurvivesFeishuFailureRejectionAndWithdrawal() throws Exception {
-    for(String status:List.of("QUEUED","FAILED","UNKNOWN","REJECTED","CANCELED")) {
+  @Test void rejectedWithdrawnOrDeletedApprovalPausesAnUnsentTaskAndCannotBeRetried() throws Exception {
+    for (String result : List.of("REJECTED", "CANCELED", "DELETED")) {
+      for (String status : List.of("QUEUED", "BLOCKED", "FAILED")) {
+        setup(); parallelTask(); approval.put("status", result);
+        ((ObjectNode) state.path("orders").get(0)).put("status", "草稿");
+        task.put("status", status).put("attempted", false);
+        when(transport.ready()).thenReturn(true);
+        service.process("o1");
+        assertEquals("PAUSED", task.path("status").asText(), result + status);
+        assertFalse(task.path("attempted").asBoolean());
+        assertEquals(Long.MAX_VALUE, task.path("nextAttemptAt").asLong());
+        assertTrue(task.path("message").asText().contains("停止"));
+        assertThrows(ApiException.class, () -> service.retry("o1", operator));
+        verify(transport, never()).push(any()); verify(transport, never()).reconcile(any());
+      }
+    }
+  }
+
+  @Test void rejectionPreservesUnknownQueryRecoveryEvenWhenTheCurrentOrderCannotBeSent() throws Exception {
+    for (String status : List.of("UNKNOWN", "SUBMITTING")) {
+      setup(); parallelTask(); approval.put("status", "REJECTED");
+      ((ObjectNode) state.path("orders").get(0)).put("status", "已取消").put("total", 99).put("deletedAt", "2026-12-14T00:00:00Z");
+      task.put("status", status).put("attempted", true).put("leaseUntil", 0);
+      when(transport.ready()).thenReturn(true);
+      clearInvocations(transport);
+      doAnswer(call -> response(call.getArgument(0), "ACCEPTED")).when(transport).reconcile(any());
+      service.retry("o1", operator); service.process("o1");
+      assertEquals("ACCEPTED", task.path("status").asText(), status);
+      assertTrue(task.path("attempted").asBoolean());
+      verify(transport, never()).push(any()); verify(transport).reconcile(any());
+    }
+  }
+
+  @Test void rejectionDuringValidationBlocksTheWriteLeaseAndPausesTheDefinitelyUnsentTask() throws Exception {
+    parallelTask(); when(transport.ready()).thenReturn(true);
+    when(transport.push(any())).thenAnswer(call -> {
+      var submission = call.getArgument(0, JushuitanCreditPushService.Submission.class);
+      approval.put("status", "REJECTED");
+      ((ObjectNode) state.path("orders").get(0)).put("status", "草稿");
+      assertFalse(service.renew(submission));
+      throw new JushuitanCreditPushService.Blocked("飞书审批已驳回，本次未发送订单");
+    });
+    service.process("o1");
+    assertEquals("PAUSED", task.path("status").asText());
+    assertFalse(task.path("attempted").asBoolean());
+    assertEquals(Long.MAX_VALUE, task.path("nextAttemptAt").asLong());
+    verify(transport, never()).reconcile(any());
+  }
+
+  @Test void aNewFormalSubmissionCanResumeOnlyTheSameDefinitelyUnsentPausedTask() {
+    parallelTask(); task.put("status", "PAUSED").put("attempted", false).put("nextAttemptAt", Long.MAX_VALUE);
+    String submissionId = task.path("submissionId").asText();
+    var current = state.path("orders").get(0);
+    var nextApproval = approval.deepCopy().put("status", "QUEUED").put("uuid", "new-approval");
+    JushuitanCreditPushService.registerSubmission(db, nextApproval, current, state.path("products"), "sandbox");
+    assertEquals("QUEUED", task.path("status").asText());
+    assertEquals(submissionId, task.path("submissionId").asText());
+    assertEquals(0, task.path("nextAttemptAt").asLong());
+  }
+
+  @Test void attemptedTasksWithMissingExternalEvidenceRemainQueryOnlyAfterRejection() throws Exception {
+    for (String status : List.of("FAILED", "BLOCKED")) {
+      setup(); parallelTask(); approval.put("status", "REJECTED");
+      task.put("status", status).put("attempted", true);
+      when(transport.ready()).thenReturn(true);
+      clearInvocations(transport);
+      doAnswer(call -> response(call.getArgument(0), "UNKNOWN")).when(transport).reconcile(any());
+      service.retry("o1", operator); service.process("o1");
+      assertEquals("UNKNOWN", task.path("status").asText());
+      assertTrue(task.path("attempted").asBoolean());
+      verify(transport, never()).push(any()); verify(transport).reconcile(any());
+    }
+  }
+
+  @Test void missingExternalEvidenceOverridesTheOldFailureRetryDeadlineForReadRecovery() {
+    parallelTask(); approval.put("status", "REJECTED");
+    task.put("status", "FAILED").put("attempted", true).put("nextAttemptAt", Long.MAX_VALUE);
+    when(transport.ready()).thenReturn(true);
+    when(transport.reconcile(any())).thenAnswer(call -> response(call.getArgument(0), "UNKNOWN"));
+    service.process("o1");
+    assertEquals("UNKNOWN", task.path("status").asText());
+    assertTrue(task.path("nextAttemptAt").asLong() < Long.MAX_VALUE);
+    verify(transport).reconcile(any()); verify(transport, never()).push(any());
+  }
+
+  @Test void aPreflightBlockCannotEraseAnEarlierConfirmedExternalAttempt() throws Exception {
+    parallelTask(); when(transport.ready()).thenReturn(true);
+    when(transport.push(any())).thenAnswer(call -> {
+      approval.put("status", "REJECTED");
+      var shipment = mapper.createObjectNode().put("orderId", "o1").put("environment", "sandbox")
+          .put("soId", task.path("soId").asText()).put("status", "FAILED")
+          .put("upstreamAttempted", true).put("confirmedRejected", true);
+      when(db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", "o1"))
+          .thenReturn(List.of(Map.of("payload", shipment.toString())));
+      throw new JushuitanCreditPushService.Blocked("No new write attempted");
+    });
+    service.process("o1");
+    assertEquals("PAUSED", task.path("status").asText());
+    assertTrue(task.path("attempted").asBoolean());
+  }
+
+  @Test void aRejectedErpAttemptIsPausedWithoutErasingItsExternalWriteEvidence() {
+    parallelTask(); approval.put("status", "REJECTED");
+    task.put("status", "FAILED").put("attempted", true);
+    when(db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", "o1"))
+        .thenReturn(List.of(Map.of("payload", mapper.createObjectNode().put("orderId", "o1").put("environment", "sandbox")
+            .put("soId", task.path("soId").asText()).put("status", "FAILED").put("upstreamAttempted", true).put("confirmedRejected", true).toString())));
+    when(transport.ready()).thenReturn(true);
+    service.process("o1");
+    assertEquals("PAUSED", task.path("status").asText());
+    assertTrue(task.path("attempted").asBoolean());
+    verify(transport, never()).push(any());
+  }
+
+  @Test void parallelSubmissionPushesWithNoNativeInstanceAndSurvivesFeishuCreationFailures() throws Exception {
+    for(String status:List.of("QUEUED","FAILED","UNKNOWN")) {
       setup();parallelTask();approval.put("status",status).put("uuid","later-approval-generation");
       if(!status.equals("QUEUED"))((ObjectNode)state.path("orders").get(0)).put("status","草稿");
       when(transport.ready()).thenReturn(true);
@@ -395,6 +536,74 @@ class JushuitanCreditPushServiceTest {
         if(changed.equals("recipient"))((ObjectNode)current.path("approvalDraft")).put("recipientDistrict","福田区");
         assertFalse(service.renew(submission),changed);throw new JushuitanCreditPushService.Blocked("isolated no-write boundary");
       }).when(transport).push(any());service.process("o1");
+    }
+  }
+
+  @Test void revisedSubmissionUsesItsReservedExternalIdentityOnceAndRetainsTheCrmOrderId() {
+    parallelTask(); task = null;
+    var current = (ObjectNode) state.path("orders").get(0);
+    var originalOrder = current.deepCopy();
+    String reserved = "CRM-ffffffffffffffffffffffffffffffff";
+    try (var revisions = mockStatic(OrderRevisionService.class)) {
+      revisions.when(() -> OrderRevisionService.registerTask(eq(db), any(ObjectNode.class), eq(current)))
+          .thenAnswer(call -> {
+            ObjectNode fresh = call.getArgument(1);
+            assertEquals("o1", fresh.path("orderId").asText());
+            fresh.put("soId", reserved).put("revisionId", "revision-one");
+            return null;
+          });
+
+      JushuitanCreditPushService.registerSubmission(db, approval, current, state.path("products"), "sandbox");
+      assertEquals(reserved, task.path("soId").asText());
+      assertEquals("revision-one", task.path("revisionId").asText());
+      assertEquals("o1", task.path("orderId").asText());
+      assertEquals("o1", task.path("orderSnapshot").path("id").asText());
+      assertFalse(task.path("submissionId").asText().isBlank());
+      assertEquals(originalOrder, current);
+      var registered = task.deepCopy();
+
+      JushuitanCreditPushService.registerSubmission(db, approval.deepCopy().put("uuid", "retry-approval"),
+          current, state.path("products"), "sandbox");
+
+      assertEquals(registered, task);
+      revisions.verify(() -> OrderRevisionService.registerTask(eq(db), any(ObjectNode.class), eq(current)), times(1));
+      verify(jdbc, times(1)).update(startsWith("INSERT INTO jst_credit_pushes(order_id,payload) VALUES"), eq("o1"), anyString());
+      verify(db, never()).receipt(any());
+    }
+  }
+
+  @Test void invalidRevisionCannotInsertAnUnreservedSubmissionTask() {
+    parallelTask(); task = null;
+    var current = state.path("orders").get(0);
+    try (var revisions = mockStatic(OrderRevisionService.class)) {
+      revisions.when(() -> OrderRevisionService.registerTask(eq(db), any(ObjectNode.class), eq(current)))
+          .thenThrow(new ApiException("修订状态已变化，请重新核对"));
+
+      assertThrows(ApiException.class, () -> JushuitanCreditPushService.registerSubmission(
+          db, approval, current, state.path("products"), "sandbox"));
+
+      assertNull(task);
+      verify(jdbc, never()).update(startsWith("INSERT INTO jst_credit_pushes"), anyString(), anyString());
+    }
+  }
+
+  @Test void anOldRevisionWorkerCannotRenewOrFinishTheReplacementTask() throws Exception {
+    for (String changed : List.of("soId", "submissionId", "attemptId")) {
+      setup(); parallelTask(); when(transport.ready()).thenReturn(true);
+      var replacement = new AtomicReference<ObjectNode>();
+      doAnswer(call -> {
+        var oldSubmission = call.getArgument(0, JushuitanCreditPushService.Submission.class);
+        task.put(changed, changed.equals("soId") ? "CRM-ffffffffffffffffffffffffffffffff" : "11111111-1111-1111-1111-111111111111");
+        replacement.set(task.deepCopy());
+        assertFalse(service.renew(oldSubmission), changed);
+        return response(oldSubmission, "ACCEPTED");
+      }).when(transport).push(any());
+
+      service.process("o1");
+
+      assertEquals(replacement.get(), task, changed);
+      assertFalse(task.has("oId"), changed);
+      assertEquals("SUBMITTING", task.path("status").asText(), changed);
     }
   }
 }

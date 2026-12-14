@@ -127,7 +127,7 @@ final class FeishuPrepaymentApprovalForm {
       if (product == null) throw invalid("预收款审批包含不存在的商品");
       var quantity = number(line.path("qty"), "商品数量", MAX_QUANTITY, 6);
       if (quantity.signum() <= 0) throw invalid("商品数量必须大于零");
-      var price = number(line.path("price"), "商品单价", MAX_MONEY, 2);
+      var price = number(line.path("price"), "商品单价", MAX_MONEY, 6);
       var subtotal = quantity.multiply(price);
       sum = sum.add(subtotal);
       String sku = product.path("jstSku").asText();

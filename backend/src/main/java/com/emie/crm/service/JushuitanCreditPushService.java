@@ -74,13 +74,22 @@ public class JushuitanCreditPushService {
   /** Called while the enclosing CRM/Feishu submission transaction holds the state lock. */
   static void registerSubmission(CrmRepository db, JsonNode approval, JsonNode order, JsonNode products, String environment) {
     if (!JushuitanCreditPushPolicy.optedIn(order)) return;
+    LegacyHistoryPolicy.requireShipmentReady(db, order);
     require("审批中".equals(order.path("status").asText()), "请正式提交销售订单后推送聚水潭，草稿不会推送");
     var rows = db.rows(SELECT + " FOR UPDATE", order.path("id").asText());
     if (!rows.isEmpty()) {
-      var existing = db.parse(rows.getFirst().get("payload").toString());
+      var existing = (ObjectNode) db.parse(rows.getFirst().get("payload").toString());
       require(environment.equals(existing.path("environment").asText())
           && JushuitanCreditPushPolicy.sameApprovedContents(existing.path("orderSnapshot"), order),
           "该订单已有聚水潭推送任务，客户、商品、金额及发货资料不能重提修改；请核对原ERP单");
+      if ("PAUSED".equals(existing.path("status").asText()) && existing.path("attempted").isBoolean()
+          && !existing.path("attempted").asBoolean()) {
+        existing.put("status", "QUEUED").put("message", "订单已重新提交，等待沿用原单号推送")
+            .put("nextAttemptAt", 0).put("updatedAt", CrmRepository.now());
+        existing.remove(List.of("attemptId", "leaseUntil"));
+        db.jdbc().update("UPDATE jst_credit_pushes SET payload=?,updated_at=CURRENT_TIMESTAMP(3) WHERE order_id=?",
+            db.encode(existing), order.path("id").asText());
+      }
       return;
     }
     require(db.rows("SELECT order_id FROM jst_shipments WHERE order_id=?", order.path("id").asText()).isEmpty()
@@ -88,6 +97,7 @@ public class JushuitanCreditPushService {
         "该订单已有聚水潭记录，不能因重新提交审批另建ERP单");
     var task = JushuitanCreditPushPolicy.intentForSubmission(approval, order,
         JushuitanCreditPushPolicy.products(order, products), environment);
+    OrderRevisionService.registerTask(db, task, order);
     db.jdbc().update("INSERT INTO jst_credit_pushes(order_id,payload) VALUES(?,?)", task.path("orderId").asText(), db.encode(task));
   }
 
@@ -207,6 +217,8 @@ public class JushuitanCreditPushService {
       var state = db.state(true);
       var task = load(orderId, true);
       var order = order(state, orderId);
+      TaxOrderAccess.requireVisible(order, actor);
+      LegacyHistoryPolicy.requireShipmentReady(db, order);
       if (task != null && JushuitanCreditPushPolicy.isParallelJob(task)) {
         require(eligible(task, order), "订单提交资料已变化，请核对原聚水潭任务");
         if (task.path("attempted").asBoolean() || ACCEPTED.contains(task.path("status").asText())
@@ -250,11 +262,13 @@ public class JushuitanCreditPushService {
       var state = db.state(true);
       var push = load(orderId, true);
       require(push != null, "该订单没有账期推单意图，请先确认补推资料");
-      require(eligible(push, order(state, orderId)), "原订单推单资料或授权已变化，请先核对原任务");
       String status = push.path("status").asText();
       if (ACCEPTED.contains(status) || ("SUBMITTING".equals(status) && push.path("leaseUntil").asLong() > System.currentTimeMillis()))
         return JushuitanCreditPushPolicy.summary(push);
-      if ("UNKNOWN".equals(status) || "SUBMITTING".equals(status))
+      boolean reconcile = needsReconciliation(push, linkedShipment(orderId));
+      require(reconcile ? reconcilable(push, order(state, orderId)) : eligible(push, order(state, orderId)),
+          approvalStopped(push) ? "飞书审批已驳回或撤回，ERP新推送已停止；请修改并重新提交" : "原订单推单资料或授权已变化，请先核对原任务");
+      if (reconcile)
         push.put("status", "UNKNOWN").put("message", "正在核对原聚水潭单号，不会另建订单");
       else {
         JushuitanCreditPushPolicy.validateIntent(push);
@@ -284,10 +298,19 @@ public class JushuitanCreditPushService {
   @Scheduled(initialDelay = 35000, fixedDelayString = "${CRM_JST_CREDIT_PUSH_POLL_MS:15000}")
   void poll() {
     for (var row : db.rows("""
-        SELECT order_id FROM jst_credit_pushes
-        WHERE JSON_UNQUOTE(JSON_EXTRACT(payload,'$.status')) IN ('QUEUED','BLOCKED','FAILED','UNKNOWN','SUBMITTING')
-          AND COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.nextAttemptAt')) AS UNSIGNED),0)<=?
-        ORDER BY updated_at,order_id LIMIT 10
+        SELECT p.order_id FROM jst_credit_pushes p LEFT JOIN jst_shipments s ON s.order_id=p.order_id
+        WHERE (JSON_UNQUOTE(JSON_EXTRACT(p.payload,'$.status')) IN ('QUEUED','BLOCKED','FAILED','UNKNOWN','SUBMITTING')
+          AND COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(p.payload,'$.nextAttemptAt')) AS UNSIGNED),0)<=?)
+          OR (JSON_UNQUOTE(JSON_EXTRACT(p.payload,'$.status')) IN ('BLOCKED','FAILED','PAUSED')
+            AND (JSON_UNQUOTE(JSON_EXTRACT(p.payload,'$.attempted'))='true'
+              OR JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.upstreamAttempted'))='true')
+            AND NOT (COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.upstreamAttempted')),'')='true'
+              AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.confirmedRejected')),'')='true'
+              AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.status')),'')='FAILED'
+              AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.orderId')),'')=p.order_id
+              AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.soId')),'')=COALESCE(JSON_UNQUOTE(JSON_EXTRACT(p.payload,'$.soId')),'')
+              AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.environment')),'')=COALESCE(JSON_UNQUOTE(JSON_EXTRACT(p.payload,'$.environment')),'')))
+        ORDER BY p.updated_at,p.order_id LIMIT 10
         """, System.currentTimeMillis())) {
       try { process(row.get("order_id").toString()); }
       catch (RuntimeException failure) { LOG.warn("Unable to process credit push for order {} ({})", row.get("order_id"), failure.getClass().getSimpleName()); }
@@ -312,19 +335,25 @@ public class JushuitanCreditPushService {
       var state = db.state(true);
       var push = load(orderId, true);
       if (push == null) return null;
-      if (!eligible(push, order(state, orderId)) || !environment.equals(push.path("environment").asText())) {
-        JushuitanCreditPushPolicy.block(push, "订单审批或环境已变化，账期推送已停止，请人工核对");
-        push.put("nextAttemptAt", Long.MAX_VALUE); store(push); return null;
-      }
-      var linked = db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", orderId);
-      if (!linked.isEmpty() && !push.path("soId").asText().equals(db.parse(linked.getFirst().get("payload").toString()).path("soId").asText())) {
+      String status = push.path("status").asText();
+      if (ACCEPTED.contains(status)
+          || ("SUBMITTING".equals(status) && push.path("leaseUntil").asLong() > System.currentTimeMillis())) return null;
+      var linked = linkedShipment(orderId);
+      if (linked != null && !push.path("soId").asText().equals(linked.path("soId").asText())) {
         JushuitanCreditPushPolicy.block(push, "该订单已有其他聚水潭提交记录，请核对现有发货详情，不能另建订单");
         push.put("nextAttemptAt", Long.MAX_VALUE); store(push); return null;
       }
-      String status = push.path("status").asText();
-      if (ACCEPTED.contains(status) || push.path("nextAttemptAt").asLong() > System.currentTimeMillis()
-          || ("SUBMITTING".equals(status) && push.path("leaseUntil").asLong() > System.currentTimeMillis())) return null;
-      boolean reconcile = "UNKNOWN".equals(status) || "SUBMITTING".equals(status);
+      boolean reconcile = needsReconciliation(push, linked);
+      if (!reconcile && approvalStopped(push)) { pause(push); store(push); return null; }
+      // A historical failure deadline cannot suppress recovery when the external write evidence is missing.
+      if (reconcile && !Set.of("UNKNOWN", "SUBMITTING").contains(status))
+        push.put("status", "UNKNOWN").put("nextAttemptAt", 0).put("message", "原推单存在未确认的发送记录，正在仅查询原单号，不会另建订单");
+      if (!(reconcile ? reconcilable(push, order(state, orderId)) : eligible(push, order(state, orderId)))
+          || !environment.equals(push.path("environment").asText())) {
+        JushuitanCreditPushPolicy.block(push, "订单审批或环境已变化，账期推送已停止，请人工核对");
+        push.put("nextAttemptAt", Long.MAX_VALUE); store(push); return null;
+      }
+      if (push.path("nextAttemptAt").asLong() > System.currentTimeMillis()) return null;
       if (!ready) {
         if (!reconcile) JushuitanCreditPushPolicy.block(push, safe(unavailable));
         else push.put("status", "UNKNOWN").put("message", "原推单结果待核对；账期接口暂不可用，不会另建订单");
@@ -365,8 +394,10 @@ public class JushuitanCreditPushService {
           && (!result.hasNonNull("orderId") || submission.orderId().equals(result.path("orderId").asText())));
       if (!identity) status = "UNKNOWN";
       if (failure instanceof Blocked) {
-        status = "BLOCKED";
-        push.put("attempted", false);
+        var previous = linkedShipment(submission.orderId());
+        boolean earlierWrite = previous != null && previous.path("upstreamAttempted").asBoolean();
+        status = !earlierWrite ? "BLOCKED" : definitelyRejected(push, previous) ? "FAILED" : "UNKNOWN";
+        push.put("attempted", earlierWrite);
       } else if (ACCEPTED.contains(status)) {
         if (submission.soId().equals(result.path("soId").asText()) && result.path("oId").isIntegralNumber()
             && result.path("oId").canConvertToLong() && result.path("oId").asLong() > 0) push.set("oId", result.path("oId"));
@@ -384,6 +415,8 @@ public class JushuitanCreditPushService {
       push.remove(List.of("attemptId", "leaseUntil"));
       // A definite failure requires an explicit retry; UNKNOWN is reconciled, never resent blindly.
       if ("FAILED".equals(status)) push.put("nextAttemptAt", Long.MAX_VALUE);
+      if (Set.of("BLOCKED", "FAILED").contains(status) && approvalStopped(push)
+          && (!push.path("attempted").asBoolean() || definitelyRejected(push, linkedShipment(submission.orderId())))) pause(push);
       store(push);
     });
   }
@@ -408,7 +441,6 @@ public class JushuitanCreditPushService {
           && submission.submissionId().equals(task.path("submissionId").asText());
     var approval = loadApproval(submission.orderId(), true);
     return task.path("policyVersion").asInt() == JushuitanCreditPushPolicy.VERSION && approval != null
-        && "APPROVED".equals(approval.path("status").asText())
         && submission.approvalUuid().equals(approval.path("uuid").asText())
         && submission.instanceCode().equals(approval.path("instanceCode").asText());
   }
@@ -420,6 +452,9 @@ public class JushuitanCreditPushService {
         || !JushuitanOrderIdentity.valid(task.path("soId").asText(), task.path("orderSnapshot"))
         || !JushuitanCreditPushPolicy.ACCOUNTING_MODE.equals(task.path("accountingMode").asText())
         || !JushuitanCreditPushPolicy.sameApprovedContents(task.path("orderSnapshot"), order)) return false;
+    try { LegacyHistoryPolicy.requireShipmentReady(db, order); }
+    catch (com.emie.crm.common.exception.ApiException unverified) { return false; }
+    if (approvalStopped(task)) return false;
     if (JushuitanCreditPushPolicy.isParallelJob(task)) return JushuitanCreditPushPolicy.optedIn(task.path("orderSnapshot"));
     if (task.path("policyVersion").asInt() != JushuitanCreditPushPolicy.VERSION) return false;
     var approval = loadApproval(order.path("id").asText(), true);
@@ -432,7 +467,52 @@ public class JushuitanCreditPushService {
         && approval.path("instanceCode").asText().equals(task.path("instanceCode").asText());
   }
 
+  private ObjectNode linkedShipment(String orderId) {
+    var rows = db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", orderId);
+    return rows.isEmpty() ? null : (ObjectNode) db.parse(rows.getFirst().get("payload").toString());
+  }
+
+  private static boolean needsReconciliation(JsonNode task, JsonNode shipment) {
+    return Set.of("UNKNOWN", "SUBMITTING").contains(task.path("status").asText())
+        || (task.path("attempted").asBoolean() || shipment != null && shipment.path("upstreamAttempted").asBoolean())
+            && !definitelyRejected(task, shipment);
+  }
+
+  private static boolean definitelyRejected(JsonNode task, JsonNode shipment) {
+    return shipment != null && task.path("orderId").asText().equals(shipment.path("orderId").asText())
+        && task.path("soId").asText().equals(shipment.path("soId").asText())
+        && task.path("environment").asText().equals(shipment.path("environment").asText())
+        && "FAILED".equals(shipment.path("status").asText())
+        && shipment.path("upstreamAttempted").asBoolean() && shipment.path("confirmedRejected").asBoolean();
+  }
+
+  private boolean reconcilable(JsonNode task, JsonNode order) {
+    if (!task.path("orderId").asText().equals(order.path("id").asText())
+        || !JushuitanCreditPushPolicy.ordinary(task.path("orderSnapshot"))
+        || !JushuitanOrderIdentity.valid(task.path("soId").asText(), task.path("orderSnapshot"))
+        || !JushuitanCreditPushPolicy.ACCOUNTING_MODE.equals(task.path("accountingMode").asText())) return false;
+    if (JushuitanCreditPushPolicy.isParallelJob(task)) return JushuitanCreditPushPolicy.optedIn(task.path("orderSnapshot"))
+        && !task.path("submissionId").asText().isBlank();
+    var approval = loadApproval(task.path("orderId").asText(), true);
+    return task.path("policyVersion").asInt() == JushuitanCreditPushPolicy.VERSION && approval != null
+        && !task.path("approvalUuid").asText().isBlank() && !task.path("instanceCode").asText().isBlank()
+        && task.path("approvalUuid").asText().equals(approval.path("uuid").asText())
+        && task.path("instanceCode").asText().equals(approval.path("instanceCode").asText());
+  }
+
+  private boolean approvalStopped(JsonNode task) {
+    var approval = loadApproval(task.path("orderId").asText(), true);
+    return approval != null && Set.of("REJECTED", "CANCELED", "DELETED").contains(approval.path("status").asText());
+  }
+
+  private static void pause(ObjectNode task) {
+    task.put("status", "PAUSED").put("message", "飞书审批已驳回或撤回，ERP新推送已停止；请修改并重新提交")
+        .put("nextAttemptAt", Long.MAX_VALUE).put("updatedAt", CrmRepository.now());
+    task.remove(List.of("attemptId", "leaseUntil"));
+  }
+
   private void requireApproved(JsonNode approval, JsonNode order) {
+    LegacyHistoryPolicy.requireShipmentReady(db, order);
     require(approval != null && "APPROVED".equals(approval.path("status").asText())
         && !approval.path("instanceCode").asText().isBlank() && !approval.path("uuid").asText().isBlank()
         && JushuitanCreditPushPolicy.ordinary(order) && "已批准".equals(order.path("status").asText()),

@@ -208,3 +208,145 @@ test('旧权限生命周期的版本确认不能改变新生命周期数据',asy
  assert.equal(store.getSnapshot().data.revision,2);
  assert.equal(store.getSnapshot().refreshing,false);
 });
+
+test('首屏读取在途时多个完成通知共用尾随版本确认，不重复下载全量数据',async()=>{
+ const initial=deferred(),paths=[],loaded=state(7,['customer']);
+ const store=createBusinessDataStore(async path=>{
+  paths.push(path);return paths.length===1?initial.promise:{unchanged:true,revision:7};
+ });
+ const started=store.start(false);await Promise.resolve();
+ const sales=store.refresh({afterInflight:true}),receipts=store.refresh({afterInflight:true});
+ assert.strictEqual(sales,receipts);
+ assert.strictEqual(store.refresh(),started,'普通读取仍复用当前请求');
+ assert.deepEqual(paths,['state']);
+ initial.resolve(loaded);
+ assert.strictEqual(await sales,loaded);
+ assert.deepEqual(paths,['state','state?knownRevision=7']);
+ assert.strictEqual(store.getSnapshot().data,loaded);
+});
+
+test('完成事件晚于首屏读取开始时，尾随确认取得提交后的新版本',async()=>{
+ const initial=deferred(),paths=[];
+ const store=createBusinessDataStore(async path=>{
+  paths.push(path);return paths.length===1?initial.promise:state(2,['booked']);
+ });
+ const started=store.start(false);await Promise.resolve();
+ const completed=store.refresh({afterInflight:true});
+ initial.resolve(state(1,['before-booking']));
+ assert.equal((await started).revision,1);
+ assert.equal((await completed).revision,2);
+ assert.deepEqual(paths,['state','state?knownRevision=1']);
+ assert.equal(store.getSnapshot().data.customers[0].id,'booked');
+});
+
+test('首屏读取后收到完成通知直接确认版本，确认期间的新通知另排一次',async()=>{
+ const confirming=deferred(),paths=[];
+ const store=createBusinessDataStore(async path=>{
+  paths.push(path);
+  return paths.length===1?state(1):paths.length===2?confirming.promise:state(3,['latest']);
+ });
+ await store.start(false);
+ const firstNotice=store.refresh({afterInflight:true});await Promise.resolve();
+ const secondNotice=store.refresh({afterInflight:true}),thirdNotice=store.refresh({afterInflight:true});
+ assert.notStrictEqual(firstNotice,secondNotice);
+ assert.strictEqual(secondNotice,thirdNotice);
+ confirming.resolve(state(2,['first-notice']));
+ assert.equal((await firstNotice).revision,2);
+ assert.equal((await secondNotice).revision,3);
+ assert.deepEqual(paths,['state','state?knownRevision=1','state?knownRevision=2']);
+});
+
+test('首屏尾随请求已经开始后再收到完成通知，不能复用过早的尾随结果',async()=>{
+ const initial=deferred(),trailing=deferred(),paths=[];
+ const store=createBusinessDataStore(async path=>{
+  paths.push(path);
+  return paths.length===1?initial.promise:paths.length===2?trailing.promise:state(3,['last-completion']);
+ });
+ const first=store.start(false);await Promise.resolve();
+ const firstCompletion=store.refresh({afterInflight:true});
+ initial.resolve(state(1));await first;await Promise.resolve();
+ assert.equal(paths.length,2);
+ const laterCompletion=store.refresh({afterInflight:true});
+ assert.notStrictEqual(firstCompletion,laterCompletion);
+ trailing.resolve(state(2));
+ assert.equal((await firstCompletion).revision,2);
+ assert.equal((await laterCompletion).revision,3);
+ assert.deepEqual(paths,['state','state?knownRevision=1','state?knownRevision=2']);
+});
+
+test('尾随确认失败后清空队列并可重试，首次失败也能由尾随读取恢复',async()=>{
+ const initial=deferred();let calls=0;
+ const store=createBusinessDataStore(async()=>{
+  calls++;if(calls===1)return initial.promise;
+  if(calls===2)throw Error('确认离线');
+  return state(2,['recovered']);
+ });
+ store.start(false);await Promise.resolve();
+ const failed=store.refresh({afterInflight:true});initial.resolve(state(1));
+ assert.equal(await failed,null);
+ assert.equal(store.getSnapshot().refreshError,'确认离线');
+ assert.equal((await store.refresh({afterInflight:true})).revision,2);
+ assert.equal(calls,3);
+ const read=deferred();let initialCalls=0;
+ const recovering=createBusinessDataStore(async()=>++initialCalls===1?read.promise:state(1));
+ const first=recovering.start(false);await Promise.resolve();
+ const trailing=recovering.refresh({afterInflight:true});read.reject(Error('首屏断线'));
+ assert.equal(await first,null);
+ assert.equal((await trailing).revision,1);
+ assert.equal(recovering.getSnapshot().loadError,'');
+});
+
+test('卸载或权限生命周期切换取消旧尾随确认，不影响新队列',async()=>{
+ for(const restart of [false,true]){
+  const old=deferred(),paths=[];
+  const store=createBusinessDataStore(async path=>{
+   paths.push(path);return paths.length===1?old.promise:state(2,['new-permission']);
+  });
+  const initial=store.start(true);await Promise.resolve();
+  const queued=store.refresh({afterInflight:true});store.dispose();
+  if(restart)await store.start(false);
+  old.resolve(state(1,['old-permission']));
+  assert.equal(await initial,null);assert.equal(await queued,null);
+  assert.equal(paths.length,restart?2:1,'旧队列不能发出跨生命周期的请求');
+  if(restart)assert.equal(store.getSnapshot().data.revision,2);
+ }
+});
+
+test('分页首屏延迟完整读取，不请求或初始化state，显式操作才读取完整快照',async()=>{
+ const paths=[],full=state(12,['legacy-customer']);
+ full.customers[0].legacySource={fields:{历史编号:'保留'}};
+ const store=createBusinessDataStore(async(path,body)=>{paths.push({path,body});return full});
+ assert.equal(await store.start(true,{deferInitialRead:true}),null);
+ assert.deepEqual(paths,[]);assert.equal(store.getSnapshot().loaded,false);
+ assert.equal(store.getSnapshot().loading,false);
+ await assert.rejects(store.save(state(0)),/先读取完整/);
+ assert.deepEqual(paths,[]);
+ assert.strictEqual(await store.refresh({afterInflight:true}),full);
+ assert.equal(store.getSnapshot().loaded,true);
+ assert.equal(paths.length,1);assert.equal(paths[0].path,'state');assert.equal(paths[0].body,undefined);
+ assert.equal(store.getSnapshot().data.customers[0].legacySource.fields.历史编号,'保留');
+});
+
+test('分页DTO不能进入setData/save，也不能把未加载的完整库标记为已加载',async()=>{
+ const dto={displayOnly:true,rows:[],total:0,customers:[],products:[],orders:[]};
+ let calls=0;
+ const store=createBusinessDataStore(async()=>{calls++;return dto});
+ await store.start(true,{deferInitialRead:true});
+ assert.throws(()=>store.setData(dto),/订单列表数据不能用于保存/);
+ await assert.rejects(store.save(dto),/订单列表数据不能用于保存/);
+ assert.equal(calls,0);assert.equal(store.getSnapshot().loaded,false);
+ assert.equal(await store.refresh(),null);
+ assert.equal(store.getSnapshot().loaded,false);
+ assert.match(store.getSnapshot().loadError,/订单列表数据不能用于保存/);
+ assert.deepEqual(store.getSnapshot().data.customers,[]);
+});
+
+test('分页路由切到普通页才启动完整读取，返回分页时不重读完整库',async()=>{
+ let calls=0;const full=state(3,['full']);
+ const store=createBusinessDataStore(async()=>{calls++;return full});
+ await store.start(false,{deferInitialRead:true});assert.equal(calls,0);
+ store.dispose();await store.start(false);
+ assert.equal(calls,1);assert.equal(store.getSnapshot().loaded,true);
+ store.dispose();await store.start(false,{deferInitialRead:true});
+ assert.equal(calls,1);assert.strictEqual(store.getSnapshot().data,full);
+});

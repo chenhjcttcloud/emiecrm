@@ -204,6 +204,39 @@ class SettlementOrderNumbersTest {
     assertThrows(ApiException.class, () -> SettlementOrderNumbers.protect(ordinary, supplied, false));
   }
 
+  @Test void previousNumbersAreSystemOwnedAndRemainAvailableAcrossNormalSavesAndRestores() throws Exception {
+    var old = state("[{\"id\":\"stable-id\",\"orderNumber\":\"N2608120001\",\"previousOrderNumbers\":[\"2026-08-00014304\"]}]");
+    var unchanged = old.deepCopy();
+    SettlementOrderNumbers.protect(old, unchanged, false);
+    assertEquals(old, unchanged);
+    for (boolean restoring : new boolean[]{false, true}) {
+      var edited = old.deepCopy();
+      order(edited, "stable-id").putArray("previousOrderNumbers").add("unrelated-order");
+      assertThrows(ApiException.class, () -> SettlementOrderNumbers.protect(old, edited, restoring));
+      var erased = old.deepCopy(); order(erased, "stable-id").putArray("previousOrderNumbers");
+      assertThrows(ApiException.class, () -> SettlementOrderNumbers.protect(old, erased, restoring));
+    }
+    var missing = old.deepCopy(); order(missing, "stable-id").remove("previousOrderNumbers");
+    assertThrows(ApiException.class, () -> SettlementOrderNumbers.protect(old, missing, false));
+    SettlementOrderNumbers.protect(old, missing, true);
+    assertEquals(old, missing);
+    var empty = state("[]");
+    SettlementOrderNumbers.protect(empty, old.deepCopy(), true);
+    assertThrows(ApiException.class, () -> SettlementOrderNumbers.protect(empty, old.deepCopy(), false));
+  }
+
+  @Test void oldOrdersWithoutAliasesCannotHavePreviousNumbersInjectedThroughSaveOrRestore() throws Exception {
+    var old = state("[{\"id\":\"N2608120001\"}]");
+    for (boolean restoring : new boolean[]{false, true}) {
+      var edited = old.deepCopy(); order(edited, "N2608120001").putArray("previousOrderNumbers").add("forged-number");
+      assertThrows(ApiException.class, () -> SettlementOrderNumbers.protect(old, edited, restoring));
+    }
+    for (String aliases : new String[]{"[]", "null", "[\"\"]", "[123]", "[\"N2608120001\"]", "[\"OLD\",\"OLD\"]"}) {
+      var restored = state("[{\"id\":\"stable-id\",\"orderNumber\":\"N2608120001\",\"previousOrderNumbers\":" + aliases + "}]");
+      assertThrows(ApiException.class, () -> SettlementOrderNumbers.protect(state("[]"), restored, true), aliases);
+    }
+  }
+
   private ObjectNode state(String orders) throws Exception { return (ObjectNode)mapper.readTree("{\"orders\":"+orders+"}"); }
   private ObjectNode order(ObjectNode state,String id) {
     for(var order:state.path("orders")) if(id.equals(order.path("id").asText())) return (ObjectNode)order;

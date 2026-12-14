@@ -136,8 +136,11 @@ public class FeishuSalesApprovalService {
     var orders = new HashMap<String, JsonNode>();
     for (var order : db.state(false).path("orders")) orders.put(order.path("id").asText(), order);
     boolean writer = actor.permissions().contains("business.write");
-    return db.rows("SELECT payload FROM feishu_order_approvals ORDER BY order_id").stream().map(row -> {
-      var record = db.parse(row.get("payload").toString());
+    return db.rows("SELECT payload FROM feishu_order_approvals ORDER BY order_id").stream()
+        .map(row -> db.parse(row.get("payload").toString()))
+        .filter(record -> TaxOrderAccess.visible(record.path("orderSnapshot"), actor)
+            && TaxOrderAccess.visible(orders.get(record.path("orderId").asText()), actor))
+        .map(record -> {
       var result = publicRecord(record);
       var order = orders.get(record.path("orderId").asText());
       boolean stoppable = order != null && !order.hasNonNull("deletedAt") && !JushuitanDocumentService.isSettlement(order)
@@ -160,10 +163,15 @@ public class FeishuSalesApprovalService {
 
   /** The order snapshot and durable queue entry commit together, before any external request. */
   public ObjectNode createAndSubmit(String orderId, JsonNode input, Actor actor) {
-    String openId = submissionOpenId(actor);
+    actor.require("business.read");
+    actor.require("business.write");
     var existing = load(orderId, false);
+    var current = db.state(false);
+    requireVisibleApproval(findOrder(current, orderId), existing, actor);
+    if (BusinessService.isTaxDeclaration(findOrder(input.path("data"), orderId)))
+      TaxOrderAccess.requireDeclaration(actor);
+    String openId = submissionOpenId(actor);
     if (reuseSubmission(existing, false)) {
-      var current = db.state(false);
       requireReusableTransferredApproval(orderId, existing, approvalOrder(current, orderId));
       requireSameCreation(current, existing, input, openId, orderId);
       return result(current, existing);
@@ -184,15 +192,16 @@ public class FeishuSalesApprovalService {
     var result = tx.execute(transaction -> {
       var priorState = db.state(true);
       var previous = load(orderId, true);
+      var prior = findOrder(priorState, orderId);
+      requireVisibleApproval(prior, previous, actor);
       if (reuseSubmission(previous, false)) {
         requireSameCreation(priorState, previous, input, openId, orderId);
         return result(priorState, previous);
       }
       requireSubmissionVersion(previous, input.path("approval"), false);
-      for (var prior : priorState.path("orders"))
-        if (orderId.equals(prior.path("id").asText()))
-          require(APPROVAL_TYPES.contains(prior.path("type").asText()) && SUBMITTABLE.contains(prior.path("status").asText()),
-              "仅草稿或待审批的订单可提交飞书审批");
+      if (prior != null)
+        require(APPROVAL_TYPES.contains(prior.path("type").asText()) && SUBMITTABLE.contains(prior.path("status").asText()),
+            "仅草稿或待审批的订单可提交飞书审批");
       JsonNode state = business.saveForFeishuApproval(submissionInput, actor, orderId);
       var order = approvalOrder(state, orderId);
       require(orderType.equals(order.path("type").asText()), "订单类型已更新，请刷新后重新发起审批");
@@ -284,10 +293,13 @@ public class FeishuSalesApprovalService {
   }
 
   public ObjectNode submit(String orderId, JsonNode input, Actor actor) {
-    String openId = submissionOpenId(actor);
+    actor.require("business.read");
+    actor.require("business.write");
     boolean retryOriginal = input.path("retryOriginal").booleanValue();
     var existing = load(orderId, false);
     var requestedOrder = approvalOrder(db.state(false), orderId);
+    requireVisibleApproval(requestedOrder, existing, actor);
+    String openId = submissionOpenId(actor);
     if (reuseSubmission(existing, retryOriginal)) requireReusableTransferredApproval(orderId, existing, requestedOrder);
     else requireNotTransferred(orderId);
     String orderType = requestedOrder.path("type").asText();
@@ -308,6 +320,7 @@ public class FeishuSalesApprovalService {
       var state = db.state(true);
       var order = approvalOrder(state, orderId);
       var record = load(orderId, true);
+      requireVisibleApproval(order, record, actor);
       if (reuseSubmission(record, retryOriginal)) return new Submission(record, "", false);
       requireSubmissionVersion(record, input, retryOriginal);
       require(SUBMITTABLE.contains(order.path("status").asText()), "仅草稿或待审批的订单可发起飞书审批");
@@ -345,6 +358,7 @@ public class FeishuSalesApprovalService {
 
   private ObjectNode newSubmission(String openId, String approvalCode, JsonNode definition, JsonNode order, JsonNode state,
       JsonNode input, Actor actor) {
+    LegacyHistoryPolicy.requireApprovalReady(db, order);
     requireNotTransferred(order.path("id").asText());
     JsonNode products = state.path("products");
     String orderId = order.path("id").asText();
@@ -381,6 +395,14 @@ public class FeishuSalesApprovalService {
     }
     var record = db.object().put("orderId", orderId).put("orderType", order.path("type").asText()).put("approvalCode", approvalCode)
         .put("uuid", UUID.randomUUID().toString()).put("openId", openId).put("createdAt", CrmRepository.now());
+    if (LegacyHistoryPolicy.imported(order)) {
+      var policy = LegacyHistoryPolicy.policy(db, orderId);
+      record.put("historicalOwner", order.path("owner").asText());
+      if (policy != null) {
+        record.put("continuationOwnerAccount", policy.path("ownerAccount").asText());
+        record.put("continuationOwnerDisplayName", policy.path("continuationOwnerDisplayName").asText());
+      }
+    }
     if (BusinessService.isTaxDeclaration(order)) record.put("submittedBy", actor.name());
     // New multi-row proposals send the durable JSON number representation on their first call as well.
     record.set("form", PrepaymentPaymentDetails.hasDetails(order) ? db.parse(db.encode(form)) : form);
@@ -441,6 +463,19 @@ public class FeishuSalesApprovalService {
   }
 
   private String ownerOpenId(JsonNode order) {
+    if (LegacyHistoryPolicy.imported(order)) {
+      var policy = LegacyHistoryPolicy.policy(db, order.path("id").asText());
+      String account = policy == null ? "" : policy.path("ownerAccount").asText();
+      require(!account.isBlank(), "请先在历史订单核对中明确选择本次新审批的续办负责人");
+      var bound = db.rows("""
+          SELECT DISTINCT i.open_id FROM feishu_identities i
+          JOIN user_profiles p ON p.name=i.user_name
+          WHERE i.app_id=? AND i.user_name=? AND p.status='启用'
+          """, client.appId(), account);
+      require(bound.size() == 1 && bound.getFirst().get("open_id") instanceof String
+          && !bound.getFirst().get("open_id").toString().isBlank(), "续办负责人尚未绑定当前应用的启用飞书账号");
+      return bound.getFirst().get("open_id").toString();
+    }
     String owner = order.path("owner").asText().strip();
     var identities = db.rows("""
         SELECT DISTINCT i.open_id FROM feishu_identities i
@@ -555,6 +590,7 @@ public class FeishuSalesApprovalService {
   public ObjectNode sync(String orderId, Actor actor) {
     actor.require("business.read");
     var record = load(orderId, false);
+    requireVisibleApproval(approvalOrder(db.state(false), orderId), record, actor);
     require(record != null, "该订单尚未发起飞书审批");
     return publicRecord(recoverable(record) ? recover(record) : refresh(record));
   }
@@ -564,6 +600,7 @@ public class FeishuSalesApprovalService {
     var order = approvalOrder(db.state(false), orderId);
     if (order.hasNonNull("deletedAt")) throw new ApiException(404, "未找到该订单");
     var record = load(orderId, false);
+    requireVisibleApproval(order, record, actor);
     if (!hasInstance(record)) {
       String status = record == null ? "NOT_SUBMITTED" : publicRecord(record).path("status").asText("UNKNOWN");
       var flow = FeishuSalesApprovalFlow.empty(mapper, status);
@@ -598,6 +635,7 @@ public class FeishuSalesApprovalService {
     actor.require("business.write");
     var existing = load(orderId, false);
     if (recoverable(existing)) {
+      requireVisibleApproval(approvalOrder(db.state(false), orderId), existing, actor);
       cancellationOpenId(existing, actor);
       recover(existing);
     }
@@ -605,6 +643,7 @@ public class FeishuSalesApprovalService {
       var state = db.state(true);
       var order = approvalOrder(state, orderId);
       var record = load(orderId, true);
+      requireVisibleApproval(order, record, actor);
       if (CANCELED_ORDER.equals(order.path("status").asText()))
         return new Cancellation(cancelResult(state, record), null, false);
       require(SUBMITTABLE.contains(order.path("status").asText()), "仅草稿或待审批的订单可取消");
@@ -863,11 +902,22 @@ public class FeishuSalesApprovalService {
         hasInstance(record) ? record.path("instanceCode").asText() : null, db.encode(record));
   }
 
-  private static ObjectNode approvalOrder(JsonNode state, String orderId) {
+  // Check both the current order and the frozen payload used for retries and recovery.
+  private static void requireVisibleApproval(JsonNode order, JsonNode record, Actor actor) {
+    if (order != null) TaxOrderAccess.requireVisible(order, actor);
+    if (record != null) TaxOrderAccess.requireVisible(record.path("orderSnapshot"), actor);
+  }
+
+  private static JsonNode findOrder(JsonNode state, String orderId) {
     for (var order : state.path("orders"))
-      if (orderId.equals(order.path("id").asText()) && APPROVAL_TYPES.contains(order.path("type").asText())
-          && !order.hasNonNull("deletedAt"))
-        return (ObjectNode) order;
+      if (orderId.equals(order.path("id").asText())) return order;
+    return null;
+  }
+
+  private static ObjectNode approvalOrder(JsonNode state, String orderId) {
+    var order = findOrder(state, orderId);
+    if (order != null && APPROVAL_TYPES.contains(order.path("type").asText()) && !order.hasNonNull("deletedAt"))
+      return (ObjectNode) order;
     throw new ApiException(404, "未找到可发起审批的销售订单、海外提货单或预收款");
   }
 

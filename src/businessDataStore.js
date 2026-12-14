@@ -3,16 +3,21 @@ export const emptyBusinessData=()=>({customers:[],products:[],orders:[]});
 // Keep background reads and writes in one place so a delayed read cannot undo a
 // successful save. Requests from an older mounted/permission lifecycle are ignored.
 export function createBusinessDataStore(api,onChange=()=>{},{now=()=>Date.now()}={}){
- let snapshot={data:emptyBusinessData(),loading:true,loadError:'',refreshing:false,refreshError:''};
- let active=false,canWrite=false,loaded=false,generation=0,inflight=null;
+ let snapshot={data:emptyBusinessData(),loaded:false,loading:true,loadError:'',refreshing:false,refreshError:''};
+ let active=false,canWrite=false,loaded=false,generation=0,inflight=null,queuedRefresh=null;
  let confirmedAt=-Infinity;
  const publish=patch=>{
   snapshot={...snapshot,...patch};
   if(active)onChange(snapshot);
  };
  const current=version=>active&&version===generation;
+ const requireFullData=value=>{
+  if(value?.displayOnly===true||!value||!['customers','products','orders'].every(key=>Array.isArray(value[key])))
+   throw Error('请先读取完整业务数据；订单列表数据不能用于保存。');
+ };
  const accept=(value,confirmed=false)=>{
   const next=value??emptyBusinessData();
+  requireFullData(next);
   if(Number(next.revision??0)<Number(snapshot.data.revision??0))return snapshot.data;
   if(next===snapshot.data)return next;
   if(confirmed)confirmedAt=now();
@@ -22,7 +27,20 @@ export function createBusinessDataStore(api,onChange=()=>{},{now=()=>Date.now()}
 
  function refresh(options={}){
   if(!active)return Promise.resolve(null);
-  if(inflight)return inflight;
+  if(inflight){
+   if(!options?.afterInflight)return inflight;
+   if(queuedRefresh)return queuedRefresh;
+   const version=generation;
+   // A completion notification can arrive after the current read began. Check
+   // once more after that read, using its revision instead of downloading again.
+   const queued=inflight.then(()=>{
+    if(!current(version))return null;
+    if(queuedRefresh===queued)queuedRefresh=null;
+    return refresh();
+   }).finally(()=>{if(queuedRefresh===queued)queuedRefresh=null});
+   queuedRefresh=queued;
+   return queued;
+  }
   const maxAgeMs=options?.maxAgeMs,age=now()-confirmedAt;
   if(loaded&&!snapshot.refreshError&&Number.isFinite(maxAgeMs)&&maxAgeMs>0&&age>=0&&age<maxAgeMs)
    return Promise.resolve(snapshot.data);
@@ -50,9 +68,10 @@ export function createBusinessDataStore(api,onChange=()=>{},{now=()=>Date.now()}
      }
     }
     if(!current(version))return null;
+    const accepted=accept(stored,true);
     loaded=true;
-    publish({loadError:'',refreshError:''});
-    return accept(stored,true);
+    publish({loaded:true,loadError:'',refreshError:''});
+    return accepted;
    }catch(error){
     if(current(version)){
      confirmedAt=-Infinity;
@@ -72,24 +91,33 @@ export function createBusinessDataStore(api,onChange=()=>{},{now=()=>Date.now()}
 
  return {
   getSnapshot:()=>snapshot,
-  start(writePermission){
-   if(active&&canWrite===writePermission)return refresh();
+  start(writePermission,{deferInitialRead=false}={}){
+   if(active&&canWrite===writePermission&&!deferInitialRead)return refresh();
    active=true;
    canWrite=writePermission;
    generation++;
    inflight=null;
+   queuedRefresh=null;
    confirmedAt=-Infinity;
+   if(deferInitialRead){publish({loading:false,loadError:'',refreshError:''});return Promise.resolve(loaded?snapshot.data:null)}
    return refresh();
   },
-  dispose(){active=false;generation++;inflight=null},
+  dispose(){active=false;generation++;inflight=null;queuedRefresh=null},
   refresh,
   retry:refresh,
   setData(update){
    if(!active)return snapshot.data;
-   return accept(typeof update==='function'?update(snapshot.data):update,true);
+   const next=typeof update==='function'?update(snapshot.data):update;
+   requireFullData(next);
+   const accepted=accept(next,true);
+   loaded=true;
+   if(!snapshot.loaded)publish({loaded:true});
+   return accepted;
   },
   async save(next,receiptVerification){
    if(!active)return null;
+   requireFullData(next);
+   if(!loaded)throw Error('请先读取完整业务数据再保存。');
    const version=generation;
    // The submitted snapshot owns its revision. A refresh must not make an old
    // form appear current and silently bypass the server's conflict protection.

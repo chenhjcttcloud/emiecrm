@@ -19,6 +19,15 @@ test('domestically approved tax orders never enter independent domestic receipt 
  assert.equal(canReceiveOrder({...order,type:'海外提货单'}),true,'Existing overseas pickup orders retain domestic eligibility');
 });
 
+test('completed history stays out of receipt selection even if its displayed paid amount differs',()=>{
+ const completed={...order,legacySource:{system:'legacy-feishu-crm',workflowCompleted:true}};
+ assert.equal(canReceiveOrder(completed),false);
+ assert.equal(canReceiveOrder({...completed,paid:0}),false);
+ assert.equal(canReceiveOrder({...completed,legacySource:{...completed.legacySource,workflowCompleted:false}}),true);
+ assert.equal(canReceiveOrder({...completed,legacySource:{...completed.legacySource,workflowCompleted:'true'}}),true);
+ assert.equal(canReceiveOrder({...completed,legacySource:{system:'another',workflowCompleted:true}}),true);
+});
+
 test('a receipt snapshot keeps historical product values when the current catalog changes',()=>{
  const items=[{product:'p1',name:'历史商品',sku:'OLD-SKU',model:'旧型号',qty:'2',price:'4.00'}];
  assert.deepEqual(receiptProducts({items,itemsSource:'snapshot'},order,products),{items,itemsSource:'snapshot'});
@@ -46,4 +55,10 @@ test('product detail exports retain SKU, quantity precision and exact rounded li
  assert.equal(productDetailsText([{name:'缺失金额',qty:1}]),'缺失金额；数量：1；单价：—；小计：—');
  assert.equal(productSummary([...items,...items,...items]),'当前产品名称 × 0.000001、当前产品名称 × 0.000001 等 3 款');
  assert.equal(productSummary([]),'暂无产品明细');
+});
+
+test('receipt product exports preserve decimal unit prices and round only the subtotal',()=>{
+ const text=productDetailsText([{name:'小数单价商品',qty:'30',price:'42.8333'}]);
+ assert.ok(text.includes('单价：¥42.8333'));
+ assert.ok(text.includes('小计：¥1,285.00'));
 });

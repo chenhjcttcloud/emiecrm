@@ -18,13 +18,19 @@ import org.springframework.stereotype.Service;
 public class AuthService {
   public static final long SESSION_MAX_AGE_SECONDS = 30L * 86400;
   private static final SecureRandom RANDOM = new SecureRandom();
-  private static final String USER = "SELECT u.name,u.role,u.salt,u.password,COALESCE(p.status,'启用') AS status"
-      + " FROM users u LEFT JOIN user_profiles p ON p.name=u.name WHERE u.name=?";
+  private static final String USER = "SELECT u.name,u.role,u.salt,u.password,COALESCE(p.status,'启用') AS status,"
+      + " d.name AS active_department FROM users u LEFT JOIN user_profiles p ON p.name=u.name"
+      + " LEFT JOIN departments d ON d.id=p.department_id AND d.status='启用' WHERE u.name=?";
   private final CrmRepository db;
   private final PasswordCodec passwords;
   private final boolean loginRequired;
   private final Clock clock;
-  private record Session(String name, String role, long expiresAt) {}
+  private record Session(String name, String role, long expiresAt, boolean canDeclareOverseasTax) {
+    Session(Map<String, Object> user, long expiresAt) {
+      this(user.get("name").toString(), user.get("role").toString(), expiresAt,
+          "海外事业部".equals(user.get("active_department")));
+    }
+  }
 
   @Autowired
   public AuthService(
@@ -59,7 +65,7 @@ public class AuthService {
       if (!loginRequired) return new Actor("本地工作台", "管理员", permissions("管理员"));
       throw new ApiException(401, "请先登录");
     }
-    return new Actor(session.name(), session.role(), permissions(session.role()));
+    return new Actor(session.name(), session.role(), permissions(session.role()), session.canDeclareOverseasTax());
   }
 
   public Map<String, Object> login(JsonNode body) {
@@ -78,7 +84,8 @@ public class AuthService {
     var actor = actor(req);
     var rows = db.rows("SELECT display_name FROM user_profiles WHERE name=?", actor.name());
     return Map.of("name", actor.name(), "displayName", rows.isEmpty() ? actor.name() : rows.getFirst().get("display_name"),
-        "role", actor.role(), "permissions", actor.permissions(), "pending", "待授权".equals(actor.role()));
+        "role", actor.role(), "permissions", actor.permissions(), "pending", "待授权".equals(actor.role()),
+        "canDeclareOverseasTax", actor.canDeclareOverseasTax());
   }
 
   public Map<String, Object> createSession(String name) {
@@ -95,7 +102,7 @@ public class AuthService {
 
   private Map<String, Object> issue(Map<String, Object> user) {
     if (!active(user)) throw new ApiException(401, "账户已停用或失效");
-    String name = user.get("name").toString(), role = user.get("role").toString();
+    String name = user.get("name").toString();
     byte[] random = new byte[32];
     RANDOM.nextBytes(random);
     String token = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
@@ -103,7 +110,7 @@ public class AuthService {
     int inserted = db.jdbc().update("INSERT INTO auth_sessions(token_hash,user_name,credential_stamp,created_at,expires_at) VALUES(?,?,?,?,?)",
         sha256(token), name, credentialStamp(user), createdAt, expiresAt);
     if (inserted != 1) throw new ApiException(503, "登录会话暂未保存，请稍后重试");
-    return response(token, new Session(name, role, expiresAt));
+    return response(token, new Session(user, expiresAt));
   }
 
   private Map<String, Object> response(String token, Session session) {
@@ -129,7 +136,7 @@ public class AuthService {
       revokeSession(token);
       return null;
     }
-    return new Session(name, users.getFirst().get("role").toString(), expiration.longValue());
+    return new Session(users.getFirst(), expiration.longValue());
   }
 
   private static boolean active(Map<String, Object> user) {

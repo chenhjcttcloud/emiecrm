@@ -34,10 +34,18 @@ class SalesReceiptExportControllerTest {
         .thenReturn(Map.of("rows", List.of(Map.of("id", "receipt-1")), "total", 1));
     mvc.perform(get("/api/sales/receipts/export").param("q", "到账").param("month", "2026-11")
         .param("owner", "小王").param("customerId", "c1").param("method", "银行转账"))
-        .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+        .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "private, no-store"))
+        .andExpect(jsonPath("$.total").value(1))
         .andExpect(jsonPath("$.rows[0].id").value("receipt-1"));
     verify(service).exportReceipts("到账", "2026-11", "小王", "c1", "银行转账", reader);
     verifyNoMoreInteractions(service);
+  }
+
+  @Test void orderDerivedReportsAreNotCachedAcrossAccounts() throws Exception {
+    for (var route : List.of("items", "receipts", "targets"))
+      mvc.perform(get("/api/sales/" + route).param("month", "2026-11"))
+          .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "private, no-store"));
+    verify(service).items(1, 20, "", "2026-11", "", "", reader);
   }
 
   @Test void anonymousExportIsRejectedBeforeQueryingReceipts() throws Exception {

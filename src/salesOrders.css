@@ -15,6 +15,72 @@
 .data-table.sales-orders-table th:nth-child(15){width:180px}
 .data-table.sales-orders-table th:last-child,.data-table.sales-orders-table td:last-child{overflow:visible}
 
-.sales-order-toolbar{flex-wrap:wrap}
+.sales-orders-table .order-number-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  line-height: 17px;
+}
+.sales-orders-table .order-id-link {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sales-orders-table .legacy-order-tag,
+.sales-orders-table .tax-order-marker { margin: 0; }
+.sales-orders-table .legacy-order-tag,
+.sales-orders-table .tax-order-marker .badge { padding: 2px 5px; font-size: 10px; }
+.sales-orders-table .order-created-at {
+  display: block;
+  margin-top: 3px;
+  color: #687890;
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 400;
+}
+@media (max-width: 480px) {
+  /* Leave the order number and time clear of the sticky action column. */
+  .data-table.sales-orders-table th:last-child { width: 98px; }
+  .data-table.sales-orders-table :is(th, td):last-child { padding-inline: 12px; }
+}
+
+.sales-order-toolbar{position:relative;flex-wrap:wrap}
 .sales-order-toolbar>.toolbar-actions{max-width:100%;flex-wrap:wrap}
 .sales-order-toolbar>.toolbar-actions:first-child{margin-left:0}
+
+/* Overlay the toolbar edge so refreshes never move the table or its controls. */
+.order-list-progress {
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  background: #eaf0ff;
+  animation: order-list-reveal 140ms ease-out 250ms backwards;
+}
+.order-list-progress > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.order-list-progress::after {
+  content: "";
+  display: block;
+  height: 100%;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, #94adff 22%, var(--blue) 65%, transparent);
+  animation: order-list-sweep 1.6s ease-in-out 250ms infinite backwards;
+}
+@keyframes order-list-reveal { from { opacity: 0; } to { opacity: 1; } }
+@keyframes order-list-sweep { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@media (prefers-reduced-motion: reduce) {
+  .order-list-progress::after {
+    animation: none;
+    width: 100%;
+    background: #9bb2ff;
+  }
+}

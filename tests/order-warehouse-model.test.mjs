@@ -174,7 +174,7 @@ test('formal submission tracks ERP independently of Feishu outcome and retains t
  for(const status of ['FAILED','REJECTED','CANCELED','DELETED']){
   const result=creditPushView({...sale,status:'草稿'},{status},shipment);
   assert.equal(result.label,'聚水潭待销售审核');assert.match(result.approvalWarning,/飞书审批异常，请核对聚水潭原单/);
-  assert.match(result.approvalWarning,/不会自动取消/);assert.match(result.approvalWarning,/继续沿用原单/);assert.equal(result.soId,'CRM-original');
+  assert.match(result.approvalWarning,/不会自动取消/);assert.match(result.approvalWarning,/修改并重新提交/);assert.equal(result.soId,'CRM-original');
  }
  const pendingShipped=creditPushView(sale,{status:'PENDING'},{...shipment,status:'SHIPPED',nativeStatus:'Sent'});
  assert.match(pendingShipped.approvalWarning,/并行处理中/);assert.doesNotMatch(pendingShipped.approvalWarning,/审批异常/);

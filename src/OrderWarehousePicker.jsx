@@ -2,6 +2,7 @@ import React,{useEffect,useState} from 'react';
 import OrderSelect from './OrderSelect';
 import OrderLogisticsPicker from './OrderLogisticsPicker';
 import {isCreditSalesOrder,suggestedCreditShop,warehouseIdentifier} from './feishuApprovalModel';
+import {isTaxDeclarationOrder} from './taxTransferModel';
 import './orderWarehousePicker.css';
 
 export default function OrderWarehousePicker({api,value={},disabled=false,logisticsLocked=false,onChange,order,owner}){
@@ -84,6 +85,8 @@ export default function OrderWarehousePicker({api,value={},disabled=false,logist
   {unavailable&&<p className="order-warehouse-error" role="status">原选仓库当前不可用，请重新选择或清空后再提交；也可先保存草稿。</p>}
   {loaded&&!rows.length&&<p className="form-hint" role="status">{credit?'暂无可用仓库，请核对连接或先保存草稿。':'暂无可用仓库，可稍后在发货时选择。'}</p>}
   {credit&&loaded&&ready&&!shops.length&&<p className="order-warehouse-error" role="status">暂无可上传的聚水潭店铺，可先保存草稿。</p>}
-  <p className="form-hint">{credit?'实际发货和物流进度以聚水潭回传为准。':'用于后续手动发货时默认带入，发货前仍需核对仓库。'}</p>
+  {isTaxDeclarationOrder(order)
+   ? loaded&&rows.length>0&&<p className="form-hint">仓库选填，实际发货仓库由海外确认。</p>
+   : <p className="form-hint">{credit?'实际发货和物流进度以聚水潭回传为准。':'用于后续手动发货时默认带入，发货前仍需核对仓库。'}</p>}
  </section>;
 }

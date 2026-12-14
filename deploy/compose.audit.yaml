@@ -1,0 +1,118 @@
+name: emiecrm-audit
+
+services:
+  crm:
+    image: ${CRM_AUDIT_IMAGE:?Set CRM_AUDIT_IMAGE to the audit image}
+    container_name: emiecrm-audit
+    ports:
+      - "127.0.0.1:18088:5174"
+    environment:
+      CRM_HOST: 0.0.0.0
+      CRM_PORT: '5174'
+      CRM_DB_HOST: mysql
+      CRM_DB_PORT: '3306'
+      CRM_DB_NAME: emiecrm_audit
+      CRM_DB_USER: emiecrm_audit_app
+      CRM_DB_PASSWORD: ${CRM_DB_PASSWORD:?Set a new CRM_DB_PASSWORD}
+      CRM_REQUIRE_LOGIN: '1'
+      CRM_PASSWORD_LOGIN_ENABLED: '1'
+      CRM_TEST_MODE: '0'
+      CRM_FEISHU_ENABLED: '0'
+      CRM_FEISHU_LONG_CONNECTION: '0'
+      CRM_FEISHU_APP_ID: ''
+      CRM_FEISHU_APP_SECRET: ''
+      CRM_FEISHU_REDIRECT_URI: ''
+      CRM_FEISHU_SALES_APPROVAL_CODE: ''
+      CRM_FEISHU_PREPAYMENT_APPROVAL_CODE: ''
+      CRM_FEISHU_RECEIPT_APPROVAL_CODE: ''
+      CRM_FEISHU_TEST_BASE_URL: ''
+      CRM_JST_GATEWAY_URL: ''
+      CRM_JST_GATEWAY_TOKEN: ''
+      CRM_JST_ENV: sandbox
+      CRM_JST_READ_ONLY: 'true'
+      CRM_JST_CREDIT_ACCOUNTING_MODE: UNCONFIGURED
+      CRM_JST_CREDIT_BOOTSTRAP_JSON: ''
+      CRM_OVERSEAS_TAX_URL: ''
+      CRM_TAX_SYNC_KEY: ''
+      JAVA_TOOL_OPTIONS: >-
+        -Xms32m -Xmx160m -XX:MaxMetaspaceSize=128m
+        -XX:ReservedCodeCacheSize=48m -XX:ActiveProcessorCount=2 -Xss512k
+        -XX:+ExitOnOutOfMemoryError -Duser.timezone=UTC
+    mem_limit: 384m
+    depends_on:
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/5174;
+          printf 'GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3;
+          head -1 <&3 | grep -q '200'
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 120s
+    networks: [audit, web]
+    restart: unless-stopped
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+
+  mysql:
+    image: mysql:8.4.10
+    container_name: emiecrm-audit-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${CRM_MYSQL_ROOT_PASSWORD:?Set a new CRM_MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: emiecrm_audit
+      MYSQL_USER: emiecrm_audit_app
+      MYSQL_PASSWORD: ${CRM_DB_PASSWORD:?Set a new CRM_DB_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --max-allowed-packet=64M
+      - --performance-schema=OFF
+      - --mysqlx=0
+      - --skip-log-bin
+      - --innodb-buffer-pool-size=64M
+      - --max-connections=30
+      - --tmp-table-size=8M
+      - --max-heap-table-size=8M
+      - --table-open-cache=200
+      - --innodb-log-buffer-size=8M
+    mem_limit: 288m
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u $$MYSQL_USER
+          -D $$MYSQL_DATABASE -e 'SELECT 1' >/dev/null 2>&1
+      interval: 10s
+      timeout: 5s
+      retries: 36
+      start_period: 90s
+    networks: [audit]
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+
+networks:
+  audit:
+    name: emiecrm-audit-network
+    internal: true
+  web:
+    name: emiecrm-audit-web
+
+volumes:
+  mysql-data:
+    name: emiecrm-audit-mysql-data

@@ -4,6 +4,7 @@ import com.emie.crm.security.AuthService;
 import com.emie.crm.service.SalesService;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -18,33 +19,37 @@ public class SalesController {
   }
 
   @GetMapping("/items")
-  public Object items(@RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int pageSize,
-                      @RequestParam(defaultValue = "") String q, @RequestParam(defaultValue = "") String month,
-                      @RequestParam(defaultValue = "") String owner, @RequestParam(defaultValue = "") String customerId,
-                      HttpServletRequest request) {
-    return service.items(page, pageSize, q, month, owner, customerId, auth.actor(request));
+  public ResponseEntity<?> items(@RequestParam(defaultValue = "1") int page,
+      @RequestParam(defaultValue = "20") int pageSize, @RequestParam(defaultValue = "") String q,
+      @RequestParam(defaultValue = "") String month, @RequestParam(defaultValue = "") String owner,
+      @RequestParam(defaultValue = "") String customerId, HttpServletRequest request) {
+    return privateReport(service.items(page, pageSize, q, month, owner, customerId, auth.actor(request)));
   }
 
   @GetMapping("/receipts")
-  public Object receipts(@RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int pageSize,
-                         @RequestParam(defaultValue = "") String q, @RequestParam(defaultValue = "") String month,
-                         @RequestParam(defaultValue = "") String owner, @RequestParam(defaultValue = "") String customerId,
-                         @RequestParam(defaultValue = "") String method, HttpServletRequest request) {
-    return service.receipts(page, pageSize, q, month, owner, customerId, method, auth.actor(request));
+  public ResponseEntity<?> receipts(@RequestParam(defaultValue = "1") int page,
+      @RequestParam(defaultValue = "20") int pageSize, @RequestParam(defaultValue = "") String q,
+      @RequestParam(defaultValue = "") String month, @RequestParam(defaultValue = "") String owner,
+      @RequestParam(defaultValue = "") String customerId, @RequestParam(defaultValue = "") String method,
+      HttpServletRequest request) {
+    return privateReport(service.receipts(page, pageSize, q, month, owner, customerId, method, auth.actor(request)));
   }
 
   @GetMapping("/receipts/export")
-  public Object exportReceipts(@RequestParam(defaultValue = "") String q,
-                               @RequestParam(defaultValue = "") String month,
-                               @RequestParam(defaultValue = "") String owner,
-                               @RequestParam(defaultValue = "") String customerId,
-                               @RequestParam(defaultValue = "") String method, HttpServletRequest request) {
-    return service.exportReceipts(q, month, owner, customerId, method, auth.actor(request));
+  public ResponseEntity<?> exportReceipts(@RequestParam(defaultValue = "") String q,
+      @RequestParam(defaultValue = "") String month, @RequestParam(defaultValue = "") String owner,
+      @RequestParam(defaultValue = "") String customerId, @RequestParam(defaultValue = "") String method,
+      HttpServletRequest request) {
+    return privateReport(service.exportReceipts(q, month, owner, customerId, method, auth.actor(request)));
   }
 
   @GetMapping("/targets")
-  public Object targets(@RequestParam String month, HttpServletRequest request) {
-    return service.targets(month, auth.actor(request));
+  public ResponseEntity<?> targets(@RequestParam String month, HttpServletRequest request) {
+    return privateReport(service.targets(month, auth.actor(request)));
+  }
+
+  private static ResponseEntity<?> privateReport(Object report) {
+    return ResponseEntity.ok().header("Cache-Control", "private, no-store").body(report);
   }
 
   @PostMapping("/targets")

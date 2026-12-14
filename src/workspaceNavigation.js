@@ -5,6 +5,7 @@ export const workspacePages = {
   'targets-personnel':'business.read',
   advance:'business.read', 'receipt-orders':'business.read',
   customers:'business.read', products:'business.read',
+  'legacy-history':'business.read',
   'sys-users':'system.manage', 'sys-roles':'system.manage',
   'sys-departments':'system.manage', 'sys-audit':'system.manage',
   'sys-payment-methods':'system.manage', 'sys-backup':'system.manage',

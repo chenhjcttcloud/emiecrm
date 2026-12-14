@@ -69,7 +69,7 @@ public class SalesService {
     return value.isBlank() ? null : value;
   }
 
-  private record Snapshot(JsonNode state, Map<String, JsonNode> orders, Map<String, JsonNode> customers,
+  private record Snapshot(Set<String> hiddenIds, Map<String, JsonNode> orders, Map<String, JsonNode> customers,
                           Map<String, String> names, Map<String, JsonNode> products, Map<String, JsonNode> effective,
                           Map<String, JsonNode> shipments, Map<String, JsonNode> approvals) {}
 
@@ -79,8 +79,9 @@ public class SalesService {
     return result;
   }
 
-  private Snapshot snapshot() {
+  private Snapshot snapshot(Actor actor) {
     var state = db.state(false);
+    var hiddenIds = TaxOrderAccess.hiddenIds(state, actor);
     var customers = index(state.path("customers"));
     var names = new HashMap<String, String>();
     var ambiguous = new HashSet<String>();
@@ -90,6 +91,7 @@ public class SalesService {
     }
     ambiguous.forEach(names::remove);
     var orders = index(state.path("orders"));
+    orders.keySet().removeAll(hiddenIds);
     var effective = new HashMap<String, JsonNode>();
     var shipments = new HashMap<String, JsonNode>();
     for (var row : db.rows("SELECT order_id,payload FROM jst_shipments")) {
@@ -111,7 +113,7 @@ public class SalesService {
     for (var row : db.rows("SELECT payload FROM feishu_order_approvals ORDER BY order_id")) {
       var approval = db.parse(row.get("payload").toString()); approvals.put(approval.path("orderId").asText(), approval);
     }
-    return new Snapshot(state, orders, customers, names, index(state.path("products")), effective, shipments, approvals);
+    return new Snapshot(hiddenIds, orders, customers, names, index(state.path("products")), effective, shipments, approvals);
   }
 
   private static String customerId(JsonNode record, Snapshot snapshot) {
@@ -184,7 +186,7 @@ public class SalesService {
     validate(page, pageSize, q, owner, selectedCustomer);
     var period = selectedMonth.isEmpty() ? null : month(selectedMonth);
     String query = q.trim().toLowerCase(Locale.ROOT);
-    var snapshot = snapshot();
+    var snapshot = snapshot(actor);
     var warnings = new LinkedHashSet<String>();
     var matched = new ArrayList<Map<String, Object>>();
     for (var order : snapshot.orders().values()) {
@@ -213,7 +215,9 @@ public class SalesService {
         for (var line : lines) {
           var qty = decimal(line.path("qty"), 6, false);
           if (qty.signum() <= 0) throw new IllegalArgumentException();
-          var price = decimal(line.path("price"), 2, false);
+          var price = decimal(line.path("price"), LegacyHistoryViews.historical(order) ? 30 : 6, false);
+          if (!LegacyHistoryViews.historical(order) && price.compareTo(new BigDecimal("999999999999.99")) > 0)
+            throw new IllegalArgumentException();
           var lineAmount = qty.multiply(price).setScale(2, RoundingMode.HALF_UP);
           String productId = line.path("product").asText();
           if (productId.isBlank()) throw new IllegalArgumentException();
@@ -228,14 +232,26 @@ public class SalesService {
           row.put("product", product == null ? Optional.ofNullable(text(line, "name")).orElse(productId) : product.path("name").asText(productId));
           row.put("code", product == null ? null : text(product, "code"));
           row.put("model", product == null ? null : text(product, "model"));
+          if (LegacyHistoryViews.historical(order)) {
+            if (text(line, "name") != null) row.put("product", text(line, "name"));
+            if (text(line, "model") != null) row.put("model", text(line, "model"));
+            if (text(line, "sku") != null) row.put("code", text(line, "sku"));
+            if (LegacyHistoryViews.reportingExcluded(order)) warnings.add("部分历史单据与现有订单可能重复，明细保留供核对，业绩看板暂不重复计入。");
+          }
           row.put("barcode", text(line, "barcode") != null ? text(line, "barcode") : product == null ? null : text(product, "barcode"));
           row.put("listedOn", product == null ? null : text(product, "listedOn"));
-          row.put("qty", qty.stripTrailingZeros().toPlainString()); row.put("price", money(price));
+          row.put("qty", qty.stripTrailingZeros().toPlainString());
+          row.put("price", LegacyHistoryViews.historical(order) ? price.toPlainString()
+              : price.setScale(Math.max(2, price.scale())).toPlainString());
           row.put("amount", lineAmount);
           var cost = unitCost(line);
           row.put("unitCost", money(cost)); row.put("cost", cost == null ? null : money(qty.multiply(cost)));
           sum = sum.add(lineAmount); rows.add(row);
         }
+        // Native credit-change approvals preserve freight separately from the goods contract.
+        // Freight contributes to receivables, but must not become revenue on the last product row.
+        if (ApprovedCreditExecution.trusted(shipment, order))
+          total = total.subtract(effective.hasNonNull("freight") ? decimal(effective.path("freight"), 2, false) : ZERO);
         var difference = total.subtract(sum);
         if (difference.abs().compareTo(new BigDecimal(rows.size()).movePointLeft(2)) > 0)
           warnings.add("订单 " + orderNumber + " 的商品计算合计与执行总额存在差额，已从末行起分配，请核对折扣或费用。");
@@ -251,7 +267,7 @@ public class SalesService {
         var lineAmount = (BigDecimal) row.get("amount");
         row.put("amount", money(lineAmount));
         row.put("profit", row.get("cost") == null ? null : money(lineAmount.subtract(new BigDecimal(row.get("cost").toString()))));
-        if (matches(query, row.get("orderId"), row.get("orderNumber"), row.get("customer"), row.get("owner"), row.get("product"), row.get("productId"), row.get("code"), row.get("model"), row.get("barcode"), row.get("status"))) matched.add(row);
+        if (matches(query, OrderNumbers.searchText(order), row.get("orderId"), row.get("orderNumber"), row.get("customer"), row.get("owner"), row.get("product"), row.get("productId"), row.get("code"), row.get("model"), row.get("barcode"), row.get("status"))) matched.add(row);
       }
     }
     matched.sort(Comparator.<Map<String, Object>, String>comparing(row -> Objects.toString(row.get("date"), "")).reversed()
@@ -276,7 +292,7 @@ public class SalesService {
                                       String selectedCustomer, String method, Actor actor) {
     actor.require("business.read");
     validate(page, pageSize, q, owner, selectedCustomer);
-    return receiptReport(page, pageSize, q, selectedMonth, owner, selectedCustomer, method, true);
+    return receiptReport(page, pageSize, q, selectedMonth, owner, selectedCustomer, method, true, actor);
   }
 
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -284,20 +300,22 @@ public class SalesService {
                                            String selectedCustomer, String method, Actor actor) {
     actor.require("business.read");
     validate(1, 100, q, owner, selectedCustomer);
-    return receiptReport(1, 100, q, selectedMonth, owner, selectedCustomer, method, false);
+    return receiptReport(1, 100, q, selectedMonth, owner, selectedCustomer, method, false, actor);
   }
 
   private Map<String, Object> receiptReport(int page, int pageSize, String q, String selectedMonth, String owner,
-                                           String selectedCustomer, String method, boolean paginated) {
+                                           String selectedCustomer, String method, boolean paginated, Actor actor) {
     require(method.length() <= 50, "收款方式筛选无效");
     var period = selectedMonth.isEmpty() ? null : month(selectedMonth);
     String query = q.trim().toLowerCase(Locale.ROOT);
-    var snapshot = snapshot();
+    var snapshot = snapshot(actor);
     var warnings = new LinkedHashSet<String>();
     var matched = new ArrayList<Map<String, Object>>();
     var customerOptions = new LinkedHashMap<String, String>();
     snapshot.customers().forEach((id, customer) -> customerOptions.put(id, customer.path("name").asText()));
-    var receipts = db.documents("receipts", false, 0);
+    var receipts = LegacyHistoryViews.receipts(db);
+    // Keep genuinely unlinked history, but never expose hidden orders via the orphan fallback.
+    receipts.removeIf(receipt -> snapshot.hiddenIds().contains(receipt.path("order").asText()));
     for (var receipt : receipts) {
       String id = receipt.path("customerId").asText();
       if (!id.isBlank()) customerOptions.putIfAbsent(id, customerName(receipt, id, snapshot));
@@ -309,16 +327,19 @@ public class SalesService {
     boolean allTaxKnown = true;
     var paidCustomers = new HashSet<String>();
     for (var receipt : receipts) {
+      boolean historical = "legacy-feishu-crm".equals(receipt.path("legacySource").path("system").asText());
+      boolean unresolvedAssociation = historical && receipt.path("customerAssociationUnresolved").asBoolean();
       String orderId = receipt.path("order").asText(), paymentMethod = receipt.path("method").asText();
       if (!paymentMethod.isBlank()) methods.add(paymentMethod);
       var origin = snapshot.orders().get(orderId);
-      String orderNumber = origin == null ? orderId : OrderNumbers.display(origin);
-      String signer = origin == null ? "" : origin.path("owner").asText();
+      String orderNumber = origin == null ? receipt.path("orderNumber").asText(orderId) : OrderNumbers.display(origin);
+      String signer = historical && !receipt.path("owner").asText().isBlank() ? receipt.path("owner").asText()
+          : origin == null ? "" : origin.path("owner").asText();
       // Historical cash and write-offs remain visible even when their source order is inactive.
       if (!signer.isBlank()) owners.add(signer);
-      String cid = receipt.path("customerId").asText();
-      if (cid.isBlank() && origin != null) cid = customerId(origin, snapshot);
-      if (cid.isBlank()) cid = snapshot.names().getOrDefault(receipt.path("customer").asText(), "");
+      String cid = unresolvedAssociation ? "" : receipt.path("customerId").asText();
+      if (!unresolvedAssociation && cid.isBlank() && origin != null) cid = customerId(origin, snapshot);
+      if (!unresolvedAssociation && cid.isBlank()) cid = snapshot.names().getOrDefault(receipt.path("customer").asText(), "");
       String customer = customerName(receipt, cid, snapshot);
       // The legacy-name key is a filter value only; it is never written as a real customer ID.
       String customerKey = cid;
@@ -340,9 +361,10 @@ public class SalesService {
       var groupedDate = date(receivedOn == null ? time : receivedOn);
       if (groupedDate == null) warnings.add("收款流水 " + receipt.path("id").asText() + " 的日期无效，未推算到账日期。");
       if (period != null && (groupedDate == null || !period.equals(YearMonth.from(groupedDate)))) continue;
-      if (!matches(query, receipt.path("id").asText(), orderId, orderNumber, customer, signer, receipt.path("operator").asText(), paymentMethod)) continue;
+      if (!matches(query, receipt.path("id").asText(), orderId, orderNumber, OrderNumbers.searchText(origin),
+          receipt.path("orderNumber").asText(), customer, signer, receipt.path("operator").asText(), paymentMethod)) continue;
       BigDecimal amount;
-      try { amount = decimal(receipt.path("amount"), 2, true); }
+      try { amount = decimal(receipt.path("amount"), historical ? 12 : 2, true); }
       catch (IllegalArgumentException error) { warnings.add("收款流水 " + receipt.path("id").asText() + " 金额异常，暂未计入。"); continue; }
       String status = "未关联订单";
       if (origin != null) {
@@ -355,6 +377,10 @@ public class SalesService {
         } catch (IllegalArgumentException error) {
           status = "待核对"; warnings.add("订单 " + orderNumber + " 的当前执行金额异常，回款状态待核对。");
         }
+      }
+      if (unresolvedAssociation) {
+        status = "待核对";
+        warnings.add("部分历史流水的客户名称与源订单不一致，保留原客户名称，未自动确定客户归属。");
       }
       BigDecimal tax = null;
       String taxRate = null;
@@ -375,12 +401,17 @@ public class SalesService {
         if (!warning.isEmpty()) warnings.add("订单 " + orderNumber + "：" + warning);
       }
       row.put("customer", customer); row.put("owner", signer); row.put("type", receipt.path("type").asText());
-      row.put("amount", money(amount)); row.put("method", paymentMethod); row.put("receivedOn", receivedOn); row.put("time", time);
+      row.put("amount", historical ? amount.toPlainString() : money(amount)); row.put("method", paymentMethod); row.put("receivedOn", receivedOn); row.put("time", time);
+      if (historical) {
+        row.put("legacySource", receipt.path("legacySource"));
+        warnings.add("历史流水已包含在截至2026-12-09的期初余额中，仅展示原收款记录，不再次增加或扣减当前余额。");
+      }
       row.put("operator", receipt.path("operator").asText());
       row.put("approvalId", text(receipt, "approvalId"));
       row.put("paymentLineNo", receipt.path("paymentLineNo").isIntegralNumber() ? receipt.path("paymentLineNo").asInt() : null);
       row.put("note", receipt.path("note").asText());
       var products = BusinessService.receiptItems(receipt, origin, snapshot.products());
+      row.put("recordedOrderNumber", text(products, "recordedOrderNumber"));
       row.put("items", products.path("items")); row.put("itemsSource", products.path("itemsSource").asText());
       var orderDay = origin == null ? null : orderDate(origin, warnings);
       row.put("orderDate", orderDay == null ? null : orderDay.toString()); row.put("status", status);
@@ -406,11 +437,17 @@ public class SalesService {
     return result;
   }
 
-  private TreeSet<String> owners(JsonNode state, List<Map<String, Object>> targets) {
+  private TreeSet<String> owners(Actor actor, List<Map<String, Object>> targets) {
+    return owners(actor, targets, null);
+  }
+
+  private TreeSet<String> owners(Actor actor, List<Map<String, Object>> targets, JsonNode preloadedState) {
     var owners = new TreeSet<String>();
     for (var row : db.rows(OWNERS)) if (row.get("owner") != null && !row.get("owner").toString().isBlank()) owners.add(row.get("owner").toString());
+    JsonNode state = preloadedState == null ? db.state(false) : preloadedState;
     for (var order : state.path("orders"))
-      if (activeOrder(order) && !order.path("owner").asText().isBlank()) owners.add(order.path("owner").asText());
+      if (TaxOrderAccess.visible(order, actor) && activeOrder(order) && !order.path("owner").asText().isBlank())
+        owners.add(order.path("owner").asText());
     for (var row : db.rows("SELECT DISTINCT owner FROM sales_targets ORDER BY owner"))
       if (row.get("owner") != null && !row.get("owner").toString().isBlank()) owners.add(row.get("owner").toString());
     for (var target : targets)
@@ -434,10 +471,11 @@ public class SalesService {
     String key = month(selectedMonth).toString();
     var scope = scopes.snapshot();
     var stored = db.rows(TARGETS, key);
-    var owners = owners(db.state(false), stored);
+    var state = db.state(false);
+    var owners = owners(actor, stored, state);
     var configured = new HashMap<String, Map<String, Object>>();
     stored.forEach(row -> configured.put(row.get("owner").toString(), row));
-    var report = dashboard.salesReport(key, "", "", scope);
+    var report = dashboard.salesReport(key, "", "", scope, actor, state);
     var warnings = new LinkedHashSet<String>((Collection<String>) report.get("warnings"));
     var achieved = new HashMap<String, BigDecimal>(); var settled = new HashMap<String, BigDecimal>();
     for (var order : (List<Map<String, Object>>) report.get("orders")) {
@@ -470,7 +508,7 @@ public class SalesService {
     actor.require("dashboard.targets.manage");
     String key = month(body.path("month").asText()).toString(), owner = body.path("owner").asText();
     require(!owner.isBlank() && owner.length() <= 191, "请选择有效签单人");
-    require(owners(db.state(false), db.rows(TARGETS, key)).contains(owner), "签单人不存在，请刷新后从已有签单人中选择");
+    require(owners(actor, db.rows(TARGETS, key)).contains(owner), "签单人不存在，请刷新后从已有签单人中选择");
     String raw = body.path("amount").asText();
     require(raw.matches("[0-9]{1,12}(?:\\.[0-9]{1,2})?"), "目标金额须为非负数，最多12位整数和两位小数");
     var amount = new BigDecimal(raw).setScale(2);

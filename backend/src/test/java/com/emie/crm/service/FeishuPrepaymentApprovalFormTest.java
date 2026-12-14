@@ -56,6 +56,28 @@ class FeishuPrepaymentApprovalFormTest {
     return null;
   }
 
+  @Test void preservesSixDecimalProductPricesAndKeepsTheDepositIndependent() {
+    var lines = order.putArray("items");
+    lines.addObject().put("product", "p1").put("qty", 30).put("price", "42.8333");
+    lines.addObject().put("product", "p2").put("qty", 1).put("price", "0.004999");
+    var original = order.deepCopy();
+    var form = build();
+    String project = field(form, "project").path("value").asText();
+    assertTrue(project.contains("单价：42.8333 元 | 小计：1285.00 元"));
+    assertTrue(project.contains("单价：0.004999 元 | 小计：0.00 元"));
+    assertTrue(project.contains("商品合计：1285.00"));
+    assertEquals(300, field(form, "amount").path("value").asInt());
+    assertEquals(original, order);
+    ((ObjectNode) lines.get(0)).put("price", "42.8333001");
+    assertTrue(assertThrows(ApiException.class, this::build).getMessage().contains("商品单价"));
+  }
+
+  @Test void roundsTheProductSumAfterMultiplyingAllPrepaymentLines() {
+    var lines = order.putArray("items");
+    for (int i = 0; i < 2; i++) lines.addObject().put("product", "p1").put("qty", 1).put("price", "0.004999");
+    assertTrue(field(build(), "project").path("value").asText().contains("商品合计：0.01"));
+  }
+
   private void detailedProposal() {
     order.put("method", "组合收款");
     var rows = order.putArray("paymentDetails");

@@ -38,6 +38,12 @@ final class SettlementOrderNumbers {
       String number = order.path("orderNumber").asText();
       require(!order.has("orderNumber") || order.path("orderNumber").isTextual(), "订单业务编号格式无效");
       boolean settlement = JushuitanDocumentService.isSettlement(order);
+      if (LegacyHistoryPolicy.imported(order)) {
+        require(!number.isBlank() && number.length() <= 191 && number.equals(number.strip())
+            && number.chars().noneMatch(Character::isISOControl), "历史订单原业务编号无效");
+        reserve(used, number, order);
+        continue;
+      }
       if (number.startsWith("N")) {
         require(number.length() <= 191 && OrderNumberService.isShortNumber(number), "订单短编号格式无效");
         reserve(used, number, order);
@@ -103,6 +109,29 @@ final class SettlementOrderNumbers {
       } else if (!restoring) {
         require(supplied.isMissingNode() || supplied.isTextual() && supplied.asText().isEmpty(), "订单业务编号由系统分配，不能手工设置");
       }
+      protectAliases(prior, (ObjectNode) order, restoring);
+    }
+  }
+
+  private static void protectAliases(JsonNode prior, ObjectNode order, boolean restoring) {
+    var aliases = order.path("previousOrderNumbers");
+    if (prior != null && prior.has("previousOrderNumbers")) {
+      var existing = prior.path("previousOrderNumbers");
+      if (restoring && aliases.isMissingNode()) {
+        order.set("previousOrderNumbers", existing.deepCopy());
+        aliases = order.path("previousOrderNumbers");
+      } else require(existing.equals(aliases), "原订单编号由系统保留，不能修改或移除");
+    } else if (!aliases.isMissingNode()) {
+      require(restoring && prior == null, "原订单编号由系统保留，不能手工设置");
+    }
+    if (aliases.isMissingNode()) return;
+    require(aliases.isArray() && !aliases.isEmpty() && aliases.size() <= 32, "原订单编号记录无效");
+    var seen = new HashSet<String>();
+    for (var alias : aliases) {
+      String value = alias.asText();
+      require(alias.isTextual() && !value.isBlank() && value.length() <= 191 && value.equals(value.strip())
+          && value.chars().noneMatch(Character::isISOControl) && !value.equals(OrderNumbers.display(order))
+          && seen.add(value), "原订单编号记录无效");
     }
   }
 

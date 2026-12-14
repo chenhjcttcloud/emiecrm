@@ -161,7 +161,7 @@ final class FeishuReceiptApprovalForm {
     for (var item : items) {
       var quantity = number(item.path("qty"), "商品数量", MAX_QUANTITY, 6);
       if (quantity.signum() <= 0) throw invalid("商品数量必须大于零");
-      var price = number(item.path("price"), "商品单价", MAX_MONEY, 2);
+      var price = number(item.path("price"), "商品单价", MAX_MONEY, 6);
       var subtotal = quantity.multiply(price);
       sum = sum.add(subtotal);
       text.append("\n").append(++index).append(". ").append(text(item.path("name"), "商品名称", 500));
@@ -170,7 +170,7 @@ final class FeishuReceiptApprovalForm {
       if (!sku.isEmpty()) text.append(" | SKU：").append(sku);
       if (!model.isEmpty()) text.append(" | 规格：").append(model);
       text.append(" | 数量：").append(quantity.toPlainString())
-          .append(" | 单价：").append(price.setScale(2).toPlainString())
+          .append(" | 单价：").append(price.setScale(Math.max(2, price.scale())).toPlainString())
           .append(" 元 | 小计：").append(subtotal.setScale(2, RoundingMode.HALF_UP).toPlainString()).append(" 元");
     }
     text.append("\n商品合计：").append(sum.setScale(2, RoundingMode.HALF_UP).toPlainString())

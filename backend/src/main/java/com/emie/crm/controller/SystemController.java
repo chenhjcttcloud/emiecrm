@@ -87,7 +87,6 @@ public class SystemController {
 
   @GetMapping("/audit")
   public Object audit(HttpServletRequest req) {
-    actor(req);
-    return service.audit();
+    return service.audit(actor(req));
   }
 }

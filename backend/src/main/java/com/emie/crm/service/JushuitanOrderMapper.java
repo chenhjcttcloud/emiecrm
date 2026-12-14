@@ -98,7 +98,7 @@ public class JushuitanOrderMapper {
     Map<String, JsonNode> byId = new HashMap<>();
     products.forEach(p -> byId.put(p.path("id").asText(), p));
     ArrayNode items = out.putArray("items");
-    BigDecimal sum = BigDecimal.ZERO;
+    BigDecimal sum = BigDecimal.ZERO, roundedSum = BigDecimal.ZERO;
     for (int i = 0; i < lines.size(); i++) {
       var line = lines.get(i);
       var mapping = mappings.get(i);
@@ -115,14 +115,27 @@ public class JushuitanOrderMapper {
       catch (Exception e) { throw new com.emie.crm.common.exception.ApiException("商品数量或金额无效"); }
       require(qty.signum() > 0 && qty.stripTrailingZeros().scale() <= 0 && qty.compareTo(new BigDecimal("1000000000")) <= 0,
           "聚水潭发货数量须为正整数");
-      require(price.signum() >= 0 && price.stripTrailingZeros().scale() <= 2, "商品单价须为非负金额，最多两位小数");
-      var amount = qty.multiply(price).setScale(2, RoundingMode.UNNECESSARY);
-      sum = sum.add(amount);
+      require(price.signum() >= 0 && price.stripTrailingZeros().scale() <= 6
+          && price.compareTo(new BigDecimal("999999999999.99")) <= 0, "商品单价须为非负金额，最多六位小数且不超过999999999999.99");
+      var exactAmount = qty.multiply(price);
+      var amount = exactAmount.setScale(2, RoundingMode.HALF_UP);
+      sum = sum.add(exactAmount); roundedSum = roundedSum.add(amount);
       items.addObject().put("sku_id", sku).put("shop_sku_id", sku).put("name", product.path("name").asText())
           .put("qty", qty.intValueExact()).put("amount", amount).put("price", price).put("base_price", price)
           .put("outer_oi_id", soId + "-" + (i + 1));
     }
-    require(sum.compareTo(total) == 0, "订单总额与商品合计不一致");
+    require(sum.setScale(2, RoundingMode.HALF_UP).compareTo(total) == 0, "订单总额与商品合计不一致");
+    // CRM rounds the full order once. Allocate line rounding cents from the end
+    // so the ERP item amounts still add up to that authoritative total.
+    var difference = total.subtract(roundedSum);
+    for (int i = items.size() - 1; difference.signum() != 0 && i >= 0; i--) {
+      var line = (ObjectNode) items.get(i);
+      var adjustment = new BigDecimal(difference.signum() > 0 ? "0.01" : "-0.01");
+      var amount = line.path("amount").decimalValue().add(adjustment);
+      if (amount.signum() < 0) continue;
+      line.put("amount", amount); difference = difference.subtract(adjustment);
+    }
+    require(difference.signum() == 0, "订单商品舍入金额无效");
     // Credit explicitly settles the ERP order for release; it is not a CRM cash receipt.
     // The legacy path continues to record only CRM's already collected amount.
     out.putObject("pay").put("outer_pay_id", soId + "-PAY").put("pay_date", out.path("order_date").asText())

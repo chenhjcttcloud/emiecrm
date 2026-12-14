@@ -2,6 +2,7 @@ package com.emie.crm.controller;
 
 import com.emie.crm.security.AuthService;
 import com.emie.crm.service.FeishuSalesApprovalService;
+import com.emie.crm.service.TaxOrderAccess;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.*;
@@ -39,7 +40,8 @@ public class FeishuSalesApprovalController {
 
   @PostMapping("/orders/{id}/create-and-submit")
   public Object createAndSubmit(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest request) {
-    return approvals.createAndSubmit(id, body, auth.actor(request));
+    var actor = auth.actor(request);
+    return TaxOrderAccess.visibleResult(approvals.createAndSubmit(id, body, actor), actor);
   }
 
   @PostMapping("/orders/{id}/sync")
@@ -49,7 +51,8 @@ public class FeishuSalesApprovalController {
 
   @PostMapping("/orders/{id}/cancel")
   public Object cancel(@PathVariable String id, HttpServletRequest request) {
-    return approvals.cancel(id, auth.actor(request));
+    var actor = auth.actor(request);
+    return TaxOrderAccess.visibleResult(approvals.cancel(id, actor), actor);
   }
 
 }

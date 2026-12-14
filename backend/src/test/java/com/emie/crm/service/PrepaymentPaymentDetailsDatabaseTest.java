@@ -150,7 +150,7 @@ class PrepaymentPaymentDetailsDatabaseTest {
     alterRows(order(update.path("data")));
     assertThrows(ApiException.class, () -> new TransactionTemplate(manager).executeWithoutResult(tx -> business.save(update, writer)));
     assertEquals(original, currentOrder());
-    var backup = (ObjectNode) mapper.valueToTree(business.backup());
+    var backup = (ObjectNode) mapper.valueToTree(business.backup(writer));
     alterRows(order(backup.path("state")));
     assertThrows(ApiException.class, () -> new TransactionTemplate(manager).executeWithoutResult(tx -> business.restore(backup, writer)));
     assertEquals(original, currentOrder());

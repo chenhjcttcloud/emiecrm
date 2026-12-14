@@ -56,7 +56,7 @@ public class OverseasTaxTransferService {
 
   public Map<String, Object> config(Actor actor) {
     actor.require("business.read");
-    return Map.of("enabled", configured(), "afterDomesticApproval", true, "automaticOverseasApproval", false);
+    return Map.of("enabled", actor.canDeclareOverseasTax() && configured(), "afterDomesticApproval", true, "automaticOverseasApproval", false);
   }
 
   private boolean configured() {
@@ -77,6 +77,7 @@ public class OverseasTaxTransferService {
 
   public List<ObjectNode> list(Actor actor) {
     actor.require("business.read");
+    if (!actor.canDeclareOverseasTax()) return List.of();
     // Never load queued attachment bodies merely to display the public status list.
     return db.rows("""
         SELECT JSON_EXTRACT(payload,'$.orderId') AS orderId,
@@ -104,6 +105,9 @@ public class OverseasTaxTransferService {
   /** Old clients may read a completed handoff, but cannot bypass domestic approval. */
   public ObjectNode submit(String orderId, JsonNode body, Actor actor) {
     actor.require("business.read"); actor.require("business.write");
+    if (!actor.canDeclareOverseasTax() && TaxOrderAccess.hiddenIds(db.state(false), actor).contains(orderId))
+      throw new ApiException(404, "订单不存在");
+    TaxOrderAccess.requireDeclaration(actor);
     return tx.execute(transaction -> {
       var state = db.state(true);
       var prior = load(orderId, true);
@@ -212,6 +216,7 @@ public class OverseasTaxTransferService {
 
   public ObjectNode retry(String orderId, Actor actor) {
     actor.require("business.read"); actor.require("business.write");
+    if (!actor.canDeclareOverseasTax()) throw new ApiException(404, "订单不存在");
     if (!configured()) throw new ApiException(503, "海外退税订单同步未配置，请联系管理员");
     return tx.execute(transaction -> {
       var state = db.state(true);

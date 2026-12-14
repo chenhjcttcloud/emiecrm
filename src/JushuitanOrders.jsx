@@ -1,18 +1,44 @@
 import JushuitanExternalDifference from './JushuitanExternalDifference';
 import JushuitanAuthorization from './JushuitanAuthorization';
-import React,{useState,useEffect} from 'react';
+import React,{useState,useEffect,useRef,useCallback} from 'react';
 import {orderTotal} from './orderMoney';
 import {orderNumber} from './orderNumber';
 import {jstNativeStatusLabel,shippingWarehouseId} from './feishuApprovalModel';
+import {isCompletedLegacyOrder} from './legacyHistoryModel';
+import {externalApprovalLabel,shipmentPollingDelay} from './externalApprovalModel';
 
 const labels={SUBMITTING:'提交中',UNKNOWN:'待核对',FAILED:'提交失败',ACCEPTED:'待发货',PARTIAL:'部分发货',SHIPPED:'已发货',EXCEPTION:'聚水潭异常',CANCELLED:'已取消'};
-export const shipmentLabel=record=>record?.externalDifference?'聚水潭变更待核对':jstNativeStatusLabel(record?.nativeStatus)||(record?(record.creditFulfillment&&record.status==='ACCEPTED'?'聚水潭已接单 / 待核对审核进度':labels[record.status]||'待核对'):'未提交');
+export const shipmentLabel=record=>record?.externalDifference?(record.externalApproval?'聚水潭变更'+externalApprovalLabel(record.externalApproval):'聚水潭变更待核对'):jstNativeStatusLabel(record?.nativeStatus)||(record?(record.creditFulfillment&&record.status==='ACCEPTED'?'聚水潭已接单 / 待核对审核进度':labels[record.status]||'待核对'):'未提交');
 export function useJushuitan(api,revision){
  const[records,setRecords]=useState({});const[config,setConfig]=useState(null);const[error,setError]=useState('');
- useEffect(()=>{if(revision==null)return;let active=true;const load=()=>Promise.all([api('jst/config'),api('jst/shipments')]).then(([c,rows])=>{if(active){setConfig(c);setRecords(Object.fromEntries(rows.map(r=>[r.orderId,r])));setError('')}}).catch(e=>{if(active)setError(e.message)});load();const timer=setInterval(load,60000);return()=>{active=false;clearInterval(timer)}},[revision]);
- return {records,config,error,update:record=>setRecords(rows=>({...rows,[record.orderId]:record}))};
+ const mounted=useRef(false),inFlight=useRef(null),currentApi=useRef(api),updateVersion=useRef(0);currentApi.current=api;
+ useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
+ const refreshShipments=useCallback(()=>{
+  if(inFlight.current)return inFlight.current;
+  const version=updateVersion.current;
+  const request=api('jst/shipments').then(rows=>{
+   if(mounted.current&&currentApi.current===api&&version===updateVersion.current){setRecords(Object.fromEntries(rows.map(r=>[r.orderId,r])));setError('')}
+   return rows;
+  }).catch(e=>{if(mounted.current&&currentApi.current===api)setError(e.message);throw e})
+   .finally(()=>{if(inFlight.current===request)inFlight.current=null});
+  inFlight.current=request;return request;
+ },[api]);
+ const pollDelay=shipmentPollingDelay(records);
+ useEffect(()=>{
+  if(revision==null)return;let active=true;
+  const load=()=>{
+   if(document.visibilityState==='hidden')return;
+   api('jst/config').then(value=>{if(active)setConfig(value)}).catch(e=>{if(active)setError(e.message)});
+   void refreshShipments().catch(()=>{});
+  };
+  load();const timer=setInterval(load,pollDelay);
+  window.addEventListener('focus',load);document.addEventListener('visibilitychange',load);
+  return()=>{active=false;clearInterval(timer);window.removeEventListener('focus',load);document.removeEventListener('visibilitychange',load)};
+ },[api,revision,refreshShipments,pollDelay]);
+ return {records,config,error,refreshShipments,update:record=>{updateVersion.current++;setRecords(rows=>({...rows,[record.orderId]:record}))}};
 }
-export default function ShipmentDialog({order,db,api,record,config,onUpdate,onClose,DialogLayer,canWrite,canSettle,paymentMethods=[]}){
+export default function ShipmentDialog({order,db,api,record,config,onUpdate,onClose,DialogLayer,canWrite:writeAllowed,canSettle:settleAllowed,paymentMethods=[],canRequestExternalApproval=false}){
+ const completedHistory=isCompletedLegacyOrder(order),canWrite=writeAllowed&&!completedHistory,canSettle=settleAllowed&&!completedHistory;
  const[replacementWarehouse,setReplacementWarehouse]=useState('');
  const[lines,setLines]=useState([]);const[settlement,setSettlement]=useState({amount:'',method:'',reference:''});const[changeKind,setChangeKind]=useState('');const[reason,setReason]=useState('');const[remark,setRemark]=useState('');const[changeVersion,setChangeVersion]=useState('');const[form,setForm]=useState(null);const[shops,setShops]=useState([]);const[warehouses,setWarehouses]=useState([]);const[busy,setBusy]=useState(false);const[error,setError]=useState('');const[stocks,setStocks]=useState({});
  useEffect(()=>{if(!order){setForm(null);return}let active=true;setError('');setStocks({});setSettlement({amount:'',method:'',reference:''});setChangeKind('');setReason('');setRemark('');
@@ -91,13 +117,13 @@ export default function ShipmentDialog({order,db,api,record,config,onUpdate,onCl
  async function sync(){setBusy(true);setError('');try{onUpdate(await api('jst/orders/'+encodeURIComponent(order.id)+'/sync',{}))}catch(e){setError(e.message)}finally{setBusy(false)}}
  async function stock(index){setBusy(true);setError('');try{const rows=await api('jst/inventory',{skuId:(form.items[index]?.skuId||record?.request?.items?.[index]?.sku_id||''),warehouseId:Number(form.warehouseId)});setStocks(s=>({...s,[index]:rows}))}catch(e){setError(e.message)}finally{setBusy(false)}}
  return <DialogLayer open={!!order} onClose={()=>{if(!busy)onClose()}} kind="drawer" label="提交发货与物流进度"><form className="drawer" onClick={e=>e.stopPropagation()} onSubmit={replacing?amend:changeKind?change:submit}><div className="modal-title"><h2>发货与物流进度</h2><button type="button" disabled={busy} onClick={onClose} aria-label="关闭">×</button></div><div className="modal-body jst-form">
- <p className="jst-environment">{config?.environment==='production'?'正式环境 · 提交后将进入聚水潭仓库流程':'测试环境 · 仅用于联调，禁止实际投递'}</p>
+ <p className="jst-environment">{completedHistory?'历史发货记录':config?.environment==='production'?'正式环境 · 提交后将进入聚水潭仓库流程':'测试环境 · 仅用于联调，禁止实际投递'}</p>
  <JushuitanAuthorization authorization={config?.authorization}/>
- <JushuitanExternalDifference order={order} record={record} busy={busy} canWrite={canWrite} canSettle={canSettle} paymentMethods={paymentMethods} onConfirm={confirmExternal} onExport={exportExternal}/>
+ <JushuitanExternalDifference order={order} record={record} busy={busy} canWrite={canWrite} canSettle={canSettle} paymentMethods={paymentMethods} onConfirm={confirmExternal} onExport={exportExternal} api={api} onUpdate={onUpdate} canRequestExternalApproval={canRequestExternalApproval&&!completedHistory}/>
  {config?.configured&&!config?.uploadsEnabled&&<p role="status">当前为只读连接，订单推送尚未开启。</p>}
  {!config?.configured&&<p role="alert">尚未配置云端服务，请联系管理员。</p>}
  <div className="read-field">CRM订单<p>{orderNumber(order)} · {order.customer}</p><small>原订单金额 ¥ {Number(order.total).toFixed(2)} · 原单已收 ¥ {Number(order.paid||0).toFixed(2)}{record?.effectiveOrder&&<> · 当前执行金额 ¥ {Number(shippingOrder.total).toFixed(2)}</>}</small></div>
- <p>{record?.creditFulfillment?'本单已按账期挂账（非实收）推送；ERP付款状态显示已付，CRM实收和应收仍按实际到账核算。可在此核对仓库、物流及收件信息，商品金额变更须重新核对审批。':'批准且全额收款的销售订单可提交。提交后可在此变更收件信息、发货备注或取消发货。商品、数量和金额通过关联变更单处理；原订单及收款记录保留。'}</p>
+ <p>{completedHistory?'历史流程已完成（用户确认），保留已有聚水潭发货和物流记录供查阅。':record?.creditFulfillment?'本单已按账期挂账（非实收）推送；ERP付款状态显示已付，CRM实收和应收仍按实际到账核算。可在此核对仓库、物流及收件信息，商品金额变更须重新核对审批。':'批准且全额收款的销售订单可提交。提交后可在此变更收件信息、发货备注或取消发货。商品、数量和金额通过关联变更单处理；原订单及收款记录保留。'}</p>
  {record&&<section className="jst-progress"><strong>{shipmentLabel(record)}</strong><p>{record.message}</p>{record.syncError&&<p role="alert">{record.syncError}（保留上次状态）</p>}<small>聚水潭订单号：{record.soId}<br/>内部单号：{record.oId||'待回传'}<br/>最后同步：{record.lastSyncedAt?new Date(record.lastSyncedAt).toLocaleString():'尚未同步'}</small></section>}
  {record?.change&&<section className="jst-progress" role="status"><strong>订单变更 · {{PENDING:'待核对',UNKNOWN:'结果待核对',CONFIRMED:'已生效',REJECTED:'已拒绝'}[record.change.status]||record.change.status}</strong><p>{record.change.message}</p><small>操作人：{record.change.operator} · 原因：{record.change.reason}</small></section>}
  {record&&!config?.changesEnabled&&<p>订单变更服务尚未启用，请联系管理员开通接口并启用同步服务。</p>}
@@ -122,7 +148,7 @@ export default function ShipmentDialog({order,db,api,record,config,onUpdate,onCl
     </option>)}
    </select>
   </label>
-  {lines.map((line,i)=><fieldset key={i} disabled={busy}><legend>商品 {i+1}</legend><label className="field"><span>商品 *</span><select required value={line.product} onChange={e=>{const p=db.products.find(p=>p.id===e.target.value);setLines(rows=>rows.map((r,n)=>n===i?{...r,product:e.target.value,price:p?.price||0,skuId:p?.jstSku||''}:r))}}><option value="">请选择商品</option>{db.products.filter(p=>p.source==='jushuitan'&&p.enabled&&!p.historicalOnly).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>{[['qty','数量'],['price','单价'],['skuId','聚水潭SKU']].map(([key,label])=><label className="field" key={key}><span>{label} *</span><input readOnly={key==='skuId'} required type={key==='skuId'?'text':'number'} min={key==='qty'?1:0} step={key==='qty'?1:'0.01'} maxLength={40} value={line[key]} onChange={e=>setLines(rows=>rows.map((r,n)=>n===i?{...r,[key]:e.target.value}:r))}/></label>)}<button type="button" className="link-btn" disabled={lines.length<=1} onClick={()=>setLines(rows=>rows.filter((_,n)=>n!==i))}>移除此商品</button></fieldset>)}<button type="button" className="secondary" disabled={busy} onClick={()=>setLines(rows=>[...rows,{product:'',qty:1,price:0,skuId:''}])}>添加商品</button><p>变更后金额 ¥ {orderTotal(lines)??'请检查明细'} · 差额 ¥ {orderTotal(lines)!==null?(orderTotal(lines)-Number(shippingOrder.total)).toFixed(2):'—'}</p></>}{changeKind==='REMARK'&&<label className="field"><span>新的发货备注（覆盖聚水潭卖家备注）</span><textarea maxLength={400} disabled={busy} value={remark} onChange={e=>setRemark(e.target.value)}/></label>}</section>}
+  {lines.map((line,i)=><fieldset key={i} disabled={busy}><legend>商品 {i+1}</legend><label className="field"><span>商品 *</span><select required value={line.product} onChange={e=>{const p=db.products.find(p=>p.id===e.target.value);setLines(rows=>rows.map((r,n)=>n===i?{...r,product:e.target.value,price:p?.price||0,skuId:p?.jstSku||''}:r))}}><option value="">请选择商品</option>{db.products.filter(p=>p.source==='jushuitan'&&p.enabled&&!p.historicalOnly).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>{[['qty','数量'],['price','单价'],['skuId','聚水潭SKU']].map(([key,label])=><label className="field" key={key}><span>{label} *</span><input readOnly={key==='skuId'} required type={key==='skuId'?'text':'number'} min={key==='qty'?1:0} step={key==='qty'?1:'0.000001'} maxLength={40} value={line[key]} onChange={e=>setLines(rows=>rows.map((r,n)=>n===i?{...r,[key]:e.target.value}:r))}/></label>)}<button type="button" className="link-btn" disabled={lines.length<=1} onClick={()=>setLines(rows=>rows.filter((_,n)=>n!==i))}>移除此商品</button></fieldset>)}<button type="button" className="secondary" disabled={busy} onClick={()=>setLines(rows=>[...rows,{product:'',qty:1,price:0,skuId:''}])}>添加商品</button><p>变更后金额 ¥ {orderTotal(lines)??'请检查明细'} · 差额 ¥ {orderTotal(lines)!==null?(orderTotal(lines)-Number(shippingOrder.total)).toFixed(2):'—'}</p></>}{changeKind==='REMARK'&&<label className="field"><span>新的发货备注（覆盖聚水潭卖家备注）</span><textarea maxLength={400} disabled={busy} value={remark} onChange={e=>setRemark(e.target.value)}/></label>}</section>}
  {amendment&&<section className="jst-progress"><h3>关联变更单 · {amendmentLabels[amendment.status]||amendment.status}</h3><small>{amendment.id}</small><p>{amendment.reason}</p><p>原金额 ¥ {Number(amendment.before.total).toFixed(2)} → 新金额 ¥ {Number(amendment.effectiveOrder.total).toFixed(2)}<br/>{Number(amendment.difference)>0?'需补收':Number(amendment.difference)<0?'需退款':'无差额'} ¥ {Math.abs(Number(amendment.difference)).toFixed(2)}</p><p>原聚水潭单号：{amendment.oldSoId}<br/>新聚水潭单号：{amendment.newSoId}<br/>新单发货仓库：{warehouses.find(warehouse=>warehouse.id===amendment.request?.wms_co_id)?.name||amendment.request?.wms_co_id||'—'}</p>
  {amendment.cancellationVerifiedAt&&<p>已核对聚水潭手工取消，核对时间 {new Date(amendment.cancellationVerifiedAt).toLocaleString()}</p>}{amendment.message&&<p>{amendment.message}</p>}{amendment.settlement&&<p>差额已登记：¥ {Number(amendment.settlement.amount).toFixed(2)} · {amendment.settlement.method} · 流水号 {amendment.settlement.reference}</p>}{activeAmendment&&canWrite&&<>{amendment.status==='AWAITING_FUNDS'&&!amendment.settlement&&<><p>请先在银行或支付渠道完成实际{Number(amendment.difference)>0?'补收':'退款'}，再登记下方流水。本操作不会划转资金。</p><label className="field"><span>实际{Number(amendment.difference)>0?'补收':'退款'}金额</span><input disabled={!canSettle||busy} type="number" min="0.01" step="0.01" value={settlement.amount} onChange={e=>setSettlement({...settlement,amount:e.target.value})}/></label><label className="field"><span>收退款方式</span><select disabled={!canSettle||busy} value={settlement.method} onChange={e=>setSettlement({...settlement,method:e.target.value})}><option value="">请选择</option>{paymentMethods.map(name=><option key={name}>{name}</option>)}</select></label><label className="field"><span>银行/支付流水号</span><input disabled={!canSettle||busy} maxLength={100} value={settlement.reference} onChange={e=>setSettlement({...settlement,reference:e.target.value})}/></label>{!canSettle&&<p>请有收款权限的同事登记差额。</p>}</>}<button className="primary" type="button" disabled={busy||(amendment.status==='AWAITING_FUNDS'&&!canSettle)} onClick={()=>continueAmend()}>{busy?'处理中…':amendment.status==='AWAITING_FUNDS'?'确认差额已完成并推送新单':amendment.status==='READY'?'推送新发货单':'核对并继续变更'}</button>{amendment.status==='DRAFT'&&<button className="secondary" type="button" disabled={busy||unresolved} onClick={()=>continueAmend(true)}>放弃未执行变更单</button>}</>}</section>}
  {record?.amendments?.length>0&&<details><summary>历史关联变更单（{record.amendments.length}）</summary>{record.amendments.map(a=><p key={a.id}>{a.id} · {a.reason}<br/>¥ {Number(a.before.total).toFixed(2)} → ¥ {Number(a.effectiveOrder.total).toFixed(2)} · 差额 ¥ {Number(a.difference).toFixed(2)}<br/>{a.oldSoId} → {a.newSoId}</p>)}</details>}

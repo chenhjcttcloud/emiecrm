@@ -246,6 +246,30 @@ class JushuitanServiceTest {
   assertEquals("WaitPay",result.path("nativeStatus").asText());
   assertNotEquals("SHIPPED",result.path("status").asText());
  }
+ @Test void unchangedShipmentKeepsStateLockBeforeRecordWriteWithoutReloadingSnapshot()throws Exception{
+  acceptedOrder();
+  var snapshot=db.state(true);doReturn(snapshot).when(db).state(false);
+  var jdbc=db.jdbc();var manager=mock(PlatformTransactionManager.class);
+  when(manager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+  service=new JushuitanService(db,client,m,manager,"sandbox");
+  clearInvocations(db,jdbc,client,manager);
+
+  var result=service.sync("o1");
+
+  assertEquals("ACCEPTED",result.path("status").asText());
+  assertEquals("WaitConfirm",result.path("nativeStatus").asText());
+  assertFalse(result.has("externalDifference"));assertFalse(result.has("syncError"));
+  assertTrue(result.path("externalReadVerified").asBoolean());
+  assertEquals(snapshot.path("orders").get(0),m.readTree(persisted).path("snapshot"));
+  verify(db,times(1)).state(false);verify(db,never()).state(true);
+  var writes=inOrder(manager,db,jdbc);
+  writes.verify(manager).getTransaction(any());
+  writes.verify(db).lockState();
+  writes.verify(db).rows("SELECT payload FROM jst_shipments WHERE order_id=? FOR UPDATE","o1");
+  writes.verify(jdbc).update(startsWith("UPDATE jst_shipments SET"),any(Object[].class));
+  writes.verify(manager).commit(any());
+  verify(client,never()).upload(any());verify(client,never()).mutate(anyString(),anyString(),any());
+ }
  @Test void explicitCreditRejectionIsNotReclassifiedAsAnUnknownWrite()throws Exception{
   acceptedOrder();var record=(ObjectNode)m.readTree(persisted);
   record.put("creditFulfillment",true).put("confirmedRejected",true).put("upstreamAttempted",true).put("status","FAILED").put("startedAt",0);persisted=record.toString();
@@ -437,6 +461,15 @@ class JushuitanServiceTest {
  }
  ObjectNode settlement(int amount) {
   return m.createObjectNode().put("amount",amount).put("method","银行转账").put("reference","BANK-123");
+ }
+ @Test void amendmentRoundsHighPrecisionPricesBeforeRecordingTheCashDifference() throws Exception {
+  amendmentSetup();var body=amendmentInput(0);
+  ((ObjectNode)body.path("items").get(0)).put("qty",30).put("price","42.8333");
+  var result=service.amend("o1",body,admin);var amendment=result.path("amendment");
+  assertEquals("AWAITING_FUNDS",amendment.path("status").asText());
+  assertEquals(0,new java.math.BigDecimal("1285.00").compareTo(amendment.path("request").path("pay_amount").decimalValue()));
+  assertEquals("42.8333",amendment.path("request").path("items").get(0).path("price").asText());
+  assertEquals(0,new java.math.BigDecimal("1285.00").compareTo(amendment.path("request").path("items").get(0).path("amount").decimalValue()));
  }
  @Test void amendmentCancelsOldBeforeCollectingDifferenceAndPreservesOriginal() throws Exception {
   amendmentSetup();var result=service.amend("o1",amendmentInput(20),admin);

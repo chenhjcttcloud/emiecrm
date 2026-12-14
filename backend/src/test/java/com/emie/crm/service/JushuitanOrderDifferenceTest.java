@@ -18,6 +18,24 @@ class JushuitanOrderDifferenceTest {
  @Test void numericRepresentationAndIrrelevantTimestampDoNotCreateChanges(){
   actual.put("pay_amount","20.00").put("modified","later");assertNull(diff());
  }
+ @Test void highPrecisionPriceAndRoundedAmountRoundTripWithoutFalseDifference(){
+  var request=(ObjectNode)record.path("request");request.put("pay_amount","1285.00");
+  ((ObjectNode)request.path("items").get(0)).put("qty",30).put("price","42.8333").put("amount","1285.00");
+  actual=request.deepCopy().put("o_id",123).put("status","WaitConfirm");
+  ((ObjectNode)actual.path("items").get(0)).put("price","42.833300");
+  assertNull(diff());
+  ((ObjectNode)actual.path("items").get(0)).put("price","42.8333001");
+  assertEquals("INVALID",diff().path("kind").asText());
+ }
+ @Test void arbitraryBalancingAmountsCannotMasqueradeAsRoundingAllocation(){
+  var request=(ObjectNode)record.path("request");var items=request.putArray("items");
+  items.addObject().put("sku_id","A").put("qty",1).put("price",10).put("amount",10);
+  items.addObject().put("sku_id","A").put("qty",1).put("price",10).put("amount",10);
+  actual=request.deepCopy().put("o_id",123).put("status","WaitConfirm");
+  ((ObjectNode)actual.path("items").get(0)).put("amount","9.99");
+  ((ObjectNode)actual.path("items").get(1)).put("amount","10.01");
+  assertEquals("INVALID",diff().path("kind").asText());
+ }
  @Test void duplicateLinesAndReorderingDoNotCreateChanges(){
   var items=actual.putArray("items");for(int i=0;i<2;i++)items.addObject().put("sku_id","A").put("qty",1).put("price",10).put("amount",10);
   assertNull(diff());

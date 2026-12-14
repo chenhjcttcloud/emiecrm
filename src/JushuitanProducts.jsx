@@ -2,9 +2,10 @@ import React,{useEffect,useState,useRef} from 'react';
 import JushuitanAuthorization from './JushuitanAuthorization';
 import Pagination from './Pagination';
 import BusinessImage from './BusinessImage';
+import {unitPriceMoney} from './orderMoney';
 
 const isRemote=p=>p.source==='jushuitan'&&!p.historicalOnly;
-const price=value=>value!==''&&value!=null?'¥ '+Number(value).toFixed(2):'未设置';
+const price=value=>value!==''&&value!=null?unitPriceMoney(value):'未设置';
 const productSku = product => String(product.jstSku ?? '').trim() || String(product.code ?? '').trim();
 
 export function matchesProductPrefix(product) {

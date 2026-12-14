@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildDirectReceiptChange,buildReceiptApprovalRequest,receiptApprovalActive,receiptApprovalCompletionKey,receiptApprovalProblem,
   reservedReceiptOrderIds,receiptPaymentMethods,validReceiptDate} from '../src/receiptApprovalModel.js';
+import {orderExecutionView} from '../src/feishuApprovalModel.js';
 
 const orders=[{id:'o1',customerId:'c1',type:'销售订单',status:'已批准',total:100,paid:10},
   {id:'o2',customerId:'c1',type:'海外提货单',status:'已批准',total:50,paid:0}];
@@ -13,6 +14,19 @@ test('receipt allocations conserve cents and never mutate orders before approval
   const data=input(),before=structuredClone(data);const request=buildReceiptApprovalRequest(data);
   assert.deepEqual(data,before);assert.deepEqual(request.allocations,[{orderId:'o1',amount:20.01},{orderId:'o2',amount:9.99}]);
   assert.equal(request.amount,30);assert.equal(request.revision,5);assert.equal(request.requestId,'stable-request');
+});
+
+test('approved credit freight uses the execution receivable while retaining original cash and contract',()=>{
+ const original={id:'o1',customerId:'c1',type:'销售订单',status:'已批准',total:1000,paid:0,items:[{product:'p1',qty:10,price:100}]};
+ const shipment={creditFulfillment:true,status:'ACCEPTED',effectiveOrder:{...original,total:1020,freight:20,paid:1020}};
+ const selected={...original,...orderExecutionView(original,shipment)};
+ const data={...input(),db:{revision:5,orders:[original],customers:[{id:'c1',balance:0}]},selected:[selected],payments:{o1:'1020.00'},amount:'1020.00'};
+ const before=structuredClone(data);
+ assert.equal(selected.total,1020);assert.equal(selected.paid,0);
+ assert.deepEqual(buildReceiptApprovalRequest(data).allocations,[{orderId:'o1',amount:1020}]);
+ const direct=buildDirectReceiptChange({...data,config:{enabled:false,required:false}});
+ assert.equal(direct.data.orders[0].total,1000);assert.equal(direct.data.orders[0].paid,1020);
+ assert.deepEqual(data,before);
 });
 
 test('tax orders cannot be allocated domestic cash or credit even through stale or direct-booking form data',()=>{

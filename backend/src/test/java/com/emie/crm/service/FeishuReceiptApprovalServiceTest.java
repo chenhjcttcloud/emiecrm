@@ -86,9 +86,34 @@ class FeishuReceiptApprovalServiceTest {
          "allocations":[{"orderId":"o1","amount":200},{"orderId":"o2","amount":100}]}
         """);
   }
+
+  @Test void verifiedCreditExecutionIncludesFreightInTheNewReceiptApprovalWithoutBookingCash() throws Exception {
+    var shipment = ApprovedCreditExecutionTest.approvedShipment(mapper, state.at("/orders/0"), 1020, 20);
+    when(db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", "o1"))
+        .thenReturn(List.of(Map.of("payload", shipment.toString())));
+    var input = input().put("amount", 1020); input.putArray("allocations").addObject().put("orderId", "o1").put("amount", 1020);
+    service.create(input, submitter);
+    assertEquals(1020, record.path("amount").asInt());
+    assertEquals(1020, record.at("/allocations/0/executionSnapshot/total").asInt());
+    assertEquals(20, record.at("/allocations/0/executionSnapshot/freight").asInt());
+    assertEquals("change-approval-1", record.at("/allocations/0/executionSnapshot/executionApproval/id").asText());
+    assertEquals(0, state.at("/orders/0/paid").asInt()); verify(business, never()).applyApprovedReceipt(any());
+  }
+
+  @Test void anApprovalMarkerStoredInOrdinaryBusinessDataCannotAuthorizeAnUnverifiedExecution() throws Exception {
+    ((ObjectNode) state.at("/orders/0")).putObject("executionApproval").put("status", "APPROVED");
+    var shipment = mapper.createObjectNode().put("creditFulfillment", true);
+    ObjectNode effective = state.at("/orders/0").deepCopy(); effective.put("total", 1100); shipment.set("effectiveOrder", effective);
+    when(db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", "o1"))
+        .thenReturn(List.of(Map.of("payload", shipment.toString())));
+    assertTrue(assertThrows(ApiException.class, () -> service.create(input(), submitter)).getMessage().contains("原变更差额"));
+    verify(client, never()).create(anyString(), anyString(), anyString(), any());
+  }
   @Test void taxOrderCannotCreateDomesticReceiptApprovalEvenIfStateIsTamperedApproved() throws Exception {
     ((ObjectNode) state.path("orders").get(0)).put("taxDeclaration", true);
-    assertTrue(assertThrows(ApiException.class, () -> service.create(input(), submitter)).getMessage().contains("国内不能登记收款"));
+    assertEquals(404, assertThrows(ApiException.class, () -> service.create(input(), submitter)).status());
+    var overseas = new Actor(submitter.name(), submitter.role(), submitter.permissions(), true);
+    assertTrue(assertThrows(ApiException.class, () -> service.create(input(), overseas)).getMessage().contains("国内不能登记收款"));
     verify(client, never()).create(anyString(), anyString(), anyString(), any());
     verify(business, never()).applyApprovedReceipt(any());
   }

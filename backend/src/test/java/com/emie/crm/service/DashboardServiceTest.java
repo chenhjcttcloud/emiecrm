@@ -32,6 +32,7 @@ class DashboardServiceTest {
   private List<Map<String, Object>> scopeRows;
   private List<Map<String, Object>> scopeAccounts;
   private List<Map<String, Object>> scopeDepartments;
+  private List<Map<String, Object>> historicalTargets;
 
   @BeforeEach void setup() {
     state = mapper.createObjectNode();
@@ -43,6 +44,7 @@ class DashboardServiceTest {
     targetRows = new ArrayList<>();
     personnelTargetRows = new ArrayList<>();
     scopeRows = new ArrayList<>(); scopeAccounts = new ArrayList<>(); scopeDepartments = new ArrayList<>();
+    historicalTargets = new ArrayList<>();
     db = mock(CrmRepository.class);
     jdbc = mock(JdbcTemplate.class);
     when(db.jdbc()).thenReturn(jdbc);
@@ -60,6 +62,7 @@ class DashboardServiceTest {
       if (sql.contains("FROM sales_target_scope")) return List.copyOf(scopeRows);
       if (sql.contains("LEFT JOIN departments")) return List.copyOf(scopeAccounts);
       if (sql.contains("FROM departments")) return List.copyOf(scopeDepartments);
+      if (sql.equals(LegacyTargetPerformance.ARCHIVE_SELECT)) return List.copyOf(historicalTargets);
       if (sql.contains("FROM dashboard_targets") || sql.contains("FROM sales_targets")) {
         var rows = sql.contains("FROM dashboard_targets") ? targetRows : personnelTargetRows;
         String start = call.getArgument(1);
@@ -86,6 +89,22 @@ class DashboardServiceTest {
     return receipt;
   }
 
+  @Test void historicalSettlementIsReportedWithoutInventingApprovalOrDoubleCountingUnresolvedCopies() {
+    var history = order("history", "2026-11-10", "100", "70").put("status", "草稿");
+    history.putObject("legacySource").put("system", "legacy-feishu-crm").put("paidBaseline", "70");
+    var candidate = order("possible-copy", "2026-11-10", "100", "70").put("status", "草稿");
+    candidate.putObject("legacySource").put("system", "legacy-feishu-crm").put("reportingExcluded", true);
+    order("current", "2026-11-12", "40", "0");
+    var result = sales();
+    assertEquals(2, result.path("summary").path("orderCount").asInt());
+    money("140", result.path("summary").path("orderAmount"));
+    money("70", result.path("summary").path("settledAmount"));
+    money("70", result.path("summary").path("outstandingAmount"));
+    assertEquals("草稿", history.path("status").asText());
+    assertTrue(result.path("warnings").toString().contains("可能重复"));
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
   private JsonNode sales() { return sales("2026-11", "", ""); }
   private JsonNode sales(String month, String owner, String customerId) {
     return mapper.valueToTree(service.sales(month, owner, customerId, reader));
@@ -95,17 +114,59 @@ class DashboardServiceTest {
     assertEquals(0, new BigDecimal(expected).compareTo(new BigDecimal(actual.asText())), actual.toString());
   }
 
+  private JsonNode targetConfiguration(JsonNode target) {
+    ObjectNode configuration = target.deepCopy();
+    configuration.remove(List.of("achievedAmount", "performanceBasis", "historicalAsOf"));
+    return configuration;
+  }
+
+  @Test void endedHistoryGoalCardUsesSourcePerformanceWhileCurrentBusinessRemainsIntact() {
+    order("native-live", "2026-11-12", "4739183.40", "381");
+    order("history-source", "2026-10-01", "0", "0").putObject("legacySource")
+        .put("system", "legacy-feishu-crm").put("cutoffDate", "2026-12-09");
+    personnelTargetRows.add(personnelTarget("2026-11", "历史销售人员", "2250002"));
+    historicalTargets.add(Map.of("record_id", "old-target", "payload", """
+        {"values":{"日期":"2026-11-01T09:01:12","销售人员":"历史销售人员","已完成（订单）":"¥2,054,226.16"}}
+        """));
+    JsonNode before = state.deepCopy(); var result = sales();
+    money("2250002", result.at("/target/amount")); money("2054226.16", result.at("/target/achievedAmount"));
+    assertEquals("legacy-monthly", result.at("/target/performanceBasis").asText());
+    assertEquals("2026-12-09", result.at("/target/historicalAsOf").asText());
+    money("4739183.40", result.at("/summary/orderAmount")); money("381", result.at("/summary/settledAmount"));
+    assertEquals(1, result.path("orders").size()); assertEquals("native-live", result.at("/orders/0/id").asText());
+    assertTrue(result.path("warnings").toString().contains("原表月度绩效"));
+    assertEquals(before, state); verifyNoInteractions(jdbc); verify(db, never()).state(any(JsonNode.class));
+    assertFalse(sales("2026-11", "小王", "").path("targetApplicable").asBoolean());
+    assertFalse(sales("2026-11", "", "c1").path("targetApplicable").asBoolean());
+  }
+
   @Test void domesticallyApprovedTaxOrdersDoNotDuplicateOverseasSalesOrDomesticReceivables() {
     order("ordinary", "2026-11-02", "100", "25");
     order("tax-approved", "2026-11-03", "9999", "0").put("taxDeclaration", true);
     order("tax-pending", "2026-11-04", "8888", "0").put("taxDeclaration", true).put("status", "审批中");
-    var result = sales();
+    var overseas = new Actor("overseas", "看板观察员", Set.of("dashboard.read"), true);
+    JsonNode result = mapper.valueToTree(service.sales("2026-11", "", "", overseas));
     assertEquals(1, result.path("summary").path("orderCount").asInt());
     money("100", result.path("summary").path("orderAmount"));
     money("25", result.path("summary").path("settledAmount"));
     money("75", result.path("summary").path("outstandingAmount"));
     assertEquals("ordinary", result.path("orders").get(0).path("id").asText());
     verify(db, never()).state(any(JsonNode.class));
+  }
+
+  @Test void hiddenTaxOrdersDoNotAppearInDashboardOptionsExceptionsOrWarnings() {
+    order("ordinary", "2026-11-02", "100", "25");
+    order("tax-only", "2026-11-03", "300", "0")
+        .put("taxDeclaration", true).put("status", "审批中").put("owner", "退税签单人");
+    shipments.add(Map.of("order_id", "tax-only", "payload", """
+        {"environment":"sandbox","status":"SHIPPED","oId":123}
+        """));
+    var result = sales();
+    assertEquals(1, result.at("/summary/orderCount").asInt());
+    assertEquals(0, result.at("/fulfillmentExceptions/count").asInt());
+    assertFalse(result.toString().contains("tax-only"));
+    assertFalse(result.at("/options/owners").toString().contains("退税签单人"));
+    assertTrue(result.at("/options/owners").toString().contains("小王"));
   }
 
   @Test void unapprovedFulfillmentIsVisibleSeparatelyWithoutInflatingApprovedSalesOrCash() {
@@ -453,7 +514,7 @@ class DashboardServiceTest {
     var monthly = sales().path("target");
     clearInvocations(db);
     var report = mapper.valueToTree(service.targets(2026, manager));
-    assertEquals(monthly, report.path("targets").get(10));
+    assertEquals(targetConfiguration(monthly), report.path("targets").get(10));
     assertEquals("manual", report.path("targets").get(9).path("source").asText());
     assertEquals("0.00", report.path("targets").get(9).path("amount").asText());
     assertEquals("unset", report.path("targets").get(0).path("source").asText());
@@ -588,7 +649,7 @@ class DashboardServiceTest {
     assertEquals("selected", goal.path("scope").path("mode").asText());
     assertEquals("51.00", report.path("summary").path("orderAmount").asText());
     assertEquals(2, report.path("orders").size());
-    assertEquals(goal, mapper.valueToTree(service.targets(2026, manager)).path("targets").get(10));
+    assertEquals(targetConfiguration(goal), mapper.valueToTree(service.targets(2026, manager)).path("targets").get(10));
     scopeRows.clear(); assertEquals("300.00", sales().path("target").path("amount").asText());
     verifyNoInteractions(jdbc);
   }
@@ -605,7 +666,7 @@ class DashboardServiceTest {
     var unset = sales().path("target");
     assertEquals("0.00", unset.path("amount").asText()); assertEquals("personnel", unset.path("source").asText());
     assertEquals(0, unset.path("personCount").asInt()); assertEquals(3, unset.path("revision").asInt());
-    assertEquals(unset, mapper.valueToTree(service.targets(2026, manager)).path("targets").get(10));
+    assertEquals(targetConfiguration(unset), mapper.valueToTree(service.targets(2026, manager)).path("targets").get(10));
   }
 
   @Test void customScopeRejectsAllIndependentCompanyTargetWritesBeforeCompanyMutation() {

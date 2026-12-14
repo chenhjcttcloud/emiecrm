@@ -3,6 +3,7 @@ package com.emie.crm.service;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.*;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.*;
 
 /** Compares business fields only. ERP payments are never treated as CRM cash receipts. */
@@ -21,6 +22,11 @@ public final class JushuitanOrderDifference {
     if (n.signum() < 0 || n.scale() > 2 || n.compareTo(MAX) > 0) throw new IllegalArgumentException();
     return n;
   }
+  private static BigDecimal price(JsonNode value) {
+    var n = number(value);
+    if (n.signum() < 0 || n.scale() > 6 || n.compareTo(MAX) > 0) throw new IllegalArgumentException();
+    return n;
+  }
   private static void decimal(ObjectNode object, String key, BigDecimal value) {
     object.put(key, value.stripTrailingZeros().toPlainString());
   }
@@ -32,13 +38,21 @@ public final class JushuitanOrderDifference {
       decimal(result, key, order.hasNonNull(key) ? money(order.path(key)) : BigDecimal.ZERO);
     var grouped = new TreeMap<String, ObjectNode>();
     if (!order.path("items").isArray() || order.path("items").isEmpty()) throw new IllegalArgumentException();
+    BigDecimal exactSum = BigDecimal.ZERO, roundedSum = BigDecimal.ZERO;
+    var adjustments = new ArrayList<BigDecimal>();
     for (var item : order.path("items")) {
       String sku = item.path("sku_id").asText().trim();
       if (sku.isBlank() || sku.length() > 40) throw new IllegalArgumentException();
-      var qty = number(item.path("qty")); var price = money(item.path("price"));
+      var qty = number(item.path("qty")); var price = price(item.path("price"));
       var amount = money(item.path("amount"));
+      var exactAmount = qty.multiply(price);
+      var roundedAmount = exactAmount.setScale(2, RoundingMode.HALF_UP);
+      var adjustment = amount.subtract(roundedAmount);
       if (qty.signum() <= 0 || qty.scale() > 0 || qty.compareTo(new BigDecimal("1000000000")) > 0
-          || amount.compareTo(qty.multiply(price)) != 0) throw new IllegalArgumentException();
+          || adjustment.abs().compareTo(new BigDecimal("0.01")) > 0)
+        throw new IllegalArgumentException();
+      exactSum = exactSum.add(exactAmount); roundedSum = roundedSum.add(roundedAmount);
+      adjustments.add(adjustment);
       String id = sku + "\u0000" + price.toPlainString();
       var line = grouped.get(id);
       if (line == null) {
@@ -53,6 +67,12 @@ public final class JushuitanOrderDifference {
     }
     var items = result.putArray("items");grouped.values().forEach(items::add);
     var sum = grouped.values().stream().map(x -> number(x.path("amount"))).reduce(BigDecimal.ZERO,BigDecimal::add);
+    if (sum.compareTo(exactSum.setScale(2, RoundingMode.HALF_UP)) != 0) throw new IllegalArgumentException();
+    // Only a one-cent distribution of the actual full-order rounding residual
+    // is valid. Offseting arbitrary changes between item amounts remain invalid.
+    int allocationSign = sum.subtract(roundedSum).signum();
+    for (var adjustment : adjustments)
+      if (adjustment.signum() != 0 && adjustment.signum() != allocationSign) throw new IllegalArgumentException();
     if (sum.subtract(number(result.path("free_amount"))).add(number(result.path("freight")))
         .compareTo(number(result.path("pay_amount"))) != 0) throw new IllegalArgumentException();
     // Missing or masked recipient values are unknown, never interpreted as deletion.

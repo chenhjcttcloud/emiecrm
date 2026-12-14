@@ -2,7 +2,9 @@ package com.emie.crm.service;
 
 import static com.emie.crm.common.exception.ApiException.require;
 
+import com.emie.crm.common.exception.ApiException;
 import com.emie.crm.repository.CrmRepository;
+import com.emie.crm.security.Actor;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.security.MessageDigest;
@@ -16,6 +18,8 @@ public class AssetService {
   public static final String PREFIX = "/api/assets/";
   private static final int MAX = 5 * 1024 * 1024;
   private final CrmRepository db;
+  private String indexedRevision;
+  private Set<String> restrictedUrls = Set.of();
 
   public AssetService(CrmRepository db) { this.db = db; }
 
@@ -47,6 +51,73 @@ public class AssetService {
     var rows = db.jdbc().queryForList("SELECT content_type,content FROM assets WHERE id=?", id);
     if (rows.isEmpty()) throw new com.emie.crm.common.exception.ApiException(404, "图片不存在");
     return new Asset(rows.getFirst().get("content_type").toString(), (byte[]) rows.getFirst().get("content"));
+  }
+
+  @Transactional(readOnly = true)
+  public Asset read(String id, Actor actor) {
+    require(id.matches("[a-f0-9]{64}"), "图片地址无效");
+    if (!actor.canDeclareOverseasTax()) requireVisible(PREFIX + id, restrictedUrls(null));
+    return read(id);
+  }
+
+  public void requireVisibleAttachments(JsonNode attachments, Actor actor) {
+    requireVisibleAttachments(attachments, actor, null);
+  }
+
+  /** Check the existing references before a client can attach an otherwise private URL to a public record. */
+  public void requireVisibleAttachments(JsonNode attachments, Actor actor, JsonNode storedState) {
+    if (actor.canDeclareOverseasTax() || attachments == null || !attachments.isArray() || attachments.isEmpty()) return;
+    var restricted = restrictedUrls(storedState);
+    for (var image : attachments) requireVisible(image.path("url").asText(), restricted);
+  }
+
+  // Image content is deduplicated. Keep shared products, ordinary orders and newly uploaded files usable.
+  // Only index persisted snapshots and invalidate on every business revision, including backup restore.
+  private Set<String> restrictedUrls(JsonNode storedState) {
+    String revision = storedState == null
+        ? db.jdbc().queryForObject("SELECT revision_value FROM state WHERE id=1", String.class)
+        : storedState.path("revision").asText(null);
+    synchronized (this) {
+      if (revision != null && revision.equals(indexedRevision)) return restrictedUrls;
+      var state = storedState == null ? db.state(false) : storedState;
+      var hidden = new HashSet<String>();
+      var shared = new HashSet<String>();
+      for (var order : state.path("orders")) indexAttachments(order, hidden, shared);
+      // Prior submission rounds can still reference a replaced attachment after a rejection.
+      for (var row : db.rows("""
+          SELECT JSON_EXTRACT(payload,'$.orderSnapshot','$.history[*].orderSnapshot') AS snapshots
+          FROM feishu_order_approvals WHERE LOCATE('/api/assets/',payload)>0
+          """)) {
+        for (var order : db.parse(Objects.toString(row.get("snapshots"), null))) indexAttachments(order, hidden, shared);
+      }
+      for (var product : state.path("products")) hidden.remove(product.path("image").asText());
+      hidden.removeAll(shared);
+      if (storedState == null) {
+        indexedRevision = state.path("revision").asText(null);
+        restrictedUrls = Set.copyOf(hidden);
+      }
+      return hidden;
+    }
+  }
+
+  private static void indexAttachments(JsonNode order, Set<String> hidden, Set<String> shared) {
+    var urls = BusinessService.isTaxDeclaration(order) ? hidden : shared;
+    for (var image : order.path("attachments")) {
+      String url = image.path("url").asText();
+      if (url.startsWith(PREFIX)) urls.add(url);
+    }
+  }
+
+  private void requireVisible(String url, Set<String> restricted) {
+    if (!restricted.contains(url)) return;
+    // Pending receipt approvals have an independent lifecycle, so check vouchers only on a restricted match.
+    if (db.rows("""
+        SELECT 1 FROM receipts WHERE JSON_SEARCH(payload,'one',?,NULL,'$.attachments[*].url') IS NOT NULL
+        UNION ALL SELECT 1 FROM legacy_history_receipts WHERE JSON_SEARCH(payload,'one',?,NULL,'$.attachments[*].url') IS NOT NULL
+        UNION ALL SELECT 1 FROM feishu_receipt_approvals WHERE JSON_SEARCH(payload,'one',?,NULL,'$.attachments[*].url') IS NOT NULL
+        UNION ALL SELECT 1 FROM order_revisions WHERE JSON_SEARCH(payload,'one',?,NULL,'$.oldOrder.attachments[*].url') IS NOT NULL
+        LIMIT 1
+        """, url, url, url, url).isEmpty()) throw new ApiException(404, "图片不存在");
   }
 
   private void images(JsonNode state, java.util.function.BiConsumer<ObjectNode, String> action) {

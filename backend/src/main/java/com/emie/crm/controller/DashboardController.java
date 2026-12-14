@@ -4,6 +4,7 @@ import com.emie.crm.security.AuthService;
 import com.emie.crm.service.DashboardService;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -18,9 +19,10 @@ public class DashboardController {
   }
 
   @GetMapping("/sales")
-  public Object sales(@RequestParam String month, @RequestParam(defaultValue = "") String owner,
-                      @RequestParam(defaultValue = "") String customerId, HttpServletRequest request) {
-    return service.sales(month, owner, customerId, auth.actor(request));
+  public ResponseEntity<?> sales(@RequestParam String month, @RequestParam(defaultValue = "") String owner,
+      @RequestParam(defaultValue = "") String customerId, HttpServletRequest request) {
+    return ResponseEntity.ok().header("Cache-Control", "private, no-store")
+        .body(service.sales(month, owner, customerId, auth.actor(request)));
   }
 
   @GetMapping("/targets")

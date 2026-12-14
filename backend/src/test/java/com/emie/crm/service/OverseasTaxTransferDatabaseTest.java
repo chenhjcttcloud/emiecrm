@@ -33,7 +33,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Timeout(45)
 class OverseasTaxTransferDatabaseTest {
   private final ObjectMapper mapper = new ObjectMapper();
-  private final Actor writer = new Actor("sales", "销售", Set.of("business.read", "business.write"));
+  private final Actor writer = new Actor("sales", "销售", Set.of("business.read", "business.write"), true);
   private CrmRepository db;
   private JdbcTemplate jdbc;
   private OverseasTaxTransferService service;
@@ -136,6 +136,19 @@ class OverseasTaxTransferDatabaseTest {
     service.dispatch();
     assertEquals(0, transfer().path("attempts").asInt());
     assertDomesticExecutionEmpty();
+  }
+
+  @Test void losingDepartmentAccessHidesPriorTransfersAndPreventsRetryEvenByTheirInitiator() {
+    var original = approved();
+    var sameAccount = new Actor(writer.name(), "管理员", writer.permissions());
+    assertEquals(false, service.config(sameAccount).get("enabled"));
+    assertTrue(service.list(sameAccount).isEmpty());
+    assertEquals(403, assertThrows(ApiException.class,
+        () -> service.submit("new-order", mapper.createObjectNode(), sameAccount)).status());
+    assertEquals(404, assertThrows(ApiException.class,
+        () -> service.submit("S-tax-fixture", mapper.createObjectNode(), sameAccount)).status());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.retry("S-tax-fixture", sameAccount)).status());
+    assertEquals(original, service.list(writer).getFirst());
   }
 
   @Test void pendingOrRejectedDomesticApprovalCannotCreateAnOutboxAndQueueRollsBackAtomically() {

@@ -2,15 +2,16 @@ import React,{useEffect,useState} from 'react';
 import OrderWarehousePicker from './OrderWarehousePicker';
 import {RecipientAddressFields} from './FeishuOrderApproval';
 import {approvalDetails,isCreditSalesOrder} from './feishuApprovalModel';
+import {isCompletedLegacyOrder} from './legacyHistoryModel';
 import './orderWarehousePicker.css';
 
-const activePushes=new Set(['QUEUED','SUBMITTING','UNKNOWN','ACCEPTED','PARTIAL','SHIPPED','EXCEPTION','CANCELLED']);
+const activePushes=new Set(['QUEUED','SUBMITTING','UNKNOWN','ACCEPTED','PARTIAL','SHIPPED','EXCEPTION','CANCELLED','PAUSED']);
 
 export default function CreditOrderPush({order,approval,shipment,api,canWrite=false,onPush}){
  const[open,setOpen]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[saved,setSaved]=useState(false);
  const[draft,setDraft]=useState(()=>({...order?.approvalDraft}));
  useEffect(()=>{setOpen(false);setBusy(false);setError('');setSaved(false);setDraft({...order?.approvalDraft})},[order?.id]);
- const eligible=canWrite&&typeof onPush==='function'&&isCreditSalesOrder(order)&&order.status==='已批准'&&!order.deletedAt&&!shipment&&!activePushes.has(approval?.creditPush?.status);
+ const eligible=canWrite&&typeof onPush==='function'&&!isCompletedLegacyOrder(order)&&isCreditSalesOrder(order)&&order.status==='已批准'&&!order.deletedAt&&!shipment&&!activePushes.has(approval?.creditPush?.status);
  if(!eligible)return null;
  async function submit(event){
   event.preventDefault();if(busy)return;

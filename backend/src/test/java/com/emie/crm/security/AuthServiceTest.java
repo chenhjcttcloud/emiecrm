@@ -168,6 +168,21 @@ class AuthServiceTest {
     assertEquals("财务", user.get("role")); assertEquals(false, user.get("pending"));
   }
 
+  @Test void taxAccessFollowsTheCurrentEnabledDepartmentEvenOnTheSameAdminSession() {
+    var database = new SessionDatabase(); var service = database.service();
+    var profile = database.users.get("member");
+    profile.put("role", "管理员");
+    var req = request(database.token(service));
+    assertEquals(false, service.currentUser(req).get("canDeclareOverseasTax"));
+    profile.put("active_department", "海外事业部");
+    assertTrue(service.actor(req).canDeclareOverseasTax());
+    assertEquals(true, service.currentUser(req).get("canDeclareOverseasTax"));
+    for (var department : List.of("国内事业部", "海外事业部助理", "")) {
+      profile.put("active_department", department);
+      assertFalse(service.actor(req).canDeclareOverseasTax());
+    }
+  }
+
   @Test void cookiesNeverAuthenticateBusinessRequestsAndFeishuStillRequiresLogin() {
     var database = new SessionDatabase(); String token = database.token(database.service());
     var cookieOnly = new MockHttpServletRequest(); cookieOnly.setCookies(new Cookie("EMIECRM_REMEMBER", token));

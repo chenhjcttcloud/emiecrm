@@ -53,7 +53,10 @@ public class SystemService implements ApplicationRunner {
     seed("管理员", "系统和业务的完整管理权限", new ArrayList<>(PERMISSIONS.keySet()));
     seed("财务", "维护业务数据，登记收款与核销", List.of("business.read", "business.write", "payment.write"));
     seed("待授权", "飞书新成员，等待管理员分配角色", List.of());
-    seed("销售", "维护客户、产品及订单", List.of("business.read", "business.write"));
+    seed("销售", "维护客户、产品及订单，登记收款与核销", List.of("business.read", "business.write", "payment.write"));
+    // INSERT IGNORE keeps existing roles, so upgrade their receipt grant explicitly.
+    db.jdbc().update("UPDATE roles SET permissions=JSON_ARRAY_APPEND(permissions,'$',?) WHERE name='销售' AND NOT JSON_CONTAINS(permissions,JSON_QUOTE(?))",
+        "payment.write", "payment.write");
     // Existing administrators receive newly introduced module permissions as well.
     // Other roles retain their configured grants and can be assigned these separately.
     for (String permission : List.of("dashboard.read", "dashboard.targets.manage"))
@@ -286,7 +289,7 @@ public class SystemService implements ApplicationRunner {
     db.audit(actor.name(), "保存部门 " + name);
   }
 
-  public List<JsonNode> audit() {
-    return db.documents("audit", true, 500);
+  public List<JsonNode> audit(Actor actor) {
+    return TaxOrderAccess.visibleAudits(db.documents("audit", true, 500), db.state(false), actor);
   }
 }

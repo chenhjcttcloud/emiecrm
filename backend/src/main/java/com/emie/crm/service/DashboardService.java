@@ -84,22 +84,25 @@ public class DashboardService {
   @Transactional(readOnly = true)
   public Map<String, Object> sales(String selectedMonth, String selectedOwner, String selectedCustomer, Actor actor) {
     actor.require("dashboard.read");
-    return salesReport(selectedMonth, selectedOwner, selectedCustomer);
+    return salesReport(selectedMonth, selectedOwner, selectedCustomer, scopes.snapshot(), actor);
   }
 
   // Shared aggregation used by separately authorized modules in the same read transaction.
-  Map<String, Object> salesReport(String selectedMonth, String selectedOwner, String selectedCustomer) {
-    return salesReport(selectedMonth, selectedOwner, selectedCustomer, scopes.snapshot());
+  Map<String, Object> salesReport(String selectedMonth, String selectedOwner, String selectedCustomer,
+                                  SalesTargetScopeService.Snapshot scope, Actor actor) {
+    return salesReport(selectedMonth, selectedOwner, selectedCustomer, scope, actor, null);
   }
 
+  // A caller may reuse its parsed business document within the same read transaction.
   Map<String, Object> salesReport(String selectedMonth, String selectedOwner, String selectedCustomer,
-                                  SalesTargetScopeService.Snapshot scope) {
+                                  SalesTargetScopeService.Snapshot scope, Actor actor, JsonNode preloadedState) {
     var period = month(selectedMonth);
     String owner = selectedOwner == null ? "" : selectedOwner;
     String requestedCustomer = selectedCustomer == null ? "" : selectedCustomer;
     require(owner.length() <= 191 && requestedCustomer.length() <= 191, "筛选条件过长");
     var warnings = new LinkedHashSet<String>();
-    JsonNode state = db.state(false);
+    JsonNode state = preloadedState == null ? db.state(false) : preloadedState;
+    var hiddenIds = TaxOrderAccess.hiddenIds(state, actor);
     var customers = new LinkedHashMap<String, JsonNode>();
     var uniqueNames = new HashMap<String, String>();
     var ambiguous = new HashSet<String>();
@@ -112,6 +115,7 @@ public class DashboardService {
     var ordersById = new LinkedHashMap<String, JsonNode>();
     var ownerOptions = new TreeSet<String>();
     for (var order : state.path("orders")) {
+      if (hiddenIds.contains(order.path("id").asText())) continue;
       ordersById.put(order.path("id").asText(), order);
       if (!order.hasNonNull("deletedAt") && !"已取消".equals(order.path("status").asText())
           && !order.path("owner").asText().isBlank()) ownerOptions.add(order.path("owner").asText());
@@ -169,11 +173,16 @@ public class DashboardService {
     var candidates = ordersById.values().stream()
         .filter(o -> !o.hasNonNull("deletedAt") && "销售订单".equals(o.path("type").asText())
             && !BusinessService.isTaxDeclaration(o)
-            && "已批准".equals(o.path("status").asText()))
+            && LegacyHistoryViews.reportable(o))
         .sorted(Comparator.<JsonNode, Boolean>comparing(o -> "jushuitan-settlement".equals(o.path("source").asText()))
             .thenComparing(o -> o.path("id").asText())).toList();
     var usedIdentities = new HashSet<String>();
     var excludedIds = new HashSet<String>();
+    long pendingHistory = ordersById.values().stream().filter(LegacyHistoryViews::reportingExcluded)
+        .filter(o -> { var day = date(o.path("created").asText()); return day != null && YearMonth.from(day).equals(period); })
+        .filter(o -> owner.isEmpty() || owner.equals(o.path("owner").asText()))
+        .filter(o -> requestedCustomer.isEmpty() || requestedCustomer.equals(customerId(o, customers, uniqueNames))).count();
+    if (pendingHistory > 0) warnings.add("本月有 " + pendingHistory + " 笔历史订单与现有单据可能重复，原始数据已保留，核实前暂不重复计入业绩。");
     for (var order : candidates) {
       String id = order.path("id").asText();
       var keys = identities.getOrDefault(id, Set.of());
@@ -213,6 +222,7 @@ public class DashboardService {
       } else businessDate = date(order.path("created").asText());
       if (businessDate == null) { warnings.add("订单 " + orderNumber + " 缺少有效创建日期，暂未计入。"); continue; }
       if (!YearMonth.from(businessDate).equals(period)) continue;
+      if (LegacyHistoryViews.historical(order)) warnings.add("历史订单按原业务日期和金额统计；历史已收不代表新收现金，审批状态独立记录。");
       var shipment = shipments.get(id);
       var effective = shipment == null ? order : shipment.path("effectiveOrder");
       BigDecimal total, paid;
@@ -249,6 +259,7 @@ public class DashboardService {
     var advanceRows = new ArrayList<Map<String, Object>>();
     for (var receipt : db.documents("receipts", false, 0)) {
       if (!"预收款订单".equals(receipt.path("type").asText()) || "预收款核销".equals(receipt.path("method").asText())) continue;
+      if (hiddenIds.contains(receipt.path("order").asText())) continue;
       var origin = ordersById.get(receipt.path("order").asText());
       String signer = origin == null ? "" : origin.path("owner").asText();
       if (!signer.isBlank()) ownerOptions.add(signer);
@@ -285,7 +296,16 @@ public class DashboardService {
     summary.put("fulfillmentExceptionCount", fulfillmentExceptions.size());
     var result = new LinkedHashMap<String, Object>();
     result.put("month", period.toString()); result.put("generatedAt", CrmRepository.now()); result.put("summary", summary);
-    result.put("target", target(period.toString(), scope)); result.put("targetApplicable", owner.isEmpty() && requestedCustomer.isEmpty());
+    var goal = target(period.toString(), scope);
+    var performance = LegacyTargetPerformance.resolve(db, state, period, scope, orderAmount);
+    goal.put("achievedAmount", decimalText(performance.achievedAmount()));
+    goal.put("performanceBasis", performance.performanceBasis());
+    goal.put("historicalAsOf", performance.historicalAsOf());
+    if ("legacy-monthly".equals(performance.performanceBasis()))
+      warnings.add("目标卡采用截至 " + performance.historicalAsOf() + " 的原表月度绩效汇总；与当前订单、收款业务统计口径不同。");
+    else if ("legacy-unavailable".equals(performance.performanceBasis()))
+      warnings.add("原表月度绩效归档不完整或存在无效值，目标完成业绩待核对，未按零值计算。");
+    result.put("target", goal); result.put("targetApplicable", owner.isEmpty() && requestedCustomer.isEmpty());
     result.put("options", Map.of("owners", ownerOptions, "customers", customers.values().stream()
         .map(c -> Map.of("id", c.path("id").asText(), "name", c.path("name").asText())).toList()));
     result.put("daily", dailyAmounts.entrySet().stream().map(e -> Map.of("date", e.getKey(), "amount", decimalText(e.getValue()), "count", dailyCounts.getOrDefault(e.getKey(), 0))).toList());

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeDashboardFilters,shiftDashboardMonth,targetProgress,validTargetAmount,dashboardMoney,dashboardDetailRows,currentDashboardMonth,sumDashboardMoney,summarizeSalesTargets} from '../src/dashboardModel.js';
+import {normalizeDashboardFilters,shiftDashboardMonth,targetProgress,dashboardTargetAchievedAmount,validTargetAmount,dashboardMoney,dashboardDetailRows,currentDashboardMonth,sumDashboardMoney,summarizeSalesTargets} from '../src/dashboardModel.js';
 
 test('month shortcuts cross years and stop at the supported bounds',()=>{
   assert.equal(shiftDashboardMonth('2026-01',-1),'2025-12');
@@ -24,6 +24,27 @@ test('target distinguishes missing, explicit zero, filtered and exceeded goals',
   assert.deepEqual(targetProgress(300,'200.00'),{state:'active',percent:150,width:100});
   assert.deepEqual(targetProgress(50,200),{state:'active',percent:25,width:25});
   assert.equal(targetProgress(100,'invalid').state,'unset');
+});
+
+test('target achievement uses the provided historical amount and only falls back for an older API',()=>{
+  const current={summary:{orderAmount:'3665287.00'},target:{amount:'2250002.00'}};
+  assert.equal(dashboardTargetAchievedAmount(current),'3665287.00');
+  const historical={...current,target:{...current.target,achievedAmount:'2054226.16',performanceBasis:'legacy-monthly'}};
+  assert.equal(dashboardTargetAchievedAmount(historical),'2054226.16');
+  assert.equal(targetProgress(dashboardTargetAchievedAmount(historical),historical.target.amount).percent.toFixed(1),'91.3');
+  for(const value of [0,'0.00',null,undefined,'invalid']){
+    const provided={...current,target:{...current.target,achievedAmount:value}};
+    assert.equal(dashboardTargetAchievedAmount(provided),value);
+  }
+});
+
+test('unknown or invalid target achievement is unavailable instead of a false zero percent',()=>{
+  for(const amount of [null,undefined,'',' ',false,[],{},NaN,Infinity,'invalid','1e3'])
+    assert.deepEqual(targetProgress(amount,'100.00'),{state:'unavailable',percent:null,width:0});
+  assert.deepEqual(targetProgress(0,'100.00'),{state:'active',percent:0,width:0});
+  assert.deepEqual(targetProgress('0.00','100.00'),{state:'active',percent:0,width:0});
+  assert.equal(targetProgress(null,'100.00',false).state,'filtered');
+  assert.equal(targetProgress(null,'0.00').state,'zero');
 });
 
 test('money formatting preserves unknown data and signed refunds',()=>{

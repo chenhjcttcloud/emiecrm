@@ -44,11 +44,32 @@ class JushuitanDocumentServiceTest {
         {"orders":[{"id":"crm-1","type":"销售订单","status":"草稿","taxDeclaration":true}]}
         """);
     when(db.state(anyBoolean())).thenReturn(state);
-    assertTrue(assertThrows(ApiException.class, () -> service.linkSale("crm-1", mapper.createObjectNode(), actor))
+    assertEquals(404, assertThrows(ApiException.class, () -> service.get("crm-1", actor)).status());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.linkSale("crm-1", mapper.createObjectNode(), actor)).status());
+    var overseas = new Actor(actor.name(), actor.role(), actor.permissions(), true);
+    assertTrue(assertThrows(ApiException.class, () -> service.linkSale("crm-1", mapper.createObjectNode(), overseas))
         .getMessage().contains("国内不能"));
-    assertTrue(assertThrows(ApiException.class, () -> service.linkPurchase("crm-1", mapper.createObjectNode(), actor))
+    assertTrue(assertThrows(ApiException.class, () -> service.linkPurchase("crm-1", mapper.createObjectNode(), overseas))
         .getMessage().contains("国内不能"));
     verifyNoInteractions(client);
+  }
+
+  @Test void completedHistoryCannotLinkOrUnlinkSalesOrPurchaseDocuments() throws Exception {
+    var state = json("""
+        {"orders":[{"id":"crm-1","type":"销售订单","status":"已批准",
+          "legacySource":{"system":"legacy-feishu-crm","workflowCompleted":true}}]}
+        """);
+    when(db.state(anyBoolean())).thenReturn(state);
+    for (boolean remove : List.of(false, true)) {
+      var body = mapper.createObjectNode().put("remove", remove).put("shopId", "7").put("oId", "12").put("poId", "31");
+      assertTrue(assertThrows(ApiException.class, () -> service.linkSale("crm-1", body, actor))
+          .getMessage().contains("流程已完成"));
+      assertTrue(assertThrows(ApiException.class, () -> service.linkPurchase("crm-1", body, actor))
+          .getMessage().contains("流程已完成"));
+    }
+    verifyNoInteractions(client, transactions);
+    verify(db, never()).jdbc();
+    verify(db, never()).audit(anyString(), anyString(), any());
   }
 
   @Test void queriesKnownSplitOrdersAndKeepsIndividualPermissionFailures() throws Exception {

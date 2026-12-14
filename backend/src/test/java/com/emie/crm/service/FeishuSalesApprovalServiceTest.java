@@ -32,6 +32,8 @@ class FeishuSalesApprovalServiceTest {
   private final JdbcTemplate jdbc = mock(JdbcTemplate.class);
   private final Actor reader = new Actor("reader", "查看人", Set.of("business.read"));
   private final Actor writer = new Actor("sales", "销售", Set.of("business.read", "business.write"));
+  private final Actor overseasReader = new Actor(reader.name(), reader.role(), reader.permissions(), true);
+  private final Actor overseasWriter = new Actor(writer.name(), writer.role(), writer.permissions(), true);
   private FeishuSalesApprovalService service;
   private ObjectNode record;
   private ObjectNode state;
@@ -65,14 +67,64 @@ class FeishuSalesApprovalServiceTest {
     assertEquals(2, state.path("revision").asInt());
     verify(db).state(state);
   }
+
+  @Test void forgedNewTaxOrderIsRejectedBeforeFeishuOrWarehouseRequests() {
+    record = null;
+    var proposed = state.deepCopy();
+    ((ObjectNode) proposed.at("/orders/0")).put("taxDeclaration", true);
+    state.withArray("orders").removeAll();
+    var body = mapper.createObjectNode();
+    body.set("data", proposed);
+    assertEquals(403, assertThrows(ApiException.class, () -> service.createAndSubmit("o1", body, writer)).status());
+    verifyNoInteractions(client, business, executor, jdbc);
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false, true})
+  void taxOrderOrFrozenTaxSnapshotHidesApprovalAndBlocksReplayAndRecovery(boolean snapshotOnly) throws Exception {
+    var body = mapper.createObjectNode();
+    body.set("data", state.deepCopy()); // A forged replay omits the tax marker.
+    if (snapshotOnly) record.set("orderSnapshot", FeishuApprovalFixtures.order().put("taxDeclaration", true));
+    else ((ObjectNode) state.at("/orders/0")).put("taxDeclaration", true);
+    state.withArray("orders").add(FeishuApprovalFixtures.order().put("id", "ordinary"));
+    var ordinary = mapper.createObjectNode().put("orderId", "ordinary").put("status", "PENDING");
+    when(db.rows("SELECT payload FROM feishu_order_approvals ORDER BY order_id"))
+        .thenReturn(List.of(Map.of("payload", record.toString()), Map.of("payload", ordinary.toString())));
+    assertEquals(List.of("ordinary"), service.list(reader).stream().map(row -> row.path("orderId").asText()).toList());
+    assertEquals(2, service.list(overseasReader).size());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.flow("o1", reader)).status());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.sync("o1", reader)).status());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.createAndSubmit("o1", body, writer)).status());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.submit("o1", mapper.createObjectNode(), writer)).status());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.cancel("o1", writer)).status());
+    record.put("status", "UNKNOWN").remove("instanceCode");
+    var retry = mapper.createObjectNode().put("retryOriginal", true).put("originalVersion", "uuid");
+    assertEquals(404, assertThrows(ApiException.class, () -> service.submit("o1", retry, writer)).status());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.cancel("o1", writer)).status());
+    verifyNoInteractions(client, business, executor, jdbc);
+  }
+
+  @Test void schedulerCanStillApplyApprovedTaxOrdersAndQueueTheirTransfer() {
+    var transfer = mock(OverseasTaxTransferService.class);
+    service = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, null, transfer);
+    var order = (ObjectNode) state.at("/orders/0");
+    order.put("taxDeclaration", true);
+    record.set("orderSnapshot", order.deepCopy());
+    when(db.rows(startsWith("SELECT payload FROM feishu_order_approvals\nWHERE status IN"), anyLong()))
+        .thenReturn(List.of(Map.of("payload", record.toString())));
+    when(client.instance("instance")).thenReturn(instance("APPROVED"));
+    service.poll();
+    assertEquals("已批准", order.path("status").asText());
+    verify(transfer).enqueueApproved(eq(state), eq(order), any());
+  }
+
   @Test void legacyTransferredTaxOrderCannotCreateOrReuseDomesticFeishuApproval() {
     ((ObjectNode) state.path("orders").get(0)).put("taxDeclaration", true);
     when(db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", "o1"))
         .thenReturn(List.of(Map.of("order_id", "o1")));
     var body = mapper.createObjectNode(); body.set("data", state.deepCopy());
-    assertTrue(assertThrows(ApiException.class, () -> service.createAndSubmit("o1", body, writer))
+    assertTrue(assertThrows(ApiException.class, () -> service.createAndSubmit("o1", body, overseasWriter))
         .getMessage().contains("已转交海外"));
-    assertTrue(assertThrows(ApiException.class, () -> service.submit("o1", mapper.createObjectNode(), writer))
+    assertTrue(assertThrows(ApiException.class, () -> service.submit("o1", mapper.createObjectNode(), overseasWriter))
         .getMessage().contains("已转交海外"));
     verify(client, never()).create(anyString(), anyString(), anyString(), any());
     verify(db, never()).state(any(JsonNode.class));
@@ -84,11 +136,11 @@ class FeishuSalesApprovalServiceTest {
     service = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, null, transfer);
     ((ObjectNode) state.path("orders").get(0)).put("taxDeclaration", true);
     when(client.definition("template")).thenReturn(FeishuApprovalFixtures.definition());
-    when(business.saveForFeishuApproval(any(), eq(writer), eq("o1"))).thenAnswer(call -> {
+    when(business.saveForFeishuApproval(any(), eq(overseasWriter), eq("o1"))).thenAnswer(call -> {
       state = ((JsonNode) call.getArgument(0)).path("data").deepCopy(); return state;
     });
     var input = mapper.createObjectNode(); input.set("data", state.deepCopy());
-    assertEquals("QUEUED", service.createAndSubmit("o1", input, writer).path("approval").path("status").asText());
+    assertEquals("QUEUED", service.createAndSubmit("o1", input, overseasWriter).path("approval").path("status").asText());
     assertEquals("sales", record.path("submittedBy").asText());
     assertEquals("ou_actor", record.path("openId").asText());
     assertTrue(record.path("orderSnapshot").path("taxDeclaration").asBoolean());
@@ -116,7 +168,7 @@ class FeishuSalesApprovalServiceTest {
     fields.addObject().put("name", "收货地址").put("type", "textarea").put("id", "recipientAddress").put("required", true);
     when(client.definition("template")).thenReturn(definition);
     when(client.create(eq("template"), eq("ou_actor"), anyString(), any())).thenReturn("instance");
-    when(business.saveForFeishuApproval(any(), eq(writer), eq("o1"))).thenAnswer(call -> {
+    when(business.saveForFeishuApproval(any(), eq(overseasWriter), eq("o1"))).thenAnswer(call -> {
       state = ((JsonNode) call.getArgument(0)).path("data").deepCopy(); return state;
     });
     var details = mapper.createObjectNode().put("recipientName", " 新收货人 ").put("recipientPhone", " 13800138000 ")
@@ -132,8 +184,8 @@ class FeishuSalesApprovalServiceTest {
     }).when(transfer).validateSubmission(any(), any(), eq("sales"));
     var body = mapper.createObjectNode(); body.set("data", state.deepCopy()); body.set("approval", details.deepCopy());
     var original = body.deepCopy();
-    if (savedDraft) assertEquals("PENDING", service.submit("o1", details, writer).path("status").asText());
-    else assertEquals("QUEUED", service.createAndSubmit("o1", body, writer).at("/approval/status").asText());
+    if (savedDraft) assertEquals("PENDING", service.submit("o1", details, overseasWriter).path("status").asText());
+    else assertEquals("QUEUED", service.createAndSubmit("o1", body, overseasWriter).at("/approval/status").asText());
     var order = state.path("orders").get(0);
     assertEquals("13800138000", order.at("/approvalDraft/recipientPhone").asText());
     assertEquals("新收货地址", order.at("/approvalDraft/recipientAddress").asText());
@@ -148,8 +200,8 @@ class FeishuSalesApprovalServiceTest {
     var sequence = inOrder(transfer, db);
     sequence.verify(transfer).validateSubmission(eq(state), eq(order), eq("sales"));
     sequence.verify(db).state(state);
-    if (savedDraft) assertEquals("PENDING", service.submit("o1", details, writer).path("status").asText());
-    else assertEquals("QUEUED", service.createAndSubmit("o1", original, writer).at("/approval/status").asText());
+    if (savedDraft) assertEquals("PENDING", service.submit("o1", details, overseasWriter).path("status").asText());
+    else assertEquals("QUEUED", service.createAndSubmit("o1", original, overseasWriter).at("/approval/status").asText());
     verify(transfer, times(1)).validateSubmission(any(), any(), anyString());
     verify(transfer, never()).enqueueApproved(any(), any(), any());
     verify(client, times(savedDraft ? 1 : 0)).create(anyString(), anyString(), anyString(), any());
@@ -162,8 +214,8 @@ class FeishuSalesApprovalServiceTest {
     when(db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", "o1"))
         .thenReturn(List.of(Map.of("order_id", "o1")));
     var body = mapper.createObjectNode(); body.set("data", state.deepCopy());
-    assertEquals("APPROVED", service.createAndSubmit("o1", body, writer).at("/approval/status").asText());
-    assertEquals("APPROVED", service.submit("o1", mapper.createObjectNode(), writer).path("status").asText());
+    assertEquals("APPROVED", service.createAndSubmit("o1", body, overseasWriter).at("/approval/status").asText());
+    assertEquals("APPROVED", service.submit("o1", mapper.createObjectNode(), overseasWriter).path("status").asText());
     verifyNoInteractions(business, executor, jdbc);
     verify(client, never()).create(anyString(), anyString(), anyString(), any());
     verify(client, never()).definition(anyString());
@@ -175,9 +227,9 @@ class FeishuSalesApprovalServiceTest {
     var order = (ObjectNode) state.path("orders").get(0); order.put("taxDeclaration", true);
     record.put("submittedBy", "sales"); record.set("orderSnapshot", order.deepCopy());
     when(client.instance("instance")).thenReturn(instance("APPROVED"));
-    assertEquals("APPROVED", service.sync("o1", reader).path("status").asText());
+    assertEquals("APPROVED", service.sync("o1", overseasReader).path("status").asText());
     assertEquals("已批准", order.path("status").asText()); assertEquals(0, order.path("paid").asInt());
-    assertEquals("APPROVED", service.sync("o1", reader).path("status").asText());
+    assertEquals("APPROVED", service.sync("o1", overseasReader).path("status").asText());
     var sequence = inOrder(jdbc, transfer);
     sequence.verify(jdbc).update(startsWith("INSERT INTO feishu_order_approvals"), eq("o1"), eq("APPROVED"), eq("instance"), anyString());
     sequence.verify(transfer).enqueueApproved(eq(state), eq(order), argThat(approval -> "sales".equals(approval.path("submittedBy").asText())
@@ -194,7 +246,7 @@ class FeishuSalesApprovalServiceTest {
     service = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, null, transfer);
     ((ObjectNode) state.path("orders").get(0)).put("taxDeclaration", true);
     when(client.instance("instance")).thenReturn(instance(result));
-    assertEquals(result, service.sync("o1", reader).path("status").asText());
+    assertEquals(result, service.sync("o1", overseasReader).path("status").asText());
     assertEquals(result.equals("PENDING") ? "审批中" : "草稿", state.at("/orders/0/status").asText());
     verifyNoInteractions(transfer);
     verify(jdbc, never()).update(startsWith("INSERT INTO jst_credit_pushes"), any(Object[].class));

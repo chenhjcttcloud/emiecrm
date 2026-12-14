@@ -1,4 +1,16 @@
 CREATE TABLE IF NOT EXISTS state(id TINYINT PRIMARY KEY,payload LONGTEXT NULL) ENGINE=InnoDB;
+-- Store the exact JSON_UNQUOTE result once per write, including direct SQL imports.
+-- LONGTEXT preserves unusual legacy revisions without truncation or numeric coercion.
+SET @state_has_revision_value = EXISTS(
+  SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE()
+    AND table_name='state' AND column_name='revision_value'
+);
+SET @state_revision_migration = IF(@state_has_revision_value, 'DO 0',
+  'ALTER TABLE state ADD COLUMN revision_value LONGTEXT GENERATED ALWAYS AS (CASE WHEN JSON_VALID(payload) THEN JSON_UNQUOTE(JSON_EXTRACT(payload,''$.revision'')) ELSE NULL END) STORED'
+);
+PREPARE state_revision_migration_stmt FROM @state_revision_migration;
+EXECUTE state_revision_migration_stmt;
+DEALLOCATE PREPARE state_revision_migration_stmt;
 CREATE TABLE IF NOT EXISTS jst_shipments(order_id VARCHAR(191) PRIMARY KEY,payload LONGTEXT NOT NULL,updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,INDEX jst_updated(updated_at)) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS jst_credit_pushes(order_id VARCHAR(191) PRIMARY KEY,payload LONGTEXT NOT NULL,updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),INDEX jst_credit_push_updated(updated_at)) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS jst_document_sales(
@@ -106,4 +118,54 @@ CREATE TABLE IF NOT EXISTS overseas_tax_transfers(
   payload LONGTEXT NOT NULL,
   updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   KEY overseas_tax_transfer_poll(status,updated_at)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS legacy_history_batches(
+  source_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  input_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  payload LONGTEXT NOT NULL,
+  created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS legacy_history_records(
+  id VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  base_token VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  table_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  record_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  table_name VARCHAR(200) NOT NULL,
+  payload LONGTEXT NOT NULL,
+  UNIQUE KEY legacy_history_source(base_token,table_id,record_id),
+  INDEX legacy_history_table(base_token,table_id)
+) ENGINE=InnoDB;
+-- Closed-month goal cards select one archived table in record order.
+SET @legacy_history_has_target_lookup = EXISTS(
+  SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE()
+    AND table_name='legacy_history_records' AND index_name='legacy_history_target_lookup'
+);
+SET @legacy_history_target_lookup_migration = IF(@legacy_history_has_target_lookup, 'DO 0',
+  'ALTER TABLE legacy_history_records ADD INDEX legacy_history_target_lookup(table_name,record_id)'
+);
+PREPARE legacy_history_target_lookup_stmt FROM @legacy_history_target_lookup_migration;
+EXECUTE legacy_history_target_lookup_stmt;
+DEALLOCATE PREPARE legacy_history_target_lookup_stmt;
+CREATE TABLE IF NOT EXISTS legacy_history_receipts(
+  id VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  base_token VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  table_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  record_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  payload LONGTEXT NOT NULL,
+  UNIQUE KEY legacy_history_receipt_source(base_token,table_id,record_id)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS legacy_history_order_policy(
+  order_id VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  payload LONGTEXT NOT NULL,
+  updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS order_revisions(
+  id VARCHAR(64) PRIMARY KEY,
+  order_id VARCHAR(191) NOT NULL,
+  revision_no INT NOT NULL,
+  status VARCHAR(16) NOT NULL,
+  payload LONGTEXT NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY order_revision_number(order_id,revision_no)
 ) ENGINE=InnoDB;

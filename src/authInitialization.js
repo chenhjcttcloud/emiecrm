@@ -1,6 +1,8 @@
+import {appApiUrl} from './authApi.js';
+
 export function feishuLoginUrl(redirectUri, currentOrigin){
  const origin=new URL(redirectUri,currentOrigin).origin;
- return new URL('/api/auth/feishu/start',origin).href;
+ return new URL(appApiUrl('/api/auth/feishu/start'),origin).href;
 }
 
 export async function loadAuthentication({api,storage,isCurrent=()=>true,skipUserLookup=false}){

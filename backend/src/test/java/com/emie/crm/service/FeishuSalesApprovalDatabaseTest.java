@@ -135,7 +135,7 @@ class FeishuSalesApprovalDatabaseTest {
     shipment.set("snapshot", snapshot); shipment.set("request", request);
     jdbc.update("INSERT INTO jst_shipments(order_id,payload) VALUES(?,?)", number, db.encode(shipment));
     String frozenRequest = db.parse(jdbc.queryForObject("SELECT payload FROM jst_shipments WHERE order_id=?", String.class, number)).path("request").toString();
-    var backup = (ObjectNode) mapper.valueToTree(business.backup());
+    var backup = (ObjectNode) mapper.valueToTree(business.backup(writer));
     new TransactionTemplate(manager).executeWithoutResult(tx -> business.restore(backup, writer));
     var restored = db.parse(jdbc.queryForObject("SELECT payload FROM jst_shipments WHERE order_id=?", String.class, number));
     assertEquals(soId, restored.path("soId").asText());
@@ -200,7 +200,7 @@ class FeishuSalesApprovalDatabaseTest {
     service.sync("o1",writer);
     assertEquals(so,creditTask().path("soId").asText());
     assertEquals(so,service.list(writer).getFirst().path("creditPush").path("soId").asText());
-    var backup=(ObjectNode)mapper.valueToTree(business.backup());
+    var backup=(ObjectNode)mapper.valueToTree(business.backup(writer));
     backup.putArray("jstCreditPushes");
     assertThrows(ApiException.class,()->new TransactionTemplate(manager).executeWithoutResult(tx->business.restore(backup,writer)));
     assertEquals(so,creditTask().path("soId").asText());
@@ -258,6 +258,117 @@ class FeishuSalesApprovalDatabaseTest {
     assertEquals("PENDING", record().path("status").asText());
     assertEquals(originalTask, creditTask());
     verify(client, times(2)).create(any(), any(), any(), any());
+  }
+
+  @Test void canceledRejectedCreditOrderCanReviseAndResubmitWithOneReservedErpIdentityAndTheSameCrmNumber() throws Exception {
+    jdbc.update("INSERT INTO roles(name,description,permissions) VALUES('销售','','[\"business.read\",\"business.write\"]')");
+    jdbc.update("INSERT INTO users(name,salt,password,role) VALUES('sales','fixture-salt','fixture-password','销售')");
+    var catalog = (ObjectNode) db.state(false);
+    ((ObjectNode) catalog.path("products").get(0)).put("jstEnvironment", "sandbox");
+    catalog.withArray("customers").addObject().put("id", "c2").put("name", "隔离修订客户").put("balance", 0);
+    db.state(catalog);
+    var directory = mock(JushuitanService.class);
+    when(directory.warehouses()).thenReturn(mapper.readTree("[{\"id\":5,\"name\":\"可信发货仓\"}]"));
+    service = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, directory);
+    when(client.create(eq("fixture-template"), eq("ou_sales"), anyString(), any(ArrayNode.class)))
+        .thenReturn("fixture-instance", "fixture-revision-instance");
+    String number = new OrderNumberService(db, manager).reserve("rejected-revision-native-fixture", writer)
+        .path("orderNumber").asText();
+    var input = request();
+    order(input.path("data")).put("id", number).putObject("approvalDraft")
+        .put("creditFulfillment", true).put("shopId", "15").put("shopName", "隔离店铺")
+        .put("warehouseId", "5").put("warehouseName", "可信发货仓").put("logisticsMode", "WAREHOUSE")
+        .put("recipientName", "隔离收件人").put("recipientPhone", "00000000000")
+        .put("recipientProvince", "广东省").put("recipientCity", "深圳市").put("recipientDistrict", "龙岗区")
+        .put("recipientAddress", "隔离测试路10号");
+    input.withObject("approval").put("warehouseId", "5").put("warehouseName", "可信发货仓");
+    service.createAndSubmit(number, input, writer);
+    runWorkers();
+    var originalApproval = (ObjectNode) db.parse(jdbc.queryForObject(
+        "SELECT payload FROM feishu_order_approvals WHERE order_id=?", String.class, number));
+    String originalUuid = originalApproval.path("uuid").asText();
+    when(client.instance("fixture-instance")).thenReturn(instance(originalApproval, "REJECTED"));
+    var rejected = service.sync(number, writer);
+    assertEquals("草稿", currentOrder().path("status").asText());
+    var originalOrder = currentOrder().deepCopy();
+    var originalTask = (ObjectNode) db.parse(jdbc.queryForObject(
+        "SELECT payload FROM jst_credit_pushes WHERE order_id=?", String.class, number));
+    originalTask.put("status", "ACCEPTED").put("oId", 123).put("attempted", true);
+    originalTask.remove(List.of("attemptId", "leaseUntil"));
+    jdbc.update("UPDATE jst_credit_pushes SET payload=? WHERE order_id=?", db.encode(originalTask), number);
+    var shipment = mapper.createObjectNode().put("orderId", number).put("soId", originalTask.path("soId").asText())
+        .put("oId", 123).put("environment", "sandbox").put("creditFulfillment", true)
+        .put("accountingMode", "ON_ACCOUNT_TENDER").put("status", "CANCELLED").put("nativeStatus", "Cancelled")
+        .put("upstreamAttempted", true).put("busy", false);
+    shipment.set("snapshot", originalTask.path("orderSnapshot").deepCopy());
+    shipment.set("request", JushuitanOrderMapper.buildSubmittedCredit(mapper, originalTask.path("orderSnapshot"),
+        db.state(false).path("products"), originalTask.path("input"), originalTask.path("soId").asText(), true));
+    shipment.putArray("shipments"); shipment.putObject("lastExternalObservation").putArray("outbounds");
+    jdbc.update("INSERT INTO jst_shipments(order_id,payload) VALUES(?,?)", number, db.encode(shipment));
+    shipment = (ObjectNode) db.parse(jdbc.queryForObject("SELECT payload FROM jst_shipments WHERE order_id=?", String.class, number));
+
+    var revisions = new OrderRevisionService(db, business, directory, manager);
+    var opened = revisions.reopen(number, mapper.createObjectNode().put("revision", db.state(false).path("revision").asLong()), writer);
+    String reservedSo = opened.path("revision").path("newSoId").asText();
+    assertTrue(reservedSo.matches("CRM-[a-f0-9]{32}"));
+    assertNotEquals(originalTask.path("soId").asText(), reservedSo);
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM jst_credit_pushes", Integer.class));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM jst_shipments", Integer.class));
+    var edited = stateBody();
+    var draft = order(edited.path("data"));
+    draft.put("customerId", "c2").put("customer", "隔离修订客户").put("total", new java.math.BigDecimal("30.75"));
+    ((ObjectNode) draft.path("items").get(0)).put("qty", 3).put("price", new java.math.BigDecimal("10.25"));
+    draft.withObject("approvalDraft").put("recipientAddress", "隔离修订路20号");
+    new TransactionTemplate(manager).executeWithoutResult(tx -> business.save(edited, writer));
+    assertEquals(number, currentOrder().path("id").asText());
+    assertEquals(number, OrderNumbers.display(currentOrder()));
+    assertEquals(originalOrder.path("orderNumber"), currentOrder().path("orderNumber"));
+    assertEquals("隔离修订客户", currentOrder().path("customer").asText());
+
+    var resubmission = stateBody();
+    order(resubmission.path("data")).put("status", "审批中").put("approvalRequestId", "fixture-revision-request");
+    resubmission.putObject("approval").put("retryVersion", rejected.path("retryVersion").asText())
+        .put("warehouseId", "5").put("warehouseName", "可信发货仓");
+    var response = service.createAndSubmit(number, resubmission, writer);
+    assertEquals("QUEUED", response.path("approval").path("status").asText());
+    var approval = db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_approvals WHERE order_id=?", String.class, number));
+    assertFalse(approval.path("uuid").asText().isBlank());
+    assertNotEquals(originalUuid, approval.path("uuid").asText());
+    assertEquals(1, approval.path("history").size());
+    assertEquals("fixture-instance", approval.path("history").get(0).path("instanceCode").asText());
+    assertEquals("REJECTED", approval.path("history").get(0).path("status").asText());
+    var task = db.parse(jdbc.queryForObject("SELECT payload FROM jst_credit_pushes WHERE order_id=?", String.class, number));
+    assertEquals(reservedSo, task.path("soId").asText());
+    assertEquals(number, task.path("orderId").asText());
+    assertEquals(number, task.path("orderSnapshot").path("id").asText());
+    assertEquals("c2", task.path("orderSnapshot").path("customerId").asText());
+    assertEquals(3, task.path("orderSnapshot").path("items").get(0).path("qty").asInt());
+    assertEquals(new java.math.BigDecimal("30.75"), task.path("orderSnapshot").path("total").decimalValue());
+    assertEquals("隔离修订路20号", task.path("orderSnapshot").path("approvalDraft").path("recipientAddress").asText());
+    var revision = db.parse(jdbc.queryForObject("SELECT payload FROM order_revisions WHERE order_id=?", String.class, number));
+    assertEquals("SUBMITTED", revision.path("status").asText());
+    assertEquals(reservedSo, revision.path("newSoId").asText());
+    assertEquals(originalTask, revision.path("oldTask"));
+    assertEquals(shipment, revision.path("oldShipment"));
+    assertEquals(originalUuid, revision.path("oldApproval").path("uuid").asText());
+    assertEquals(1, workers.size());
+
+    service.createAndSubmit(number, resubmission.deepCopy(), writer);
+    assertEquals(1, workers.size());
+    assertEquals(task, db.parse(jdbc.queryForObject("SELECT payload FROM jst_credit_pushes WHERE order_id=?", String.class, number)));
+    runWorkers();
+    service.createAndSubmit(number, resubmission.deepCopy(), writer);
+    assertTrue(workers.isEmpty());
+    verify(client, times(2)).create(eq("fixture-template"), eq("ou_sales"), anyString(), any(ArrayNode.class));
+    verify(directory, times(1)).verifyCancelledCreditRevision(shipment);
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_order_approvals", Integer.class));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM jst_credit_pushes", Integer.class));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM order_revisions", Integer.class));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM jst_shipments", Integer.class));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM receipts", Integer.class));
+    assertEquals(0, currentOrder().path("paid").asInt());
+    assertEquals(number, currentOrder().path("id").asText());
+    assertEquals(number, OrderNumbers.display(currentOrder()));
   }
 
   @Test void approvalResultRollbackCannotEraseAnAlreadyCommittedSubmissionTask() throws Exception {
@@ -421,7 +532,7 @@ class FeishuSalesApprovalDatabaseTest {
     assertEquals(originalUuid, record().path("uuid"));
     verify(directory, times(2)).warehouses();
     verify(client, times(1)).create(any(), any(), any(), any());
-    var backup = mapper.valueToTree(business.backup());
+    var backup = mapper.valueToTree(business.backup(writer));
     new TransactionTemplate(manager).executeWithoutResult(tx -> business.restore(backup, writer));
     order(backup.path("state")).withObject("approvalDraft").put("warehouseId", "6");
     assertThrows(ApiException.class, () -> new TransactionTemplate(manager).executeWithoutResult(tx -> business.restore(backup, writer)));
@@ -545,7 +656,7 @@ class FeishuSalesApprovalDatabaseTest {
           .executeWithoutResult(tx -> business.save(manual, writer))).getMessage().contains("飞书"));
       assertEquals(before, db.state(false));
     }
-    ObjectNode backup = mapper.valueToTree(business.backup());
+    ObjectNode backup = mapper.valueToTree(business.backup(writer));
     order(backup.path("state")).put("status", "已批准");
     assertTrue(assertThrows(ApiException.class, () -> new TransactionTemplate(manager)
         .executeWithoutResult(tx -> business.restore(backup, writer))).getMessage().contains("飞书"));
@@ -562,7 +673,7 @@ class FeishuSalesApprovalDatabaseTest {
     assertEquals("补充备注", currentOrder().path("note").asText());
     var core = stateBody(); order(core.path("data")).put("owner", "另一个人");
     assertThrows(ApiException.class, () -> business.save(core, writer));
-    var backup = mapper.valueToTree(business.backup());
+    var backup = mapper.valueToTree(business.backup(writer));
     ((ObjectNode) backup).remove("feishuApprovals");
     assertThrows(ApiException.class, () -> new TransactionTemplate(manager).executeWithoutResult(tx -> business.restore(backup, writer)));
     assertEquals("PENDING", record().path("status").asText());
@@ -626,7 +737,7 @@ class FeishuSalesApprovalDatabaseTest {
 
   @Test void queuedCancellationAndSoftDeletionKeepHistoryAndPreventTheWorkerFromSending() throws Exception {
     service.createAndSubmit("o1", request(), writer);
-    var staleBackup = mapper.valueToTree(business.backup());
+    var staleBackup = mapper.valueToTree(business.backup(writer));
     assertEquals("已取消", service.cancel("o1", writer).path("state").path("orders").get(0).path("status").asText());
     runWorkers(); verify(client, never()).create(any(), any(), any(), any());
     var deleted = new TransactionTemplate(manager).execute(tx -> business.deleteOrder("o1", writer));
@@ -825,7 +936,7 @@ class FeishuSalesApprovalDatabaseTest {
     assertEquals("snapshot", receipt.path("itemsSource").asText());
     assertEquals("隔离商品", receipt.path("items").get(0).path("name").asText());
     var state = (ObjectNode) db.state(false); ((ObjectNode) state.path("products").get(0)).put("name", "同步后的新商品名"); db.state(state);
-    assertEquals("隔离商品", business.receipts().get(0).path("items").get(0).path("name").asText());
+    assertEquals("隔离商品", business.receipts(writer).get(0).path("items").get(0).path("name").asText());
   }
 
   private ObjectNode request() throws Exception {

@@ -23,7 +23,8 @@ class JushuitanExternalChangeDatabaseTest {
  @BeforeEach void setup()throws Exception{
   var source=new DriverManagerDataSource("jdbc:mysql://emiecrm-external-fixture:3306/emiecrm_external_diff_test?allowPublicKeyRetrieval=true&useSSL=false&characterEncoding=UTF-8","root","fixture-only");
   jdbc=new JdbcTemplate(source);manager=new DataSourceTransactionManager(source);
-  for(String table:List.of("state","receipts","audit","audit_archives","jst_shipments","jst_credit_pushes","payment_methods","feishu_order_approvals","feishu_receipt_approvals"))jdbc.execute("DROP TABLE IF EXISTS "+table);
+  assertEquals("emiecrm_external_diff_test",jdbc.queryForObject("SELECT DATABASE()",String.class));
+  for(String table:List.of("state","receipts","audit","audit_archives","jst_shipments","jst_credit_pushes","payment_methods","feishu_order_approvals","feishu_receipt_approvals","legacy_history_order_policy","overseas_tax_transfers","order_revisions"))jdbc.execute("DROP TABLE IF EXISTS "+table);
   jdbc.execute("CREATE TABLE state(id INT PRIMARY KEY,payload LONGTEXT)");
   jdbc.execute("CREATE TABLE receipts(seq BIGINT AUTO_INCREMENT PRIMARY KEY,id VARCHAR(191) UNIQUE,payload LONGTEXT)");
   jdbc.execute("CREATE TABLE audit(seq BIGINT AUTO_INCREMENT PRIMARY KEY,id VARCHAR(191) UNIQUE,payload LONGTEXT)");
@@ -33,12 +34,15 @@ class JushuitanExternalChangeDatabaseTest {
   // BusinessService.save checks both approval locks even when this fixture has no approval history.
   jdbc.execute("CREATE TABLE feishu_order_approvals(order_id VARCHAR(191) PRIMARY KEY,status VARCHAR(16) NOT NULL,payload LONGTEXT NOT NULL)");
   jdbc.execute("CREATE TABLE feishu_receipt_approvals(id VARCHAR(64) PRIMARY KEY,status VARCHAR(16) NOT NULL,payload LONGTEXT NOT NULL)");
+  jdbc.execute("CREATE TABLE order_revisions(id VARCHAR(64) PRIMARY KEY,order_id VARCHAR(191) NOT NULL,status VARCHAR(16) NOT NULL,payload LONGTEXT NOT NULL)");
   jdbc.execute("CREATE TABLE audit_archives(id VARCHAR(64) PRIMARY KEY,quarter VARCHAR(7),record_count INT,raw_bytes INT,compressed_bytes INT,sha256 CHAR(64),content LONGBLOB,created_at VARCHAR(32))");
+  jdbc.execute("CREATE TABLE legacy_history_order_policy(order_id VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,payload LONGTEXT NOT NULL,updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3))");
+  jdbc.execute("CREATE TABLE overseas_tax_transfers(order_id VARCHAR(191) PRIMARY KEY,status VARCHAR(32) NOT NULL,payload LONGTEXT NOT NULL,updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),KEY overseas_tax_transfer_poll(status,updated_at))");
   db=new CrmRepository(jdbc,m){@Override public void audit(String user,String action){if(failAudit&&action.startsWith("确认聚水潭外部变更"))throw new IllegalStateException("simulated audit persistence failure");super.audit(user,action);}};
   original=(ObjectNode)m.readTree("""
    {"customers":[{"id":"c1","name":"隔离测试"}],"products":[{"id":"p1","source":"jushuitan","jstEnvironment":"sandbox","jstSku":"A","enabled":true}],"orders":[{"id":"o1","customerId":"c1","customer":"隔离测试","status":"已批准","type":"销售订单","total":20,"paid":20,"items":[{"product":"p1","qty":2,"price":10}]}]}
    """);
-  jdbc.update("INSERT INTO state VALUES(1,?)",db.encode(original));jdbc.update("INSERT INTO payment_methods VALUES('bank','银行转账','启用')");
+  jdbc.update("INSERT INTO state(id,payload) VALUES(1,?)",db.encode(original));jdbc.update("INSERT INTO payment_methods VALUES('bank','银行转账','启用')");
   var request=(ObjectNode)m.readTree("""
    {"shop_id":1,"so_id":"CRM-fixture","wms_co_id":5,"pay_amount":20,"freight":0,"remark":"原备注","items":[{"sku_id":"A","qty":2,"price":10,"amount":20}]}
    """);

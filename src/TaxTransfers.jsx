@@ -1,12 +1,16 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {taxTransferView} from './taxTransferModel';
 import './taxTransfers.css';
+import {createBusinessStateSync} from './businessStateSync';
 
-export function useTaxTransfers(api, active, onStateUpdate) {
+export function useTaxTransfers(api, active, onStateUpdate, refreshData) {
   const [config, setConfig] = useState(null), [records, setRecords] = useState({});
   const [error, setError] = useState(''), [reload, setReload] = useState(0), [busy, setBusy] = useState({});
   const operations = useRef(new Set()), version = useRef(0), onState = useRef(onStateUpdate);
   onState.current = onStateUpdate;
+  const refreshState = useRef(refreshData), stateSync = useRef(null);
+  refreshState.current = refreshData;
+  if(!stateSync.current)stateSync.current=createBusinessStateSync(options=>refreshState.current(options));
   useEffect(() => {
     if (!active) return;
     let current = true, loading = false, timer;
@@ -22,6 +26,7 @@ export function useTaxTransfers(api, active, onStateUpdate) {
         const [settings, rows] = results.map(result => result.value);
         if (!Array.isArray(rows)) throw Error('海外退税订单同步状态格式无效');
         setConfig(settings); setRecords(Object.fromEntries(rows.map(row => [row.orderId, row]))); setError('');
+        if(stateSync.current.needsRefresh())await stateSync.current.refresh();
       } catch (failure) {
         if (current && requestedVersion === version.current) setError(failure.message || '读取海外退税订单同步状态失败');
       } finally { loading = false; if (current) timer = setTimeout(load, 10000); }
@@ -37,7 +42,10 @@ export function useTaxTransfers(api, active, onStateUpdate) {
       const transfer = result.transfer || result;
       if (transfer.orderId) setRecords(previous => ({...previous, [orderId]: transfer}));
       if (result.state) onState.current(result.state);
-      else if (action === 'retry') onState.current(await api('state'));
+      else if (action === 'retry') {
+        stateSync.current.markChanged();
+        await stateSync.current.refresh();
+      }
       return result;
     } finally {
       operations.current.delete(orderId); version.current++; setBusy(previous => ({...previous, [orderId]: false})); setReload(value => value + 1);

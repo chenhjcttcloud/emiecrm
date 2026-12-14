@@ -94,10 +94,10 @@ public class CustomerImportService {
       }
     }
     CustomerExternalLinks.validate(customers);
-    JsonNode saved = state;
+    JsonNode saved = TaxOrderAccess.visibleState(state, actor);
     if (created > 0 || linked > 0) {
       ObjectNode save = mapper.createObjectNode().put("revision", state.path("revision").asLong());
-      save.set("data", next);
+      save.set("data", TaxOrderAccess.visibleState(next, actor));
       saved = business.save(save, actor);
     }
     ObjectNode result = mapper.createObjectNode(); result.set("state", saved);

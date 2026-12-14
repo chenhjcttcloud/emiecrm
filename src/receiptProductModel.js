@@ -1,5 +1,6 @@
-import {moneyCents,orderTotal} from './orderMoney.js';
+import {moneyCents,orderTotal,unitPriceMoney} from './orderMoney.js';
 import {isTaxDeclarationOrder} from './taxTransferModel.js';
+import {isCompletedLegacyOrder} from './legacyHistoryModel.js';
 
 const moneyFormat=new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY'});
 export const receiptProductMoney=value=>value===null||value===undefined||value===''||!Number.isFinite(Number(value))?'—':moneyFormat.format(Number(value));
@@ -27,11 +28,11 @@ export function productSummary(items=[]){
 export function productDetailsText(items=[]){
  return (Array.isArray(items)?items:[]).map(item=>[
   item.name||item.product||'未命名产品',item.sku&&`SKU：${item.sku}`,item.model&&`规格：${item.model}`,
-  `数量：${item.qty??'—'}`,`单价：${receiptProductMoney(item.price)}`,`小计：${receiptProductMoney(orderTotal([item]))}`,
+  `数量：${item.qty??'—'}`,`单价：${unitPriceMoney(item.price)}`,`小计：${receiptProductMoney(orderTotal([item]))}`,
  ].filter(Boolean).join('；')).join('\n');
 }
 export function canReceiveOrder(order){
- if(isTaxDeclarationOrder(order)||!order?.customerId||order.status!=='已批准'||order.deletedAt!=null)return false;
+ if(isCompletedLegacyOrder(order)||isTaxDeclarationOrder(order)||!order?.customerId||order.status!=='已批准'||order.deletedAt!=null)return false;
  const total=moneyCents(order.total),paid=moneyCents(order.paid??0);
  return total!==null&&paid!==null&&paid<total;
 }

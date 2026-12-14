@@ -20,10 +20,17 @@ export function targetProgress(amount,target,applicable=true){
  if(!applicable)return{state:'filtered',percent:null,width:0};
  if(target===null||target===undefined||target==='')return{state:'unset',percent:null,width:0};
  const goal=Number(target),achieved=Number(amount);
- if(!Number.isFinite(goal)||goal<0||!Number.isFinite(achieved))return{state:'unset',percent:null,width:0};
+ if(!Number.isFinite(goal)||goal<0)return{state:'unset',percent:null,width:0};
  if(goal===0)return{state:'zero',percent:null,width:0};
+ if(amount===null||amount===undefined||amount===''||!['number','string'].includes(typeof amount)||
+    !/^-?\d+(?:\.\d+)?$/.test(String(amount))||!Number.isFinite(achieved))return{state:'unavailable',percent:null,width:0};
  const percent=Math.max(0,achieved/goal*100);
  return{state:'active',percent,width:Math.min(100,percent)};
+}
+
+export function dashboardTargetAchievedAmount(data){
+ const target=data?.target;
+ return target&&Object.hasOwn(target,'achievedAmount')?target.achievedAmount:data?.summary?.orderAmount;
 }
 
 export function validTargetAmount(value){

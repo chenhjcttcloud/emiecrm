@@ -58,6 +58,28 @@ class FeishuReceiptApprovalFormTest {
   private ObjectNode widget(String id) { return (ObjectNode) field(definition.path("form"), id); }
   private ObjectNode allocation(int index) { return (ObjectNode) batch.path("allocations").get(index); }
 
+  @Test void preservesSixDecimalProductPricesWithoutChangingReceiptAmounts() {
+    var items = allocation(0).putArray("items");
+    items.addObject().put("name", "商品甲").put("qty", 30).put("price", "42.8333");
+    items.addObject().put("name", "商品乙").put("qty", 1).put("price", "0.004999");
+    var original = batch.deepCopy();
+    var form = build();
+    String project = field(form, "project").path("value").asText();
+    assertTrue(project.contains("单价：42.8333 元 | 小计：1285.00 元"));
+    assertTrue(project.contains("单价：0.004999 元 | 小计：0.00 元"));
+    assertTrue(project.contains("商品合计：1285.00"));
+    assertEquals(300, field(form, "amount").path("value").asInt());
+    assertEquals(original, batch);
+    ((ObjectNode) items.get(0)).put("price", "42.8333001");
+    assertTrue(assertThrows(ApiException.class, this::build).getMessage().contains("商品单价"));
+  }
+
+  @Test void roundsTheProductSumAfterMultiplyingAllReceiptSnapshotLines() {
+    var items = allocation(0).putArray("items");
+    for (int i = 0; i < 2; i++) items.addObject().put("name", "商品" + i).put("qty", 1).put("price", "0.004999");
+    assertTrue(field(build(), "project").path("value").asText().contains("商品合计：0.01"));
+  }
+
   private void paymentDetails(String secondMethod) {
     var details = batch.putArray("paymentDetails");
     details.addObject().put("lineNo", 1).put("method", "银行转账").put("amount", 150).put("receiptDate", "2026-11-17");

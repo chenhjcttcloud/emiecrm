@@ -47,6 +47,11 @@ public class CrmRepository {
     return rows.isEmpty() ? NullNode.instance : parse((String) rows.getFirst().get("payload"));
   }
 
+  /** Serialize with business writes without transferring or parsing the unused JSON snapshot. */
+  public void lockState() {
+    jdbc.queryForList("SELECT id FROM state WHERE id=1 FOR UPDATE");
+  }
+
   public void state(JsonNode value) {
     jdbc.update("UPDATE state SET payload=? WHERE id=1", encode(value));
   }

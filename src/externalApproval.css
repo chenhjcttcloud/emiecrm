@@ -1,0 +1,9 @@
+.external-approval{margin-top:20px}
+.external-approval>.feishu-flow-heading>strong{font-size:12px;color:#4566a1}
+.external-approval-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:14px}
+.external-approval .field{display:grid;gap:8px;margin-top:16px}
+.external-approval .field textarea{width:100%;min-height:70px;box-sizing:border-box;resize:vertical;border:1px solid #dce4f0;border-radius:7px;padding:10px;font:inherit;color:inherit;background:white}
+.external-approval .feishu-node-heading{display:flex;justify-content:space-between;gap:12px}
+.external-approval>p{line-height:1.8;overflow-wrap:anywhere}
+.order-execution-costs{font-size:12px;color:#657b9c;display:flex;gap:10px 20px;flex-wrap:wrap;margin-top:12px}
+@media(max-width:560px){.external-approval-actions>button{max-width:100%;white-space:normal;text-align:left}}

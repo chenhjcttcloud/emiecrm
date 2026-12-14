@@ -2,13 +2,15 @@ import React, {useEffect, useRef, useState} from 'react';
 import recipientRegions from './chinaAdministrativeRegions.json';
 import RecipientRegionPicker from './RecipientRegionPicker';
 import {recipientRegionOptions,changeRegion} from './recipientRegionModel';
+import {isCompletedLegacyOrder} from './legacyHistoryModel';
 import {approvalInstanceUrl, approvalLabels, approvalStatus, approvalTime, canSubmitApproval,
   completedApproval, isApprovalOrder, isCreditSalesOrder, isLegacyApprovedSettlement, isSalesApprovalOrder, submissionProblem} from './feishuApprovalModel';
 import './feishuApproval.css';
+import {createBusinessStateSync} from './businessStateSync';
 
 const pollingDelay = rows => rows.some(row => ['QUEUED', 'SUBMITTING'].includes(row.status)) ? 5000 : 30000;
 
-export function useFeishuApprovals(api, active, onStateUpdate) {
+export function useFeishuApprovals(api, active, onStateUpdate, refreshData) {
   const [config, setConfig] = useState(null);
   const [records, setRecords] = useState({});
   const [error, setError] = useState('');
@@ -19,6 +21,9 @@ export function useFeishuApprovals(api, active, onStateUpdate) {
   const completed = useRef(new Set());
   const onState = useRef(onStateUpdate);
   onState.current = onStateUpdate;
+  const refreshState = useRef(refreshData), stateSync = useRef(null);
+  refreshState.current = refreshData;
+  if(!stateSync.current)stateSync.current=createBusinessStateSync(options=>refreshState.current(options));
 
   useEffect(() => {
     if (!active) return;
@@ -44,10 +49,9 @@ export function useFeishuApprovals(api, active, onStateUpdate) {
         setRecords(Object.fromEntries(rows.map(row => [row.orderId, row])));
         setError('');
         const finished = new Set(rows.filter(completedApproval).map(row => `${row.orderId}:${row.instanceCode}:${row.status}`));
-        if ([...finished].some(key => !completed.current.has(key))) {
-          const next = await api('state');
+        if (stateSync.current.needsRefresh() || [...finished].some(key => !completed.current.has(key))) {
+          await stateSync.current.refresh();
           if (!current || requestedVersion !== version.current) return;
-          onState.current(next);
         }
         completed.current = finished;
       } catch (failure) {
@@ -86,7 +90,8 @@ export function useFeishuApprovals(api, active, onStateUpdate) {
       if (record) remember(record);
       if (result.state) onState.current(result.state);
       else {
-        try { onState.current(await api('state')); }
+        stateSync.current.markChanged();
+        try { await stateSync.current.refresh(); }
         catch { setError('审批结果已记录，订单状态刷新失败，请刷新页面。'); }
       }
       return result;
@@ -123,7 +128,7 @@ export function ApprovalActions({order, approvals, onSubmit, onMessage, canWrite
       <button type="button" className="link-btn" disabled={busy} onClick={onSubmit}>{record ? '重新发起审批' : '发起飞书审批'}</button>}
     {record && <button type="button" className="link-btn" disabled={busy}
       onClick={() => synchronize()}>{busy ? '同步中…' : '同步审批'}</button>}
-    {canWrite && ['UNKNOWN','FAILED'].includes(record?.status) && record.canRetryOriginal && record.originalVersion &&
+    {canWrite && !isCompletedLegacyOrder(order) && ['UNKNOWN','FAILED'].includes(record?.status) && record.canRetryOriginal && record.originalVersion &&
       <button type="button" className="link-btn" disabled={busy}
         onClick={() => synchronize({retryOriginal: true, originalVersion: record.originalVersion})}>重试原审批</button>}
     {approvalInstanceUrl(record?.instanceCode) && <a className="link-btn" target="_blank" rel="noreferrer"
@@ -235,9 +240,10 @@ export function ApprovalFlow({order, approvals, api, Badge}) {
     return () => { current = false; clearTimeout(timer); };
   }, [api, supported, flowKey, reload]);
 
-  if (!supported) return null;
+  if (!supported || (isCompletedLegacyOrder(order) && !record)) return null;
   const nodes = flow?.nodes ?? [], timeline = flow?.timeline ?? [];
   const legacyApproved = isLegacyApprovedSettlement(order, record);
+  const completedHistory = isCompletedLegacyOrder(order);
   const problem = legacyApproved ? '' : submissionProblem(approvals.config, order, approvals.error);
   return <section className="feishu-flow" aria-label="飞书审批流程">
     <div className="feishu-flow-heading"><h3>飞书审批流程</h3>
@@ -245,9 +251,10 @@ export function ApprovalFlow({order, approvals, api, Badge}) {
     </div>
     {order.status === '已取消' && <p className="feishu-flow-hint">订单已取消，不再发起审批。已有审批记录保留供查阅。</p>}
     {legacyApproved && <p className="feishu-flow-hint" role="status">历史已批准的结算补录，保留原确认结果；无飞书审批记录。</p>}
-    {!legacyApproved && order.status !== '已取消' && (!record || (!record.instanceCode && problem)) && <p className="feishu-flow-hint" role="status">{problem || (order.id ? '尚未发起飞书审批。提交后会按飞书模板流转，并同步审批结果。' : '保存草稿不会发起审批；提交后会在此显示审批人和流程。')}</p>}
+    {completedHistory && <p className="feishu-flow-hint" role="status">历史流程已完成（用户确认），保留已有飞书审批记录供查阅。</p>}
+    {!completedHistory && !legacyApproved && order.status !== '已取消' && (!record || (!record.instanceCode && problem)) && <p className="feishu-flow-hint" role="status">{problem || (order.id ? '尚未发起飞书审批。提交后会按飞书模板流转，并同步审批结果。' : '保存草稿不会发起审批；提交后会在此显示审批人和流程。')}</p>}
     {record?.message && <p className="feishu-flow-error" role="alert">{record.message}</p>}
-    {record && !record.instanceCode && <p className="feishu-flow-hint" role="status">
+    {!completedHistory && record && !record.instanceCode && <p className="feishu-flow-hint" role="status">
       {record.status === 'UNKNOWN' ? '提交结果待核对，系统会沿用原审批编号恢复，请勿另建订单重复提交。' :
         record.status === 'FAILED' ? '审批尚未成功发起，请核对错误信息后重新提交。' : '订单已保存，正在发起飞书审批…'}
     </p>}

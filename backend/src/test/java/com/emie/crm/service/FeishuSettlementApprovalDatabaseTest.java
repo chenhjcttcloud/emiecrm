@@ -142,7 +142,7 @@ class FeishuSettlementApprovalDatabaseTest {
     assertFalse(saved.toString().contains("不得使用的前端值"));assertFalse(saved.toString().contains("FAKE"));
     var metadata=mapper.readTree(jdbc.queryForObject("SELECT sale_metadata FROM jst_document_sales WHERE order_id=?",String.class,id));
     assertEquals("原始已发货物流",metadata.path("logisticsCompany").asText());assertEquals("000012345ABC",metadata.path("trackingNumber").asText());
-    var backup=mapper.valueToTree(business.backup());
+    var backup=mapper.valueToTree(business.backup(writer));
     new TransactionTemplate(manager).executeWithoutResult(tx->business.restore(backup,writer));
     assertEquals(metadata,mapper.readTree(jdbc.queryForObject("SELECT sale_metadata FROM jst_document_sales WHERE order_id=?",String.class,id)));
     assertEquals(saved,record(id));assertEquals(0,count("jst_shipments"));assertEquals(0,count("receipts"));
@@ -269,7 +269,7 @@ class FeishuSettlementApprovalDatabaseTest {
     new SettlementOrderNumberMigration(db,manager).run(null);
     var assets=mock(AssetService.class);when(assets.backup(any())).thenReturn(java.util.Map.of());
     var withAssets=new BusinessService(db,assets);
-    ObjectNode backup=mapper.valueToTree(withAssets.backup());
+    ObjectNode backup=mapper.valueToTree(withAssets.backup(writer));
     String id=currentOrder().path("id").asText(),number=currentOrder().path("orderNumber").asText();
     ((ObjectNode)backup.path("state").path("orders").get(0)).remove("orderNumber");
     new TransactionTemplate(manager).executeWithoutResult(tx->withAssets.restore(backup,writer));

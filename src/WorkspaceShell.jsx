@@ -41,6 +41,7 @@ export default function WorkspaceShell({user,onLogout,page,go,Icon,mainArea,chil
       {paymentsExpanded&&<div className="nav-sub">{[['advance','预收款'],['receipt-orders','收款']].map(([key,label])=><button type="button" key={key} aria-current={page===key?'page':undefined} className={page===key?'active':''} onClick={()=>go(key)}>{label}</button>)}</div>}
       <button type="button" title="客户管理" className={'nav-item '+(page==='customers'?'active':'')} onClick={()=>go('customers')}><Icon name="customers"/><span>客户管理</span></button>
       <button type="button" title="产品管理" className={'nav-item '+(page==='products'?'active':'')} onClick={()=>go('products')}><Icon name="products"/><span>产品管理</span></button>
+      <button type="button" title="历史数据" aria-current={page==='legacy-history'?'page':undefined} className={'nav-item '+(page==='legacy-history'?'active':'')} onClick={()=>go('legacy-history')}><Icon name="clock"/><span>历史数据</span></button>
     </>}
     {permissions.includes('system.manage')&&<>
       <div className="nav-section-label system-section-label">系统设置</div>

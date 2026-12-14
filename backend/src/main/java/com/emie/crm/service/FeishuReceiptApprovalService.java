@@ -140,7 +140,10 @@ public class FeishuReceiptApprovalService {
     require(note.length() <= 2000, "收款备注不能超过2000字");
     record.put("note", note);
     if (ReceiptPaymentDetails.hasDetails(input)) record.set("paymentDetails", paymentDetails);
-    if (input.hasNonNull("attachments")) record.set("attachments", business.receiptEvidence(input.path("attachments")));
+    if (input.hasNonNull("attachments")) {
+      business.requireVisibleAttachments(input.path("attachments"), actor, state);
+      record.set("attachments", business.receiptEvidence(input.path("attachments")));
+    }
     var profiles = db.rows("SELECT display_name FROM user_profiles WHERE name=?", actor.name());
     record.put("operatorDisplayName", profiles.isEmpty() ? actor.name() : profiles.getFirst().get("display_name").toString());
     var lines = record.putArray("allocations");
@@ -149,10 +152,12 @@ public class FeishuReceiptApprovalService {
     for (var allocation : allocations) {
       String orderId = allocation.path("orderId").asText();
       var order = orders.get(orderId);
+      TaxOrderAccess.requireVisible(order, actor);
       require(!BusinessService.isTaxDeclaration(order), "海外退税订单已分流海外，国内不能登记收款");
       require(seen.add(orderId) && order != null && !order.hasNonNull("deletedAt")
           && "已批准".equals(order.path("status").asText())
           && customerId.equals(order.path("customerId").asText()), "收款订单不存在、未批准或客户不一致");
+      LegacyHistoryPolicy.requireReceiptReady(db, order);
       if (reserved.contains(orderId)) throw new ApiException(409, "订单 " + orderId + " 已有未完成的收款审批，请先核对原申请");
       var allocated = money(allocation.path("amount"));
       var paid = order.path("paid").isMissingNode() || order.path("paid").isNull() ? BigDecimal.ZERO : decimal(order.path("paid"));
@@ -163,7 +168,8 @@ public class FeishuReceiptApprovalService {
       var execution = BusinessService.receiptExecutionView(db, order);
       var unpaid = decimal(execution.path("total")).subtract(decimal(execution.path("paid")));
       require(paid.compareTo(decimal(execution.path("paid"))) == 0
-          && decimal(order.path("total")).compareTo(decimal(execution.path("total"))) == 0,
+          && (decimal(order.path("total")).compareTo(decimal(execution.path("total"))) == 0
+              || execution.hasNonNull("executionApproval")),
           "订单有执行金额差异，请通过原变更差额核对及收退款入口处理");
       require(allocated.compareTo(unpaid) <= 0, "本次付款不能超过订单未收金额");
       sum = sum.add(allocated);
@@ -487,7 +493,8 @@ public class FeishuReceiptApprovalService {
   }
 
   private ObjectNode response(JsonNode record, Actor actor) {
-    var result = db.object(); result.set("approval", publicRecord(record, actor)); result.set("state", business.state()); return result;
+    var result = db.object(); result.set("approval", publicRecord(record, actor));
+    result.set("state", TaxOrderAccess.visibleState(business.state(), actor)); return result;
   }
 
   private String submitter(Actor actor) {

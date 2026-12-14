@@ -84,7 +84,7 @@ public class JushuitanDocumentService {
 
   public Documents get(String orderId, Actor actor) {
     actor.require("business.read");
-    requireSalesOrder(orderId, false);
+    requireSalesOrder(orderId, false, actor);
     var shipment = shipment(orderId);
     var pushedSale = shipmentSale(shipment);
     var sales = pushedSale == null ? manualSales(orderId) : List.of(pushedSale);
@@ -99,7 +99,7 @@ public class JushuitanDocumentService {
 
   public void linkSale(String orderId, JsonNode body, Actor actor) {
     actor.require("business.write");
-    require(!isSettlement(requireMutableSalesOrder(orderId, false)), "补录总单请使用销售子单列表调整关联");
+    require(!isSettlement(requireMutableSalesOrder(orderId, false, actor)), "补录总单请使用销售子单列表调整关联");
     boolean remove = removing(body);
     Sale verified = null;
     if (!remove) {
@@ -110,7 +110,7 @@ public class JushuitanDocumentService {
     }
     Sale next = verified;
     tx.executeWithoutResult(transaction -> {
-      require(!isSettlement(requireMutableSalesOrder(orderId, true)), "补录总单请使用销售子单列表调整关联");
+      require(!isSettlement(requireMutableSalesOrder(orderId, true, actor)), "补录总单请使用销售子单列表调整关联");
       var priorSales = manualSales(orderId);
       require(priorSales.size() <= 1, "此订单有多个销售单关联，请核对后调整");
       var previous = priorSales.isEmpty() ? null : priorSales.getFirst();
@@ -222,7 +222,7 @@ public class JushuitanDocumentService {
 
   public void replaceSettlementSales(String orderId, JsonNode body, Actor actor) {
     actor.require("business.write");
-    var order = requireMutableSalesOrder(orderId, false);
+    var order = requireMutableSalesOrder(orderId, false, actor);
     require(isSettlement(order), "只有聚水潭补录总单支持批量更新销售单");
     requireSettlementApprovalMutable(orderId);
     require(body.path("customerConfirmed").isBoolean() && body.path("customerConfirmed").asBoolean(),
@@ -230,7 +230,7 @@ public class JushuitanDocumentService {
     var expected = new HashSet<>(saleKeys(body.path("previousSales"), true));
     var next = verifySales(body.path("sales"));
     tx.executeWithoutResult(transaction -> {
-      var current = requireMutableSalesOrder(orderId, true);
+      var current = requireMutableSalesOrder(orderId, true, actor);
       require(isSettlement(current), "只有聚水潭补录总单支持批量更新销售单");
       requireSettlementApprovalMutable(orderId);
       if (!current.path("customerId").equals(order.path("customerId")))
@@ -323,7 +323,7 @@ public class JushuitanDocumentService {
 
   public void linkPurchase(String orderId, JsonNode body, Actor actor) {
     actor.require("business.write");
-    requireMutableSalesOrder(orderId, false);
+    requireMutableSalesOrder(orderId, false, actor);
     boolean remove = removing(body);
     String id = requiredId(body.path("poId"), "采购单号");
     if (!remove) {
@@ -331,7 +331,7 @@ public class JushuitanDocumentService {
       require(found.stream().anyMatch(row -> id.equals(identifier(row.path("po_id")))), "未查询到对应采购单");
     }
     tx.executeWithoutResult(transaction -> {
-      requireMutableSalesOrder(orderId, true);
+      requireMutableSalesOrder(orderId, true, actor);
       boolean linked = db.rows(PURCHASES_BY_ORDER, environment, orderId).stream()
           .anyMatch(row -> id.equals(row.get("po_id").toString()));
       if (linked == !remove) return;
@@ -354,10 +354,11 @@ public class JushuitanDocumentService {
     return order != null && SETTLEMENT_SOURCE.equals(order.path("source").asText());
   }
 
-  private JsonNode requireSalesOrder(String orderId, boolean lock) {
+  private JsonNode requireSalesOrder(String orderId, boolean lock, Actor actor) {
     require(orderId.length() <= 191, "订单编号无效");
     for (var order : db.state(lock).path("orders")) {
       if (orderId.equals(order.path("id").asText())) {
+        TaxOrderAccess.requireVisible(order, actor);
         require(!"预收款订单".equals(order.path("type").asText()), "仅销售订单可关联单据");
         return order;
       }
@@ -365,8 +366,9 @@ public class JushuitanDocumentService {
     throw new ApiException(404, "订单不存在");
   }
 
-  private JsonNode requireMutableSalesOrder(String orderId, boolean lock) {
-    var order = requireSalesOrder(orderId, lock);
+  private JsonNode requireMutableSalesOrder(String orderId, boolean lock, Actor actor) {
+    var order = requireSalesOrder(orderId, lock, actor);
+    require(!LegacyHistoryPolicy.completed(order), "历史订单流程已完成，仅供查阅，不能修改聚水潭单据关联");
     require(!BusinessService.isTaxDeclaration(order), "海外退税订单已分流海外，国内不能修改聚水潭单据关联");
     require(!"已取消".equals(order.path("status").asText()) && !order.hasNonNull("deletedAt"),
         "已取消或删除的订单不能修改聚水潭单据关联");

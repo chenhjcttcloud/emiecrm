@@ -21,6 +21,9 @@ class BusinessServiceTest {
   private final Actor admin = new Actor("admin", "管理员", Set.of("business.read", "business.write", "order.approve", "payment.write"));
   private final Actor sales = new Actor("sales", "销售", Set.of("business.read", "business.write"));
 
+  private final Actor overseasSales = new Actor("sales", "销售", sales.permissions(), true);
+  private final Actor overseasAdmin = new Actor("admin", "管理员", admin.permissions(), true);
+
   private JsonNode json(String text) throws Exception { return mapper.readTree(text); }
 
   @BeforeEach void setup() throws Exception {
@@ -68,12 +71,127 @@ class BusinessServiceTest {
         .put("customerId","c1").put("customer","客户甲").put("type","预收款订单").put("amount",100).put("method","银行转账"));
   }
 
+  @Test void approvedCreditFreightCanBeActuallyCollectedBeyondTheFrozenOriginalTotal() throws Exception {
+    order(stored).put("total", 1000); ((ObjectNode) order(stored).path("items").get(0)).put("price", 1000);
+    var original = order(stored).deepCopy();
+    var shipment = ApprovedCreditExecutionTest.approvedShipment(mapper, original, 1020, 20);
+    shipment.withObject("effectiveOrder").putArray("items").addObject().put("product", "p1").put("qty", 2).put("price", 500);
+    shipment.withObject("executionApproval").put("executionHash", ApprovedCreditExecution.executionHash(shipment.path("effectiveOrder")));
+    ((ObjectNode) shipment.path("externalChanges").get(0)).set("approval", shipment.path("executionApproval").deepCopy());
+    when(db.parse(anyString())).thenAnswer(call -> mapper.readTree(call.getArgument(0, String.class)));
+    when(db.rows("SELECT payload FROM jst_shipments")).thenReturn(List.of(Map.of("payload", shipment.toString())));
+    when(db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", "o1")).thenReturn(List.of(Map.of("payload", shipment.toString())));
+    when(db.rows("SELECT order_id,status FROM feishu_order_approvals"))
+        .thenReturn(List.of(Map.of("order_id", "o1", "status", "APPROVED")));
+    var next = draft(); order(next).put("paid", 1020).put("method", "银行转账");
+    save(next, admin);
+    assertEquals(1000, order(stored).path("total").asInt()); assertEquals(1020, order(stored).path("paid").asInt());
+    assertEquals(1, history.size()); assertEquals(1020, history.getFirst().path("amount").asInt());
+    assertEquals(2, history.getFirst().path("items").get(0).path("qty").asInt());
+    assertEquals(500, history.getFirst().path("items").get(0).path("price").asInt());
+    assertEquals(original, shipment.path("snapshot")); assertEquals(0, shipment.path("effectiveOrder").path("paid").asInt());
+    var overpaid = draft(); order(overpaid).put("paid", 1021);
+    assertThrows(ApiException.class, () -> save(overpaid, admin));
+    assertEquals(1, history.size());
+  }
+
+  @Test void renumberedReceiptProjectionUsesTheCurrentBusinessNumberAndPreservesTheFrozenReceipt() {
+    var current = order(stored).put("orderNumber", "N2608120001");
+    current.putArray("previousOrderNumbers").add("2026-08-00014304");
+    var receipt = mapper.createObjectNode().put("id", "frozen-receipt").put("order", "o1")
+        .put("orderNumber", "2026-08-00014304").put("amount", "12.34");
+    receipt.putArray("items");
+    var original = receipt.deepCopy(); var originalOrder = current.deepCopy();
+    var result = BusinessService.receiptItems(receipt, current, Map.of());
+    assertEquals("N2608120001", result.path("orderNumber").asText());
+    assertEquals("2026-08-00014304", result.path("recordedOrderNumber").asText());
+    assertEquals("o1", result.path("order").asText());
+    assertEquals("12.34", result.path("amount").asText());
+    assertEquals(original, receipt); assertEquals(originalOrder, current);
+    var repeated = BusinessService.receiptItems(result, current, Map.of());
+    assertEquals("2026-08-00014304", repeated.path("recordedOrderNumber").asText());
+    assertEquals("2026-08-00014304", BusinessService.receiptItems(receipt, null, Map.of()).path("orderNumber").asText());
+  }
+
+  @Test void receiptPaginationBindsBothCurrentAndPreviousNumbersToTheStableInternalLink() {
+    order(stored).put("orderNumber", "N2608120001");
+    order(stored).putArray("previousOrderNumbers").add("2026-08-00014304");
+    var receipt = mapper.createObjectNode().put("id", "r1").put("order", "o1")
+        .put("orderNumber", "2026-08-00014304").put("amount", "12.34");
+    var filteredQueries = new ArrayList<String>();
+    when(db.rows(anyString(), any(Object[].class))).thenAnswer(call -> {
+      String sql = call.getArgument(0);
+      if (sql.contains("COUNT(*) AS total") || sql.startsWith("SELECT r.payload")) {
+        filteredQueries.add(sql);
+        assertTrue(sql.contains("JSON_EXTRACT(r.payload,'$.orderNumber')"));
+        assertTrue(sql.contains(" IN (?)"));
+        assertTrue(Arrays.asList((Object[]) call.getRawArguments()[1]).contains("o1"));
+      }
+      if (sql.contains("COUNT(*) AS total")) return List.of(Map.of("total", 1L, "amount", new java.math.BigDecimal("12.34"), "customers", 1L));
+      if (sql.startsWith("SELECT r.payload")) return List.of(Map.of("payload", receipt.toString(), "customer", "客户甲", "customerId", "c1"));
+      return List.of();
+    });
+    when(db.parse(anyString())).thenAnswer(call -> mapper.readTree((String) call.getArgument(0)));
+    for (String query : List.of("N2608120001", "2026-08-00014304")) {
+      var result = service.receiptsPage(1, 20, query, "", admin);
+      assertEquals(1L, result.get("total"));
+      var row = (JsonNode)((List<?>) result.get("rows")).get(0);
+      assertEquals("N2608120001", row.path("orderNumber").asText());
+      assertEquals("2026-08-00014304", row.path("recordedOrderNumber").asText());
+    }
+    assertEquals(4, filteredQueries.size());
+    assertEquals("2026-08-00014304", receipt.path("orderNumber").asText());
+    verify(db, never()).state(any(JsonNode.class)); verify(db, never()).receipt(any());
+  }
+
+  @Test void domesticSavesKeepHiddenOrdersAndNeverReturnThem() {
+    var tax = order(stored).deepCopy().put("id", "restricted").put("status", "草稿").put("taxDeclaration", true);
+    ((ArrayNode) stored.path("orders")).insert(0, tax);
+    var update = (ObjectNode) TaxOrderAccess.visibleState(draft(), admin);
+    order(update).put("note", "普通订单");
+    var extra = order(update).deepCopy().put("id", "new").put("status", "草稿");
+    update.withArray("orders").insert(0, extra);
+    var saved = save(update, admin);
+    assertEquals(List.of("new", "o1"), saved.path("orders").findValuesAsText("id"));
+    assertEquals(tax, stored.at("/orders/1"));
+    assertEquals("普通订单", stored.at("/orders/2/note").asText());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.orderHistory("restricted", admin)).status());
+    assertEquals(404, assertThrows(ApiException.class, () -> service.deleteOrder("restricted", admin)).status());
+    assertEquals(403, assertThrows(ApiException.class, () -> service.backup(admin)).status());
+    var payload = mapper.createObjectNode(); payload.set("state", draft());
+    assertEquals(saved, TaxOrderAccess.visibleResult(payload, sales).path("state"));
+    assertEquals(stored, TaxOrderAccess.visibleResult(payload, overseasSales).path("state"));
+  }
+
+  @Test void domesticAdminCannotSetTaxFlagOrOverrideHiddenIdsEvenWithAnOverseasSigner() {
+    order(stored).put("status", "草稿");
+    var attempted = draft(); order(attempted).put("taxDeclaration", true).put("owner", "海外签单人");
+    assertEquals(403, assertThrows(ApiException.class, () -> save(attempted, admin)).status());
+    order(stored).put("taxDeclaration", true);
+    order(attempted).remove("taxDeclaration");
+    assertEquals(404, assertThrows(ApiException.class, () -> save(attempted, admin)).status());
+    var partial = mapper.createObjectNode().put("version", 1); partial.putArray("receipts");
+    partial.set("state", TaxOrderAccess.visibleState(draft(), admin));
+    assertEquals(403, assertThrows(ApiException.class, () -> service.restore(partial, admin)).status());
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
+  @Test void changingARejectedTaxDraftDoesNotExposeItsApprovalSnapshotInBackups() throws Exception {
+    var evidence = mapper.createObjectNode().put("orderId","o1").put("status","REJECTED");
+    evidence.set("orderSnapshot",order(stored).deepCopy().put("taxDeclaration",true));
+    when(db.rows("SELECT payload FROM feishu_order_approvals ORDER BY order_id"))
+        .thenReturn(List.of(Map.of("payload",evidence.toString())));
+    when(db.parse(evidence.toString())).thenReturn(evidence);
+    assertEquals(403, assertThrows(ApiException.class, () -> service.backup(admin)).status());
+    assertDoesNotThrow(() -> TaxOrderAccess.requireApprovalAccess(List.of(evidence),overseasAdmin));
+  }
+
   @Test void taxDraftCanBeSavedAndUnselectedWithoutChangingOrdinaryOrders() {
     order(stored).put("status", "草稿");
     var next = draft(); order(next).put("taxDeclaration", true);
-    assertTrue(order(save(next, sales)).path("taxDeclaration").asBoolean());
+    assertTrue(order(save(next, overseasSales)).path("taxDeclaration").asBoolean());
     var ordinary = draft(); order(ordinary).put("taxDeclaration", false);
-    assertFalse(order(save(ordinary, sales)).path("taxDeclaration").asBoolean());
+    assertFalse(order(save(ordinary, overseasSales)).path("taxDeclaration").asBoolean());
     assertEquals("草稿", order(stored).path("status").asText());
     assertTrue(history.isEmpty());
   }
@@ -81,12 +199,12 @@ class BusinessServiceTest {
   @Test void taxFlagRejectsNonBooleanAndNonSalesOrdersAndForgedSourceMetadata() {
     order(stored).put("status", "草稿");
     var invalid = draft(); order(invalid).put("taxDeclaration", "true");
-    assertTrue(assertThrows(ApiException.class, () -> save(invalid, admin)).getMessage().contains("布尔"));
+    assertTrue(assertThrows(ApiException.class, () -> save(invalid, overseasAdmin)).getMessage().contains("布尔"));
     var advance = draft(); order(advance).put("taxDeclaration", true).put("type", "预收款订单");
-    assertThrows(ApiException.class, () -> save(advance, admin));
+    assertThrows(ApiException.class, () -> save(advance, overseasAdmin));
     for (String field : List.of("taxTransfer", "taxSource", "sourceOrderId", "sourceOrderNumber")) {
       var forged = draft(); order(forged).put(field, "forged");
-      assertThrows(ApiException.class, () -> save(forged, admin), field);
+      assertThrows(ApiException.class, () -> save(forged, overseasAdmin), field);
     }
     verify(db, never()).state(any(JsonNode.class));
   }
@@ -94,9 +212,9 @@ class BusinessServiceTest {
   @Test void taxSubmissionUsesNativeDomesticApprovalEntryAndNeverBooksDomesticMoney() {
     order(stored).put("status", "草稿");
     var next = draft(); order(next).put("taxDeclaration", true).put("status", "审批中");
-    assertTrue(assertThrows(ApiException.class, () -> save(next, admin)).getMessage().contains("国内飞书审批"));
+    assertTrue(assertThrows(ApiException.class, () -> save(next, overseasAdmin)).getMessage().contains("国内飞书审批"));
     var body = mapper.createObjectNode().put("revision", 1); body.set("data", next);
-    var result = service.saveForFeishuApproval(body, sales, "o1");
+    var result = service.saveForFeishuApproval(body, overseasSales, "o1");
     assertEquals("审批中", order(result).path("status").asText());
     assertTrue(order(result).path("taxDeclaration").asBoolean());
     assertEquals(0, order(result).path("paid").asInt());
@@ -107,12 +225,12 @@ class BusinessServiceTest {
 
   @Test void approvedOrPreviouslyExecutedDomesticOrdersCannotBecomeTaxOrders() {
     var approved = draft(); order(approved).put("taxDeclaration", true).put("status", "草稿");
-    assertThrows(ApiException.class, () -> save(approved, admin));
+    assertThrows(ApiException.class, () -> save(approved, overseasAdmin));
     order(stored).put("status", "草稿");
     when(db.rows(contains("JSON_SEARCH"), eq("o1"), eq("o1"), eq("o1"), eq("o1"), eq("o1"), eq("o1"), eq("o1")))
         .thenReturn(List.of(Map.of("order_id", "o1")));
     var linked = draft(); order(linked).put("taxDeclaration", true);
-    assertTrue(assertThrows(ApiException.class, () -> save(linked, admin)).getMessage().contains("国内审批"));
+    assertTrue(assertThrows(ApiException.class, () -> save(linked, overseasAdmin)).getMessage().contains("国内审批"));
     verify(db, never()).state(any(JsonNode.class));
   }
 
@@ -122,15 +240,15 @@ class BusinessServiceTest {
     when(db.parse(task.path("orderSnapshot").toString())).thenReturn(task.path("orderSnapshot"));
     when(db.rows("SELECT order_id,JSON_EXTRACT(payload,'$.orderSnapshot') AS order_snapshot FROM overseas_tax_transfers"))
         .thenReturn(List.of(Map.of("order_id", "o1", "order_snapshot", task.path("orderSnapshot").toString())));
-    assertEquals("审批中", order(save(draft(), sales)).path("status").asText());
+    assertEquals("审批中", order(save(draft(), overseasSales)).path("status").asText());
     for (String change : List.of("note", "taxDeclaration", "paid", "status")) {
       var next = draft();
       if (change.equals("taxDeclaration")) order(next).put(change, false);
       else if (change.equals("paid")) order(next).put(change, 10);
       else order(next).put(change, change.equals("status") ? "已批准" : "修改备注");
-      assertTrue(assertThrows(ApiException.class, () -> save(next, admin)).getMessage().contains("已转交海外"), change);
+      assertTrue(assertThrows(ApiException.class, () -> save(next, overseasAdmin)).getMessage().contains("已转交海外"), change);
     }
-    assertThrows(ApiException.class, () -> service.deleteOrder("o1", admin));
+    assertThrows(ApiException.class, () -> service.deleteOrder("o1", overseasAdmin));
     assertFalse(BusinessService.canStopFinancially(db, order(stored)));
     assertTrue(history.isEmpty());
   }
@@ -141,36 +259,37 @@ class BusinessServiceTest {
       var next = draft();
       if (field.equals("taxDeclaration")) order(next).put(field, false);
       else order(next).put(field, field.equals("status") ? "草稿" : "修改备注");
-      assertTrue(assertThrows(ApiException.class, () -> save(next, admin)).getMessage().contains("已批准"));
+      assertTrue(assertThrows(ApiException.class, () -> save(next, overseasAdmin)).getMessage().contains("已批准"));
     }
     assertFalse(BusinessService.canStopFinancially(db, order(stored)));
   }
 
   @Test void pendingTaxOrderRemainsFrozenAndCanUseNativeWithdrawalWithoutFinancialExecution() {
     order(stored).put("taxDeclaration", true).put("status", "审批中");
+    when(db.rows("SELECT id FROM order_revisions WHERE order_id=? LIMIT 1", "o1")).thenReturn(List.of());
     when(db.rows("SELECT order_id FROM overseas_tax_transfers WHERE order_id=?", "o1")).thenReturn(List.of());
     when(db.rows("SELECT id FROM receipts WHERE JSON_UNQUOTE(JSON_EXTRACT(payload,'$.order'))=? LIMIT 1", "o1")).thenReturn(List.of());
     assertTrue(BusinessService.canStopFinancially(db, order(stored)));
-    assertEquals("审批中", order(save(draft(), sales)).path("status").asText());
+    assertEquals("审批中", order(save(draft(), overseasSales)).path("status").asText());
     var changed = draft(); order(changed).put("note", "待审批时不能改内容");
-    assertThrows(ApiException.class, () -> save(changed, sales));
+    assertThrows(ApiException.class, () -> save(changed, overseasSales));
     order(stored).put("status", "草稿"); // Native REJECTED/CANCELED callback returns it to an editable draft.
     var corrected = draft(); order(corrected).put("note", "更正后重提");
-    assertEquals("更正后重提", order(save(corrected, sales)).path("note").asText());
+    assertEquals("更正后重提", order(save(corrected, overseasSales)).path("note").asText());
   }
 
   @Test void restoreCannotForgeSubmittedTaxOrdersOrRollBackTransferredSnapshots() throws Exception {
     order(stored).put("status", "草稿");
     var forged = draft(); order(forged).put("taxDeclaration", true).put("status", "审批中");
     var backup = mapper.createObjectNode().put("version", 1); backup.set("state", forged); backup.putArray("receipts");
-    assertThrows(ApiException.class, () -> service.restore(backup, admin));
+    assertThrows(ApiException.class, () -> service.restore(backup, overseasAdmin));
     order(stored).put("taxDeclaration", true).put("status", "审批中");
     var task = mapper.createObjectNode(); task.set("orderSnapshot", order(stored).deepCopy());
     when(db.parse(task.path("orderSnapshot").toString())).thenReturn(task.path("orderSnapshot"));
     when(db.rows("SELECT order_id,JSON_EXTRACT(payload,'$.orderSnapshot') AS order_snapshot FROM overseas_tax_transfers"))
         .thenReturn(List.of(Map.of("order_id", "o1", "order_snapshot", task.path("orderSnapshot").toString())));
     var older = draft(); order(older).put("status", "草稿"); backup.set("state", older);
-    assertTrue(assertThrows(ApiException.class, () -> service.restore(backup, admin)).getMessage().contains("已转交海外"));
+    assertTrue(assertThrows(ApiException.class, () -> service.restore(backup, overseasAdmin)).getMessage().contains("已转交海外"));
     verify(db, never()).state(any(JsonNode.class));
   }
 
@@ -501,7 +620,7 @@ class BusinessServiceTest {
     assertEquals("c1", order(saved).path("customerId").asText());
     assertEquals("客户乙", order(saved).path("customer").asText());
     assertEquals(10, saved.path("customers").get(0).path("balance").asInt());
-    assertEquals("客户乙", service.receipts().getFirst().path("customer").asText());
+    assertEquals("客户乙", service.receipts(admin).getFirst().path("customer").asText());
     verify(db, never()).receipt(any());
   }
   @Test void legacyReferencesAreUpgradedOnce() throws Exception {
@@ -548,7 +667,7 @@ class BusinessServiceTest {
     assertEquals(1,history.size());
     assertEquals(verification.path("attachments"),history.getFirst().path("attachments"));
     assertEquals("原订单附件.png",order(stored).at("/attachments/0/name").asText());
-    assertEquals("本次回单.png",service.receipts().getFirst().at("/attachments/0/name").asText());
+    assertEquals("本次回单.png",service.receipts(admin).getFirst().at("/attachments/0/name").asText());
     ((ObjectNode)verification.at("/attachments/0")).put("name","提交后篡改.png");
     assertEquals("本次回单.png",history.getFirst().at("/attachments/0/name").asText());
   }
@@ -591,7 +710,7 @@ class BusinessServiceTest {
         .put("customer","客户甲").put("amount",10).put("type","销售订单").put("method","银行转账");
     receipt.putArray("attachments").addObject().put("name","回单.png").put("url",AssetService.PREFIX+"a".repeat(64));
     history.add(receipt);
-    var backup=(ObjectNode)mapper.valueToTree(service.backup());
+    var backup=(ObjectNode)mapper.valueToTree(service.backup(admin));
     ((ObjectNode)backup.path("receipts").get(0)).remove("attachments");
     assertTrue(assertThrows(ApiException.class,()->service.restore(backup,admin)).getMessage().contains("凭证"));
     assertEquals(10,order(stored).path("paid").asInt());assertEquals(1,history.size());
@@ -706,7 +825,7 @@ class BusinessServiceTest {
     when(db.rows("SELECT payload FROM jst_credit_pushes ORDER BY order_id")).thenReturn(List.of(Map.of("payload",task.toString())));
     when(db.parse(anyString())).thenAnswer(call->mapper.readTree(call.getArgument(0,String.class)));
     var assets=mock(AssetService.class);when(assets.backup(any())).thenReturn(Map.of());service=new BusinessService(db,assets);
-    var backup=(ObjectNode)mapper.valueToTree(service.backup());
+    var backup=(ObjectNode)mapper.valueToTree(service.backup(admin));
     assertEquals(task,backup.path("jstCreditPushes").get(0));
     var missing=backup.deepCopy();missing.remove("jstCreditPushes");
     assertThrows(ApiException.class,()->service.restore(missing,admin));
@@ -750,7 +869,7 @@ class BusinessServiceTest {
     var shipment=shortNumberShipment(soId);shipmentBackupMocks();
     when(db.rows("SELECT payload FROM jst_shipments")).thenReturn(List.of(Map.of("payload",shipment.toString())));
     var assets=mock(AssetService.class);when(assets.backup(any())).thenReturn(Map.of());service=new BusinessService(db,assets);
-    var backup=(ObjectNode)mapper.valueToTree(service.backup());
+    var backup=(ObjectNode)mapper.valueToTree(service.backup(admin));
     assertEquals(shipment,backup.path("jstShipments").get(0));
     service.restore(backup,admin);
     var encoded=org.mockito.ArgumentCaptor.forClass(String.class);
@@ -915,7 +1034,7 @@ class BusinessServiceTest {
     order(stored).remove("customerId");
     var assets = mock(AssetService.class); when(assets.backup(any())).thenReturn(Map.of());
     service = new BusinessService(db, assets);
-    var backup = mapper.valueToTree(service.backup());
+    var backup = mapper.valueToTree(service.backup(admin));
     assertEquals("c1", order(backup.path("state")).path("customerId").asText());
     assertFalse(order(stored).has("customerId"));
     service.restore(backup, admin);
@@ -934,7 +1053,7 @@ class BusinessServiceTest {
         .thenReturn(List.of(Map.of("payload", active.toString())));
     var assets = mock(AssetService.class); when(assets.backup(any())).thenReturn(Map.of());
     service = new BusinessService(db, assets);
-    var backup = mapper.valueToTree(service.backup());
+    var backup = mapper.valueToTree(service.backup(admin));
     service.restore(backup, admin);
     assertEquals("c1", order(stored).path("customerId").asText());
     assertEquals("已批准", order(stored).path("status").asText());
@@ -963,19 +1082,45 @@ class BusinessServiceTest {
     var empty = draft(); order(empty).putArray("items");
     assertTrue(order(save(empty, sales)).path("items").isEmpty());
   }
+  @Test void decimalUnitPriceIsPreservedAndMultipliedBeforeRoundingTheTotal() {
+    order(stored).put("status", "草稿");
+    var next = draft(); order(next).put("total", "1285.00");
+    ((ObjectNode) order(next).path("items").get(0)).put("qty", "30").put("price", "42.8333");
+    var result = order(save(next, sales));
+    assertEquals("42.8333", result.at("/items/0/price").asText());
+    assertEquals("1285.00", result.path("total").asText());
+  }
+  @Test void fractionalCentLinesAreSummedBeforeRoundingOnce() {
+    order(stored).put("status", "草稿");
+    var next = draft(); order(next).put("total", "0.01");
+    var lines = order(next).putArray("items");
+    for (int i = 0; i < 2; i++) lines.addObject().put("product", "p1").put("qty", "1").put("price", "0.0049");
+    assertEquals("0.01", order(save(next, sales)).path("total").asText());
+    var wrong = draft(); order(wrong).put("total", "0.00");
+    assertThrows(ApiException.class, () -> save(wrong, sales));
+  }
+  @Test void unitPriceRejectsNegativeSevenDecimalAndOverLimitValues() {
+    order(stored).put("status", "草稿");
+    for (String price : List.of("-1", "1.1234567", "999999999999.990001")) {
+      var next = draft();
+      ((ObjectNode) order(next).path("items").get(0)).put("price", price);
+      assertTrue(assertThrows(ApiException.class, () -> save(next, sales)).getMessage().contains("单价"));
+    }
+  }
   @Test void suppliedPrepaymentProductsStillValidateQuantityPrecisionAndCatalogOwnership() {
     order(stored).put("type", "预收款订单").put("status", "草稿");
     for (String quantity : List.of("0", "-1", "0.1234567", "1000000001")) {
       var next = draft(); ((ObjectNode) order(next).path("items").get(0)).put("qty", quantity);
       assertThrows(ApiException.class, () -> save(next, sales));
     }
-    var invalidPrice = draft(); ((ObjectNode) order(invalidPrice).path("items").get(0)).put("price", "1.001");
+    var invalidPrice = draft(); ((ObjectNode) order(invalidPrice).path("items").get(0)).put("price", "1.0000001");
     assertThrows(ApiException.class, () -> save(invalidPrice, sales));
     var unknown = draft(); ((ObjectNode) order(unknown).path("items").get(0)).put("product", "missing");
     assertThrows(ApiException.class, () -> save(unknown, sales));
   }
   @Test void safeSoftDeletionRetainsTheOrderAndCannotBeReversedThroughSaveOrRestore() {
     order(stored).put("status", "草稿");
+    when(db.rows("SELECT id FROM order_revisions WHERE order_id=? LIMIT 1", "o1")).thenReturn(List.of());
     when(db.rows("SELECT id FROM receipts WHERE JSON_UNQUOTE(JSON_EXTRACT(payload,'$.order'))=? LIMIT 1", "o1")).thenReturn(List.of());
     when(db.rows("SELECT status,instance_code FROM feishu_order_approvals WHERE order_id=? FOR UPDATE", "o1")).thenReturn(List.of());
     var deleted = service.deleteOrder("o1", sales);
@@ -1020,17 +1165,17 @@ class BusinessServiceTest {
     assertEquals(1, receipt.path("items").get(0).path("qty").asInt());
     assertEquals(25, receipt.path("amount").asInt());
     ((ObjectNode) stored.path("products").get(0)).put("name", "修改后的商品");
-    assertEquals("产品", service.receipts().get(0).path("items").get(0).path("name").asText());
+    assertEquals("产品", service.receipts(admin).get(0).path("items").get(0).path("name").asText());
   }
   @Test void legacyReceiptsAreEnrichedOnlyForDisplayAndBackupKeepsTheirOriginalShape() {
     history.add(mapper.createObjectNode().put("id", "r1").put("order", "o1").put("customerId", "c1").put("amount", -10)
         .put("type", "订单变更").put("amendmentId", "refund-1").put("method", "银行转账"));
-    var view = service.receipts().get(0);
+    var view = service.receipts(admin).get(0);
     assertEquals("order", view.path("itemsSource").asText()); assertEquals(-10, view.path("amount").asInt());
     assertFalse(history.get(0).has("items"));
     var assets = mock(AssetService.class); when(assets.backup(any())).thenReturn(Map.of());
     service = new BusinessService(db, assets);
-    var backup = mapper.valueToTree(service.backup());
+    var backup = mapper.valueToTree(service.backup(admin));
     assertFalse(backup.path("receipts").get(0).has("items"));
     assertFalse(backup.path("receipts").get(0).has("itemsSource"));
     verify(db, never()).receipt(any());

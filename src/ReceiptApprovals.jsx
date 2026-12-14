@@ -8,6 +8,7 @@ import {approvalInstanceUrl,approvalTime} from './feishuApprovalModel';
 import {orderNumberForId} from './orderNumber';
 import {receiptApprovalActive,receiptApprovalLabels,receiptApprovalCompleted,receiptApprovalCompletionKey} from './receiptApprovalModel';
 import {allocationPaymentRows,hasReceiptPaymentDetails,paymentLineLabel,receiptPaymentRows} from './receiptPaymentDisplay';
+import {createBusinessStateSync} from './businessStateSync';
 export {receiptApprovalActive,receiptApprovalLabels} from './receiptApprovalModel';
 
 const ROOT = 'feishu/receipt-approvals';
@@ -16,7 +17,7 @@ const time = value => value ? new Date(value).toLocaleString('sv-SE', {timeZone:
 const delayFor = rows => rows.some(row => receiptApprovalActive(row) || row.cancelPending) ? 5000 : 60000;
 const completionKey = receiptApprovalCompletionKey;
 
-export function useReceiptApprovals(api, enabled, onStateChange) {
+export function useReceiptApprovals(api, enabled, onStateChange, refreshData) {
   const [config, setConfig] = useState(null);
   const [rows, setRows] = useState([]);
   const [error, setError] = useState('');
@@ -34,6 +35,9 @@ export function useReceiptApprovals(api, enabled, onStateChange) {
   const currentApi = useRef(api);
   onUpdate.current = onStateChange;
   currentApi.current = api;
+  const refreshState = useRef(refreshData), stateSync = useRef(null);
+  refreshState.current = refreshData;
+  if(!stateSync.current)stateSync.current=createBusinessStateSync(options=>refreshState.current(options));
 
   useEffect(() => {
     mounted.current = true;
@@ -72,10 +76,9 @@ export function useReceiptApprovals(api, enabled, onStateChange) {
           nextDelay = delayFor(entries);
           pollingDelay.current = nextDelay;
           const nextCompleted = new Set(entries.filter(receiptApprovalCompleted).map(completionKey));
-          if ([...nextCompleted].some(key => !completed.current.has(key))) {
-            const next = await api('state');
+          if (stateSync.current.needsRefresh() || [...nextCompleted].some(key => !completed.current.has(key))) {
+            await stateSync.current.refresh();
             if (!current() || startedVersion !== version.current) return;
-            onUpdate.current?.(next);
           }
           completed.current = nextCompleted;
         })().catch(failure => {
@@ -117,10 +120,21 @@ export function useReceiptApprovals(api, enabled, onStateChange) {
       if (mounted.current && currentApi.current === startedApi) {
         if (result.approval) {
           setRows(previous => [result.approval, ...previous.filter(row => row.id !== result.approval.id)]);
-          if (receiptApprovalCompleted(result.approval)) completed.current.add(completionKey(result.approval));
         }
         if (result.state) onUpdate.current?.(result.state);
-        setError('');
+        else {
+          stateSync.current.markChanged();
+          try { await stateSync.current.refresh(); }
+          catch {
+            if(mounted.current && currentApi.current === startedApi)
+              setError('审批结果已记录，业务数据刷新失败，请重试同步。');
+            return result;
+          }
+        }
+        if(mounted.current && currentApi.current === startedApi){
+          if(result.approval && receiptApprovalCompleted(result.approval))completed.current.add(completionKey(result.approval));
+          setError('');
+        }
       }
       return result;
     } finally {

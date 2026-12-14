@@ -67,6 +67,43 @@ class JushuitanOrderMapperTest {
     assertTrue(r.path("remark").asText().contains("禁止实际发货"));
   }
 
+  @Test void preservesSixDecimalPricesAndRoundsTheOrderAmountOnlyAfterMultiplication() throws Exception {
+    var order = order().put("total", "1285.00").put("paid", "1285.00");
+    ((ObjectNode) order.path("items").get(0)).put("qty", 30).put("price", "42.8333");
+    var before = order.deepCopy();
+    var result = JushuitanOrderMapper.build(m, order, products(), input(), "CRM-decimal", true);
+    var item = result.path("items").get(0);
+    assertEquals("42.8333", item.path("price").asText());
+    assertEquals("42.8333", item.path("base_price").asText());
+    assertEquals("1285.00", item.path("amount").asText());
+    assertEquals(before, order);
+    for (String price : new String[]{"0.0000001", "-0.01", "1000000000000"}) {
+      ((ObjectNode) order.path("items").get(0)).put("price", price);
+      assertThrows(ApiException.class, () -> JushuitanOrderMapper.build(m, order, products(), input(), "CRM-invalid-price", true));
+    }
+  }
+
+  @Test void allocatesPositiveAndNegativeLineRoundingResidualsWithoutChangingUnitPrices() throws Exception {
+    for (String price : new String[]{"0.004", "0.005"}) {
+      var order = order().put("total", price.equals("0.004") ? "0.01" : "0.02");
+      order.set("paid", order.path("total"));
+      var lines = order.putArray("items"); var request = input(); var mappings = request.putArray("items");
+      for (int i = 0; i < 3; i++) {
+        lines.addObject().put("product", "p1").put("qty", 1).put("price", price);
+        mappings.addObject().put("skuId", "SKU-1");
+      }
+      var result = JushuitanOrderMapper.build(m, order, products(), request, "CRM-rounding", true);
+      var items = result.path("items");
+      assertEquals(price, items.get(2).path("price").asText());
+      assertEquals(price.equals("0.004") ? "0.01" : "0.00", items.get(2).path("amount").asText());
+      var sum = java.math.BigDecimal.ZERO;
+      for (var item : items) sum = sum.add(item.path("amount").decimalValue());
+      assertEquals(0, sum.compareTo(new java.math.BigDecimal(order.path("total").asText())));
+      var canonical = JushuitanOrderDifference.canonical(m, result, result, false);
+      assertEquals(0, new java.math.BigDecimal(canonical.path("pay_amount").asText()).compareTo(sum));
+    }
+  }
+
   @Test void everyNewUploadPathCarriesTheFixedSourceLabelWithoutChangingBusinessOrPaymentFields() throws Exception {
     for (boolean sandbox : new boolean[]{true, false}) for (String path : new String[]{"paid", "approved-credit", "submitted-credit"}) {
       String soId="N2611270001", note="请按客户要求分箱\n到货前电话联系";

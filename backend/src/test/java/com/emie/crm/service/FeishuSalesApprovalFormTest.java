@@ -111,7 +111,27 @@ class FeishuSalesApprovalFormTest {
     assertTrue(field(form, "note").path("value").asText().contains("o1"));
     var line = field(form, "items").path("value").get(0);
     assertEquals("黑色", field(line, "model").path("value").asText());
-    assertEquals("24", field(line, "subtotal").path("value").asText());
+    assertEquals("24.00", field(line, "subtotal").path("value").asText());
+  }
+  @Test void preservesDecimalUnitPricesAndRoundsOnlyAmounts() throws Exception {
+    var order = FeishuApprovalFixtures.order().put("total", "1285.00");
+    ((ObjectNode) order.path("items").get(0)).put("qty", 30).put("price", "42.8333");
+    var original = order.deepCopy();
+    var form = build(FeishuApprovalFixtures.definition(), order);
+    var line = field(form, "items").path("value").get(0);
+    assertEquals("42.8333", field(line, "price").path("value").asText());
+    assertEquals("1285.00", field(line, "subtotal").path("value").asText());
+    assertEquals("1285", field(form, "total").path("value").asText());
+    assertEquals(original, order);
+  }
+  @Test void sumsSixDecimalPricesBeforeRoundingAndRejectsExcessPrecision() throws Exception {
+    var order = FeishuApprovalFixtures.order().put("total", "0.01");
+    var lines = order.putArray("items");
+    lines.addObject().put("product", "p1").put("qty", 1).put("price", "0.004999");
+    lines.addObject().put("product", "p1").put("qty", 1).put("price", "0.004999");
+    assertEquals("0.01", field(build(FeishuApprovalFixtures.definition(), order), "total").path("value").asText());
+    ((ObjectNode) lines.get(0)).put("price", "0.0049991");
+    assertTrue(assertThrows(ApiException.class, () -> build(FeishuApprovalFixtures.definition(), order)).getMessage().contains("销售价"));
   }
   @Test void rejectsUnknownRequiredFieldsWithTheirName() throws Exception {
     var definition = FeishuApprovalFixtures.definition();
