@@ -4,6 +4,7 @@
 // Optional: UI_OLD_BUNDLE=/path/to/production.js UI_OLD_CSS=/path/to/production.css (baseline only),
 // UI_FIXTURE_STATE=/private/path/state.json UI_BENCH_ONLY=1 UI_NETWORK_PROFILE=4Mbps-80ms-CPU2
 // UI_METRICS_OUTPUT=/private/path/report.json. Reports never include business record fields.
+// UI_PAGINATION_CHECK=1 also runs pagination assertions against UI_OLD_BUNDLE to prove the regression fails.
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {readFile, writeFile} from 'node:fs/promises';
@@ -48,7 +49,8 @@ const dashboard = {summary: {orderAmount: '0', orderCount: 0, settledCount: 0, p
   daily: [], orders: [], advanceReceipts: [], options, generatedAt: '2026-12-11T07:00:00Z', warnings: []};
 function orderPage(url) {
   const all = stored.orders.filter(o => !o.deletedAt && (url.searchParams.get('type') === 'all' || o.type === (url.searchParams.get('type') || '销售订单')));
-  const size = Number(url.searchParams.get('pageSize') || 20), page = Number(url.searchParams.get('page') || 1);
+  const size = Number(url.searchParams.get('pageSize') || 20);
+  const page = Math.min(Number(url.searchParams.get('page') || 1), Math.max(1, Math.ceil(all.length / size)));
   const fields = ['id', 'orderNumber', 'type', 'source', 'status', 'customer', 'customerId', 'owner', 'total', 'paid', 'method', 'created', 'updated', 'note', 'attachments', 'taxDeclaration', 'legacySource', 'settlement'];
   return {displayOnly: true, revision: stored.revision, rows: all.slice((page - 1) * size, page * size).map(o => Object.fromEntries(fields.filter(f => Object.hasOwn(o, f)).map(f => [f, o[f]]))),
     total: all.length, page, pageSize: size, summary: {orderCount: all.length, pendingCount: 0, total: '100.00'},
@@ -69,7 +71,8 @@ const server = createServer(async (req, res) => {
     };
     if (url.pathname.startsWith('/api/')) {
       const path = url.pathname.slice(5);
-      const record = {path, method: req.method, conditional: url.searchParams.has('knownRevision'), revision: url.searchParams.get('knownRevision')};
+      const record = {path, method: req.method, conditional: url.searchParams.has('knownRevision'), revision: url.searchParams.get('knownRevision'),
+        ...(path === 'orders/list' ? {page: Number(url.searchParams.get('page') || 1), pageSize: Number(url.searchParams.get('pageSize') || 20)} : {})};
       requests.push(record); inFlight++; lastRequestAt = performance.now();
       res.on('close', () => {inFlight--; lastRequestAt = performance.now();});
       // Every route is served locally. Even the conflict POST never changes stored data.
@@ -207,6 +210,103 @@ try {
       listRequests: calls.filter(x => x.path === 'orders/list').length, itemRequests: calls.filter(x => x.path === 'sales/items').length, ...metrics};
     reports.push(report); return report;
   }
+  async function checkOrderPagination() {
+    stored = syntheticState(); account = 'a'; approvalGeneration = 0;
+    const fixture = await newPage(), p = fixture.page;
+    const pageSize = () => p.getByRole('combobox', {name: '分页每页条数', exact: true});
+    const pagination = () => p.getByRole('group', {name: '分页', exact: true});
+    const tableRows = () => p.locator('.sales-orders-table tbody tr');
+    const checks = [];
+    async function checkPage(name, action, size, page, count, {requestPage = page, reset = false} = {}) {
+      const first = requests.length;
+      const [response] = await Promise.all([
+        p.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname === '/api/orders/list' && url.searchParams.get('pageSize') === String(size)
+            && url.searchParams.get('page') === String(requestPage);
+        }), action()
+      ]);
+      const result = await response.json();
+      await settled(p);
+      assert.equal(result.pageSize, size, name + ': API must honor the requested page size');
+      assert.equal(result.page, page, name + ': API must clamp the requested page');
+      assert.equal(result.rows.length, count, name + ': response row count');
+      assert.equal(await pageSize().inputValue(), String(size), name + ': selected page size');
+      assert.equal(await tableRows().count(), count, name + ': rendered row count');
+      const calls = requests.slice(first).filter(request => request.path === 'orders/list');
+      assert(calls.length > 0, name + ': order list request required');
+      assert(calls.every(request => request.pageSize === size), name + ': no transient default page size request');
+      if (reset) assert(calls.every(request => request.page === 1), name + ': page size change must reset the page synchronously');
+      if (count) assert.equal((await p.locator('.sales-orders-table .order-id-link').first().innerText()).trim(),
+        stored.orders[(page - 1) * size].orderNumber, name + ': correct page offset');
+      const pages = Math.max(1, Math.ceil(result.total / size));
+      assert((await pagination().innerText()).includes('第 ' + page + ' / ' + pages + ' 页'), name + ': displayed page bounds');
+      assert.equal(await pagination().getByRole('button', {name: '上一页', exact: true}).isDisabled(), page === 1);
+      assert.equal(await pagination().getByRole('button', {name: '下一页', exact: true}).isDisabled(), page === pages);
+      checks.push({name, size, page, requestedPage: requestPage, rows: count});
+    }
+    try {
+      await checkPage('default-20', () => p.goto(fixture.url), 20, 1, 20);
+      assert.deepEqual(await pageSize().locator('option').evaluateAll(options => options.map(option => option.value)), ['20', '50', '100']);
+      await checkPage('select-50', () => pageSize().selectOption('50'), 50, 1, 50, {reset: true});
+      await checkPage('next-50', () => pagination().getByRole('button', {name: '下一页', exact: true}).click(), 50, 2, 50);
+      await checkPage('select-100-from-page-2', () => pageSize().selectOption('100'), 100, 1, 100, {reset: true});
+      await checkPage('next-100', () => pagination().getByRole('button', {name: '下一页', exact: true}).click(), 100, 2, 20);
+      await checkPage('previous-100', () => pagination().getByRole('button', {name: '上一页', exact: true}).click(), 100, 1, 100);
+      await p.getByRole('button', {name: '客户管理', exact: true}).click();
+      await p.locator('.customer-table tbody tr').first().waitFor(); await settled(p);
+      assert.deepEqual(await pageSize().locator('option').evaluateAll(options => options.map(option => option.value)), ['5', '10', '20', '50']);
+      assert.equal(await pageSize().inputValue(), '50'); assert.equal(await p.locator('.customer-table tbody tr').count(), 50);
+      await pageSize().selectOption('10'); await settled(p);
+      await pagination().getByRole('button', {name: '下一页', exact: true}).click(); await settled(p);
+      assert.equal(await pageSize().inputValue(), '10'); assert.equal(await p.locator('.customer-table tbody tr').count(), 10);
+      await checkPage('return-from-customers', () => p.getByRole('button', {name: '订单管理', exact: true}).click(), 100, 1, 100);
+      await p.getByRole('button', {name: '经营看板', exact: true}).click(); await p.locator('.dashboard-canvas').waitFor(); await settled(p);
+      await checkPage('return-from-dashboard', () => p.getByRole('button', {name: '订单管理', exact: true}).click(), 100, 1, 100);
+      await p.getByRole('tab', {name: '产品明细', exact: true}).click(); await p.locator('.sales-items-table tbody tr').first().waitFor(); await settled(p);
+      await checkPage('return-from-items', () => p.getByRole('tab', {name: '订单列表', exact: true}).click(), 100, 1, 100);
+      await checkPage('reload-same-account', () => p.reload(), 100, 1, 100);
+      await checkPage('refresh-same-account', () => p.evaluate(() => window.dispatchEvent(new Event('focus'))), 100, 1, 100);
+      async function switchAccount(next, size) {
+        await p.getByRole('button', {name: '退出登录', exact: true}).click();
+        await p.getByRole('heading', {name: '登录工作台', exact: true}).waitFor();
+        account = next;
+        await checkPage('account-' + next + '-restore-' + size, () => p.reload(), size, 1, size);
+      }
+      await switchAccount('b', 20);
+      await checkPage('account-b-select-50', () => pageSize().selectOption('50'), 50, 1, 50, {reset: true});
+      await switchAccount('a', 100);
+      await switchAccount('b', 50);
+      await checkPage('clamp-select-50', () => pagination().getByRole('button', {name: '下一页', exact: true}).click(), 50, 2, 50);
+      await checkPage('clamp-page-3', () => pagination().getByRole('button', {name: '下一页', exact: true}).click(), 50, 3, 20);
+      stored = {...stored, revision: stored.revision + 1, orders: stored.orders.slice(0, 31)};
+      await checkPage('clamp-after-total-shrinks', () => p.evaluate(() => window.dispatchEvent(new Event('focus'))), 50, 1, 31, {requestPage: 3});
+      stored = {...stored, revision: stored.revision + 1, orders: []};
+      await checkPage('clamp-empty', () => p.evaluate(() => window.dispatchEvent(new Event('focus'))), 50, 1, 0, {requestPage: 3});
+    } finally {await fixture.context.close(); stored = syntheticState(); account = 'a'; approvalGeneration = 0;}
+    for (const invalid of ['5', '200', 'not-a-number', 'storage-unavailable']) {
+      const invalidFixture = await newPage();
+      await invalidFixture.context.addInitScript(value => {
+        const key = 'crm-order-page-size:fixture-a';
+        if (value !== 'storage-unavailable') {localStorage.setItem(key, value); return;}
+        const get = Storage.prototype.getItem, set = Storage.prototype.setItem;
+        Storage.prototype.getItem = function(name) {if (name === key) throw Error('Synthetic storage unavailable'); return get.call(this, name);};
+        Storage.prototype.setItem = function(name, next) {if (name === key) throw Error('Synthetic storage unavailable'); return set.call(this, name, next);};
+      }, invalid);
+      try {
+        const first = requests.length;
+        await invalidFixture.page.goto(invalidFixture.url); await invalidFixture.page.locator('.sales-orders-table tbody tr').first().waitFor();
+        await settled(invalidFixture.page);
+        assert.equal(await invalidFixture.page.getByRole('combobox', {name: '分页每页条数', exact: true}).inputValue(), '20', invalid + ': default selection');
+        assert.equal(await invalidFixture.page.locator('.sales-orders-table tbody tr').count(), 20, invalid + ': default rows');
+        assert(requests.slice(first).filter(request => request.path === 'orders/list').every(request => request.pageSize === 20), invalid + ': default API page size');
+        checks.push({name: 'invalid-stored-' + invalid, size: 20, page: 1, rows: 20});
+      } finally {await invalidFixture.context.close();}
+    }
+    reports.push({step: 'order-page-size', checks, customerPaginationUnchanged: true, persistedAcrossModulesAndReload: true,
+      accountIsolation: true, invalidStorageFallback: true, backendPageClamp: true});
+  }
+  if (!benchOnly || process.env.UI_PAGINATION_CHECK === '1') await checkOrderPagination();
   const {page, context, url} = await newPage();
   const orderReady = () => page.locator('.data-table tbody .order-id-link').first().waitFor();
   const cold = await step(page, 'cold-orders', () => page.goto(url), orderReady);
