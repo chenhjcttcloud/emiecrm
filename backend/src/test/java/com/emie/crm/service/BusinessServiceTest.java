@@ -71,6 +71,32 @@ class BusinessServiceTest {
         .put("customerId","c1").put("customer","客户甲").put("type","预收款订单").put("amount",100).put("method","银行转账"));
   }
 
+  @Test void equalComputedBalancePreservesItsNumericNodeAndDoesNotAuditEveryCustomer() {
+    var before = stored.path("customers").get(0).path("balance");
+    save(draft(), admin);
+    assertEquals(before, stored.path("customers").get(0).path("balance"));
+    verify(db, never()).audit(anyString(), eq("修改客户"), any(JsonNode.class));
+    var changed = draft(); ((ObjectNode) changed.path("customers").get(0)).put("contact", "新的联系人");
+    save(changed, admin);
+    verify(db).audit(anyString(), eq("修改客户"), argThat(details -> details.path("changes").size() == 1
+        && "contact".equals(details.path("changes").get(0).path("field").asText())));
+  }
+
+  @Test void genuinePrepaymentBalanceChangeIsStillAudited() {
+    order(stored).put("type", "预收款订单");
+    var changed = draft(); order(changed).put("paid", 25).put("method", "银行转账");
+    save(changed, admin);
+    assertEquals(25, stored.path("customers").get(0).path("balance").asInt());
+    verify(db).audit(anyString(), eq("修改客户"), argThat(details -> details.path("changes").findValuesAsText("field").contains("balance")));
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"editorContext", "displayOnly"})
+  void displayOnlyMarkerPresenceCannotReplaceTheFullDocument(String marker) {
+    var changed = draft(); changed.put(marker, false);
+    assertEquals(400, assertThrows(ApiException.class, () -> save(changed, admin)).status());
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
   @Test void approvedCreditFreightCanBeActuallyCollectedBeyondTheFrozenOriginalTotal() throws Exception {
     order(stored).put("total", 1000); ((ObjectNode) order(stored).path("items").get(0)).put("price", 1000);
     var original = order(stored).deepCopy();

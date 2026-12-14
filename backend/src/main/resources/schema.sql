@@ -1,4 +1,14 @@
 CREATE TABLE IF NOT EXISTS state(id TINYINT PRIMARY KEY,payload LONGTEXT NULL) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS order_editor_requests(
+  actor_name VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  request_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  order_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  operation VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  payload_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  result LONGTEXT NOT NULL,
+  created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY(actor_name,request_id),INDEX editor_order_lookup(order_id,actor_name)
+) ENGINE=InnoDB;
 -- Store the exact JSON_UNQUOTE result once per write, including direct SQL imports.
 -- LONGTEXT preserves unusual legacy revisions without truncation or numeric coercion.
 SET @state_has_revision_value = EXISTS(

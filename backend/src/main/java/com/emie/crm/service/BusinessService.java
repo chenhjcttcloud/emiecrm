@@ -111,6 +111,7 @@ public class BusinessService {
   }
 
   private void validState(JsonNode n) {
+    require(!n.has("editorContext") && !n.has("displayOnly"), "订单编辑视图不能作为完整业务数据保存");
     require(
         n.isObject()
             && n.path("orders").isArray()
@@ -569,6 +570,21 @@ public class BusinessService {
     return save(body, actor, false, orderId);
   }
 
+  /** Only a server-built one-order merge in the transaction owning this snapshot may use this seam. */
+  JsonNode saveEditorLocked(JsonNode body, Actor actor, String submittingOrderId, JsonNode lockedState) {
+    require(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+        && lockedState != null && lockedState.isObject(), "订单保存事务无效");
+    return save(body, actor, false, submittingOrderId, null, lockedState);
+  }
+
+  JsonNode editorOrderView(JsonNode state, JsonNode order) {
+    var view = db.object();
+    view.set("customers", state.path("customers"));
+    view.putArray("orders").add(order.deepCopy());
+    normalizeOrders(view, state);
+    return view.path("orders").get(0);
+  }
+
   private JsonNode save(JsonNode body, Actor actor, boolean migration) {
     return save(body, actor, migration, "");
   }
@@ -578,10 +594,15 @@ public class BusinessService {
   }
 
   private JsonNode save(JsonNode body, Actor actor, boolean migration, String submittingOrderId, VerifiedReceipt verifiedReceipt) {
+    return save(body, actor, migration, submittingOrderId, verifiedReceipt, null);
+  }
+
+  private JsonNode save(JsonNode body, Actor actor, boolean migration, String submittingOrderId,
+      VerifiedReceipt verifiedReceipt, JsonNode lockedState) {
     actor.require("business.read");
     actor.require("business.write");
     JsonNode approvedReceipt = verifiedReceipt == null ? null : verifiedReceipt.batch();
-    var old = db.state(true);
+    var old = lockedState == null ? db.state(true) : lockedState;
     if (!old.isNull() && !same(body.path("revision"), old.path("revision")))
       throw new ApiException(409, "数据已由其他操作更新，请刷新后重试");
     var input = body.path("data");
@@ -860,7 +881,10 @@ public class BusinessService {
       if (prior != null && unresolvedNames.contains(prior.path("name").asText()))
         balance = money(prior.path("balance"), true);
       require(balance.signum() >= 0, "客户预收款余额不足");
-      ((ObjectNode) customer).put("balance", balance.setScale(2, RoundingMode.UNNECESSARY));
+      var computed = com.fasterxml.jackson.databind.node.DecimalNode.valueOf(balance.setScale(2, RoundingMode.UNNECESSARY));
+      if (prior != null && same(prior.path("balance"), computed))
+        ((ObjectNode) customer).set("balance", prior.path("balance"));
+      else ((ObjectNode) customer).set("balance", computed);
     }
     assets.externalize(next);
     SettlementOrderNumbers.assignMissing(next);

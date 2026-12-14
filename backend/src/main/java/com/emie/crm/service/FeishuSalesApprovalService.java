@@ -229,6 +229,87 @@ public class FeishuSalesApprovalService {
     }
   }
 
+  record EditorPreparation(String openId, String approvalCode, JsonNode definition, OrderWarehouse.Selection warehouse) {}
+
+  EditorPreparation prepareEditor(JsonNode order, JsonNode input, Actor actor) {
+    String openId = submissionOpenId(actor);
+    var previous = load(order.path("id").asText(), false);
+    requireVisibleApproval(order, previous, actor);
+    requireNotTransferred(order.path("id").asText());
+    requireSubmissionVersion(previous, input, false);
+    var warehouse = OrderWarehouse.resolve(order, input, warehouseDirectory);
+    String code = configuredCode(order.path("type").asText());
+    return new EditorPreparation(openId, code, client.definition(code), warehouse);
+  }
+
+  boolean reusableEditor(JsonNode state, String orderId, JsonNode incoming, JsonNode approvalInput, String requestId, Actor actor) {
+    var record = load(orderId, false);
+    if (!reuseSubmission(record, false)) return false;
+    var order = approvalOrder(state, orderId);
+    requireVisibleApproval(order, record, actor);
+    String openId = submissionOpenId(actor);
+    requireReusableTransferredApproval(orderId, record, order);
+    var submitted = incoming.deepCopy(); ((ObjectNode) submitted).put("approvalRequestId", requestId);
+    var input = db.object(); input.putObject("data").putArray("orders").add(submitted);
+    requireSameCreation(state, record, input, openId, orderId);
+    // Legacy requests predate the durable command ledger. Bind their editable content to the frozen approval.
+    for (String field : List.of("type", "owner", "customerId", "items", "total", "note", "attachments", "approvalDraft", "paymentDetails", "method", "taxDeclaration"))
+      if (incoming.has(field) && !LegacyHistoryPolicy.same(incoming.path(field), record.path("orderSnapshot").path(field)))
+        throw new ApiException(409, "本次请求编号的原审批内容不同，请核对原请求");
+    if (approvalInput.isObject()) for (var field : approvalInput.properties()) {
+      JsonNode expected;
+      if (Set.of("retryVersion", "originalVersion").contains(field.getKey())) expected = record.path("uuid");
+      else if ("retryOriginal".equals(field.getKey())) expected = com.fasterxml.jackson.databind.node.BooleanNode.TRUE;
+      else if ("paymentDetails".equals(field.getKey())) expected = record.path("orderSnapshot").path("paymentDetails");
+      else expected = record.path("orderSnapshot").path("approvalDraft").path(field.getKey());
+      if (expected.isMissingNode() || !LegacyHistoryPolicy.same(expected, field.getValue()))
+        throw new ApiException(409, "无法确认本次审批信息与原请求一致，请核对原审批");
+    }
+    return true;
+  }
+
+  /** No dispatch here: the editor also has a durable request result to commit. */
+  ObjectNode queueEditorLocked(JsonNode priorState, JsonNode state, String orderId, JsonNode input,
+      Actor actor, EditorPreparation prepared) {
+    var previous = load(orderId, true);
+    var prior = findOrder(priorState, orderId);
+    requireVisibleApproval(prior, previous, actor);
+    requireNotTransferred(orderId);
+    requireSubmissionVersion(previous, input, false);
+    if (prior != null) require(APPROVAL_TYPES.contains(prior.path("type").asText())
+        && SUBMITTABLE.contains(prior.path("status").asText()), "仅草稿或待审批的订单可提交飞书审批");
+    var order = approvalOrder(state, orderId);
+    require("审批中".equals(order.path("status").asText()), "订单须提交后才能自动发起飞书审批");
+    var record = newSubmission(prepared.openId(), prepared.approvalCode(), prepared.definition(), order, state,
+        OrderWarehouse.approval(input, prepared.warehouse()), actor).put("status", "QUEUED").put("automatic", true);
+    preserveHistory(previous, record);
+    store(record);
+    return publicRecord(record);
+  }
+
+  ObjectNode editorRecord(JsonNode record, JsonNode order, Actor actor) {
+    if (record == null || record.isNull()) return null;
+    if (!TaxOrderAccess.visible(record.path("orderSnapshot"), actor)
+        || (order != null && !TaxOrderAccess.visible(order, actor))) return null;
+    var result = publicRecord(record);
+    String openId = actor.permissions().contains("business.write") && client.identityReady() ? openId(actor) : "";
+    boolean writer = actor.permissions().contains("business.write");
+    boolean stoppable = order != null && !order.hasNonNull("deletedAt") && !JushuitanDocumentService.isSettlement(order)
+        && APPROVAL_TYPES.contains(order.path("type").asText()) && BusinessService.canStopFinancially(db, order);
+    String status = record.path("status").asText();
+    boolean initiator = !openId.isBlank() && openId.equals(record.path("openId").asText());
+    result.put("canCancel", writer && stoppable && SUBMITTABLE.contains(order.path("status").asText())
+        && (NO_ACTIVE_APPROVAL.contains(status) || (initiator && ("PENDING".equals(status) || recoverable(record)))));
+    result.put("canDelete", writer && stoppable && Set.of("销售订单", "海外提货单").contains(order.path("type").asText())
+        && Set.of("草稿", "审批中", CANCELED_ORDER).contains(order.path("status").asText())
+        && (Set.of("REJECTED", "CANCELED", "DELETED").contains(status) || ("FAILED".equals(status) && !hasInstance(record)))
+        && (!hasInstance(record) || CANCELED_ORDER.equals(order.path("status").asText())));
+    if (initiator && (recoverable(record) || (FeishuApprovalEvidence.retryable(record) && evidenceOrderMatches(record, order)))
+        && record.path("form").isArray() && !record.path("uuid").asText().isBlank())
+      result.put("canRetryOriginal", true).put("originalVersion", record.path("uuid").asText());
+    return result;
+  }
+
   record SettlementPreparation(String openId, String approvalCode, JsonNode definition) {}
 
   SettlementPreparation prepareSettlement(Actor actor) {

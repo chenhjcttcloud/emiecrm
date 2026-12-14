@@ -46,6 +46,10 @@ public class JushuitanService {
     return publicRecord(node, null);
   }
 
+  JsonNode editorRecord(JsonNode record, JsonNode state) {
+    return record == null || record.isNull() ? null : publicRecord(record, state);
+  }
+
   private JsonNode publicRecord(JsonNode node, JsonNode state) {
     ObjectNode result = node.deepCopy();
     result.remove(List.of("snapshot", "busy", "startedAt"));
