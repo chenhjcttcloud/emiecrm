@@ -20,6 +20,7 @@ public class JushuitanService {
   private final ObjectMapper mapper;
   private final TransactionTemplate tx;
   private final boolean sandbox;
+  private final WarehouseProductCatalog warehouseCatalog;
 
   public JushuitanService(CrmRepository db, JushuitanClient client, ObjectMapper mapper,
       org.springframework.transaction.PlatformTransactionManager manager,
@@ -28,6 +29,7 @@ public class JushuitanService {
     this.tx = new TransactionTemplate(manager);
     require(Set.of("sandbox", "production").contains(env), "聚水潭环境配置无效");
     sandbox = env.equals("sandbox");
+    warehouseCatalog = new WarehouseProductCatalog(mapper, env, params -> data(client.query("/open/inventory/query", params)));
   }
 
   public Object config() { return Map.of("configured", client.configured(), "environment", sandbox ? "sandbox" : "production", "changesEnabled", client.changesEnabled(), "uploadsEnabled", client.uploadsEnabled(), "authorization", client.authorizationStatus()); }
@@ -280,6 +282,14 @@ public class JushuitanService {
     throw new ApiException("所选物流公司在该仓库未配置或名称已变化，请核对聚水潭目录后重新提交");
   }
 
+  public JsonNode warehouseProducts(long warehouseId) {
+    require(warehouseId > 0, "请先选择有效的发货仓库");
+    var warehouse = requireWarehouse(warehouseId);
+    return mapper.createObjectNode().put("warehouseId", Long.toString(warehouseId))
+        .put("warehouseName", warehouse.path("name").asText())
+        .set("items", warehouseCatalog.read(warehouseId, db.products()));
+  }
+
   public JsonNode inventory(String sku, long warehouseId) {
     require(!sku.isBlank() && sku.length() <= 40 && !sku.contains(","), "SKU编码无效");
     require(warehouseId > 0, "请先手工选择发货仓库");
@@ -293,8 +303,13 @@ public class JushuitanService {
   }
 
   private JsonNode inventoryAt(String sku, long warehouseId) {
-    return data(client.query("/open/inventory/query", Map.of("sku_ids", sku, "wms_co_id", warehouseId,
+    var rows = data(client.query("/open/inventory/query", Map.of("sku_ids", sku, "wms_co_id", warehouseId,
         "has_lock_qty", true, "page_index", 1, "page_size", 100))).path("inventorys");
+    require(rows.isArray(), "仓库库存查询结果无效，请重新查询");
+    for (var row : rows)
+      require(!row.has("wms_co_id") || Long.toString(warehouseId).equals(row.path("wms_co_id").asText()),
+          "库存记录与所选仓库不符，请重新查询");
+    return rows;
   }
 
   /** Fetch every page before updating. Search import never disables unrelated SKUs. */

@@ -11,7 +11,13 @@ const taxAccounts = {
   'tax-domestic': {canDeclareOverseasTax: false},
   'tax-unassigned': {},
 };
-const scenarios = ['draft', 'pending', 'approved', 'erp', 'credit-task', ...Object.keys(taxAccounts)];
+const editableScenarios = ['draft', 'read-only'];
+const scenarios = [...editableScenarios, 'pending', 'approved', 'erp', 'credit-task', ...Object.keys(taxAccounts)];
+const warehouses = [
+  {id: '101', name: '慢响应仓'}, {id: '102', name: '甲仓'},
+  {id: '103', name: '乙仓'}, {id: '104', name: '重试仓'},
+  {id: '105', name: '返回错误仓号'},
+];
 let scenario, stored;
 let reassigned = false;
 const requests = [], errors = [], unexpected = [];
@@ -19,11 +25,20 @@ const requests = [], errors = [], unexpected = [];
 function fixture() {
   return {revision: 1,
     customers: [{id: 'c1', name: '测试客户', owner: '测试员', balance: 0}],
-    products: [{id: 'p1', name: '测试商品', model: '测试型号', source: 'jushuitan', enabled: true, jstSku: 'TEST', price: 100}],
+    products: [
+      {id: 'p1', name: '测试商品', model: '测试型号', source: 'jushuitan', enabled: true, jstSku: 'TEST', price: 100},
+      {id: 'p2', name: '乙仓商品', source: 'jushuitan', enabled: true, jstSku: 'SKU-B', price: 19},
+      {id: 'p3', name: '停用商品', source: 'jushuitan', enabled: false, jstSku: 'DISABLED', price: 10},
+      {id: 'p4', name: '历史商品', source: 'jushuitan', enabled: true, historicalOnly: true, jstSku: 'OLD', price: 11},
+    ],
     orders: [{id: 'fixture-order', type: '销售订单', status: scenario === 'approved' ? '已批准' : '草稿',
       customerId: 'c1', customer: '测试客户', owner: '测试员', total: 100, paid: 0,
       items: [{product: 'p1', qty: 1, price: 100}], note: '原备注', attachments: [],
-      approvalDraft: {creditFulfillment: true}, created: '2026-12-11 15:00:00', updated: '2026-12-11 15:25:21'}]};
+      approvalDraft: {creditFulfillment: true,
+        ...(editableScenarios.includes(scenario) ? {recipientName: '测试收件人', recipientPhone: '00000000000',
+          recipientProvince: '广东省', recipientCity: '深圳市', recipientDistrict: '龙岗区', recipientAddress: '隔离测试路1号'} : {}),
+        ...(['pending', 'approved', 'erp', 'credit-task'].includes(scenario) ? {warehouseId: '102', warehouseName: '甲仓'} : {})},
+      created: '2026-12-11 15:00:00', updated: '2026-12-11 15:25:21'}]};
 }
 function approval() {
   if (scenario === 'credit-task') return {orderId: 'fixture-order', status: 'FAILED',
@@ -36,7 +51,7 @@ function shipment() {
     soId: 'fixture-original', oId: 123, creditFulfillment: true} : null;
 }
 const server = await createServer({root, configFile: false, logLevel: 'error',
-  server: {host: '127.0.0.1', port: 0},
+  server: {host: '127.0.0.1', port: 0, hmr: false},
   plugins: [{name: 'order-edit-fixture', configureServer(server) {
     server.middlewares.use(async (req, res, next) => {
       if (!req.url.startsWith('/api/')) return next();
@@ -47,7 +62,7 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
         res.end(JSON.stringify(data));
       };
       if (req.method !== 'GET') {
-        if (req.method === 'POST' && path === 'state' && ['erp', 'credit-task'].includes(scenario)) {
+        if (req.method === 'POST' && path === 'state' && [...editableScenarios, 'erp', 'credit-task'].includes(scenario)) {
           const chunks = [];
           for await (const chunk of req) chunks.push(chunk);
           const body = JSON.parse(Buffer.concat(chunks).toString());
@@ -71,10 +86,16 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
         shipments: ship ? {[ship.orderId]: ship} : {}};
       else if (path === 'feishu/approvals') data = record ? [record] : [];
       // Saving annotations must work even while approval submission is unavailable.
-      else if (path === 'feishu/approvals/config') data = {enabled: false, canSubmit: false, salesEnabled: false};
+      else if (path === 'feishu/approvals/config') data = editableScenarios.includes(scenario)
+        ? {enabled: true, canSubmit: true, salesEnabled: true} : {enabled: false, canSubmit: false, salesEnabled: false};
       else if (path === 'jst/shipments') data = ship ? [ship] : [];
-      else if (path === 'jst/config') data = {configured: false, environment: 'sandbox'};
-      else if (path === 'jst/credit-shipping-options') data = {enabled: false, mode: 'CREDIT', shops: [], warehouses: []};
+      else if (path === 'jst/config') data = {configured: editableScenarios.includes(scenario),
+        environment: 'sandbox', uploadsEnabled: scenario === 'draft'};
+      else if (path === 'jst/credit-shipping-options') data = scenario === 'draft'
+        ? {enabled: true, mode: 'CREDIT', accountingMode: 'ON_ACCOUNT_TENDER', shops: [{id: 1, name: '测试店铺'}], warehouses}
+        : {enabled: false, mode: 'CREDIT', shops: [], warehouses: []};
+      else if (path === 'jst/warehouse-products' && scenario === 'read-only' && url.searchParams.get('warehouseId') === '123')
+        data = {warehouseId: '123', items: [{skuId: 'TEST', qty: 4}]};
       else if (path.endsWith('/revisions')) data = {canReopen: false, reason: '', activeRevision: null, rows: []};
       else if (path.endsWith('/history')) data = {entries: []};
       else if (path.endsWith('/flow')) data = {nodes: [], timeline: []};
@@ -90,6 +111,134 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
       return respond(200, data);
     });
   }}]});
+
+async function checkWarehouseProducts(page, dialog, quantity, price) {
+  const add = dialog.getByRole('button', {name: '添加产品明细', exact: true});
+  const submit = dialog.getByRole('button', {name: '提交订单', exact: true});
+  const firstLine = dialog.getByRole('button', {name: '选择产品（第1行）', exact: true});
+  const picker = page.getByRole('dialog', {name: '添加商品', exact: true});
+  const reload = dialog.getByRole('button', {name: '重新加载商品', exact: true});
+  const missing = dialog.getByText('当前仓库无库存记录').first();
+  const lookups = [];
+  let delayedRoute, fail = true;
+  // Hold the first response until after the next selection, including on clients
+  // that abort obsolete requests instead of waiting for their responses.
+  await page.route('**/api/jst/warehouse-products?*', async route => {
+    const request = route.request();
+    const warehouseId = new URL(request.url()).searchParams.get('warehouseId');
+    assert.equal(request.method(), 'GET');
+    lookups.push(warehouseId);
+    if (warehouseId === '101') {
+      delayedRoute = route;
+      return;
+    }
+    if (warehouseId === '104' && fail) {
+      fail = false;
+      return route.fulfill({status: 503, json: {error: '仓库商品读取测试失败'}});
+    }
+    const items = warehouseId === '102' ?
+      [{skuId: 'TEST', qty: 0}, {skuId: 'DISABLED', qty: 9}, {skuId: 'OLD', qty: 3}] :
+      [{skuId: 'SKU-B', qty: 7}];
+    await route.fulfill({json: {warehouseId: warehouseId === '105' ? '102' : warehouseId, items}});
+  });
+  async function warehouse(name) {
+    await dialog.getByRole('button', {name: /^发货仓库，/}).click();
+    await page.getByRole('listbox', {name: '发货仓库'}).getByRole('option').filter({hasText: name}).click();
+  }
+  async function checkProducts(names) {
+    await picker.waitFor();
+    const rows = picker.getByRole('checkbox', {name: /^选择商品 /});
+    assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))),
+      names.map(name => '选择商品 ' + name));
+  }
+  async function closePicker() {
+    await picker.getByRole('button', {name: '关闭商品选择'}).click();
+    await picker.waitFor({state: 'detached'});
+  }
+  await add.click();
+  await checkProducts(['测试商品', '乙仓商品']);
+  await closePicker();
+  assert.deepEqual(lookups, [], 'An unselected warehouse should use the existing catalog');
+  await dialog.getByRole('button', {name: /^聚水潭店铺，/}).click();
+  await page.getByRole('listbox', {name: '聚水潭店铺'}).getByRole('option').filter({hasText: '测试店铺'}).click();
+
+  const slowRequest = page.waitForRequest(request => request.url().endsWith('/jst/warehouse-products?warehouseId=101'));
+  await warehouse('慢响应仓');
+  await slowRequest;
+  assert(await add.isDisabled() && await firstLine.isDisabled() && await submit.isDisabled());
+  await warehouse('甲仓');
+  await add.click();
+  await delayedRoute.fulfill({json: {warehouseId: '101', items: [{skuId: 'SKU-B', qty: 7}]}});
+  await checkProducts(['测试商品']);
+  const zeroStock = picker.getByRole('row').filter({hasText: '测试商品'});
+  await picker.getByRole('columnheader', {name: '实物库存'}).waitFor();
+  await zeroStock.getByRole('cell', {name: '0', exact: true}).waitFor();
+  assert(await zeroStock.getByRole('checkbox', {name: '选择商品 测试商品'}).isEnabled());
+  await closePicker();
+  assert.equal(await missing.count(), 0);
+  assert(await submit.isEnabled(), 'A zero physical quantity is still a stock record');
+
+  await warehouse('乙仓');
+  await missing.waitFor();
+  assert(await submit.isDisabled(), 'A mismatched line blocks formal submission');
+  assert(await dialog.getByRole('button', {name: '移除产品明细（第1行）'}).isEnabled());
+  assert.match(await firstLine.innerText(), /测试商品/);
+  assert.equal(await quantity.inputValue(), '2');
+  assert.equal(await price.inputValue(), '42.8333');
+  await firstLine.click();
+  await checkProducts(['乙仓商品']);
+  await picker.getByRole('checkbox', {name: '选择商品 乙仓商品'}).check();
+  await picker.getByRole('button', {name: '添加所选商品'}).click();
+  await picker.waitFor({state: 'detached'});
+  await dialog.getByRole('button', {name: '移除产品明细（第1行）'}).click();
+  await missing.waitFor({state: 'hidden'});
+  assert.match(await firstLine.innerText(), /乙仓商品/);
+  await quantity.fill('3');
+  await price.fill('18.75');
+  assert(await submit.isEnabled(), 'Removing the mismatched product should unlock submission');
+
+  await warehouse('重试仓');
+  await reload.waitFor();
+  assert(await add.isDisabled() && await firstLine.isDisabled() && await submit.isDisabled());
+  await reload.click();
+  await add.click();
+  await checkProducts(['乙仓商品']);
+  await closePicker();
+  await warehouse('请选择发货仓库');
+  await add.click();
+  await checkProducts(['测试商品', '乙仓商品']);
+  await closePicker();
+
+  await warehouse('返回错误仓号');
+  await reload.waitFor();
+  assert(await add.isDisabled() && await firstLine.isDisabled() && await submit.isDisabled());
+  const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/state' && response.request().method() === 'POST');
+  await dialog.getByRole('button', {name: '保存草稿', exact: true}).click();
+  assert.equal((await saved).status(), 200);
+  await dialog.waitFor({state: 'detached'});
+  assert.deepEqual(lookups, ['101', '102', '103', '104', '104', '105']);
+  assert.equal(stored.orders[0].status, '草稿');
+  assert.equal(stored.orders[0].approvalDraft.warehouseId, '105');
+  assert.deepEqual(stored.orders[0].items, [{product: 'p2', qty: '3', price: '18.75'}]);
+}
+
+async function checkReadOnlyWarehouse(page, dialog) {
+  await dialog.getByRole('button', {name: /^发货仓库，/}).click();
+  await page.getByRole('listbox', {name: '发货仓库'}).getByRole('option').filter({hasText: '测试仓库'}).click();
+  await dialog.getByText('测试仓库 · 1 种商品有库存记录').waitFor();
+  assert(await dialog.getByRole('button', {name: /^聚水潭店铺，/}).isDisabled());
+  assert(await dialog.getByRole('button', {name: '添加产品明细'}).isEnabled());
+  const submit = dialog.getByRole('button', {name: '提交订单', exact: true});
+  if (await submit.isEnabled()) {
+    await submit.click();
+    await dialog.getByRole('alert').filter({hasText: '聚水潭账期推送设置暂不可用'}).waitFor();
+  }
+  await dialog.getByRole('button', {name: '保存草稿', exact: true}).click();
+  await dialog.waitFor({state: 'detached'});
+  assert.equal(stored.orders[0].status, '草稿');
+  assert.equal(stored.orders[0].approvalDraft.warehouseId, '123');
+  assert.equal(stored.orders[0].approvalDraft.warehouseName, '测试仓库');
+}
 
 async function checkNewOrder(page, allowed) {
   await page.getByRole('button', {name: '新建销售订单', exact: true}).click();
@@ -173,21 +322,31 @@ try {
       continue;
     }
     await page.locator('.order-menu-trigger').first().click();
-    const menuLabel = scenario === 'draft' ? '编辑' : '修改备注和附件';
+    const editable = editableScenarios.includes(scenario);
+    const menuLabel = editable ? '编辑' : '修改备注和附件';
     await page.getByRole('group', {name: '订单操作', exact: true}).getByRole('button', {name: menuLabel, exact: true}).click();
     const dialog = page.getByRole('dialog', {name: '订单与收款表单', exact: true});
     await dialog.waitFor();
-    assert.equal(await dialog.locator('h2').innerText(), scenario === 'draft' ? '编辑订单' : '修改订单备注和附件');
+    assert.equal(await dialog.locator('h2').innerText(), editable ? '编辑订单' : '修改订单备注和附件');
     const quantity = dialog.getByRole('spinbutton', {name: '数量', exact: true});
     const price = dialog.getByRole('spinbutton', {name: '销售价', exact: true});
-    assert.equal(await quantity.isDisabled(), scenario !== 'draft');
-    assert.equal(await price.isDisabled(), scenario !== 'draft');
+    assert.equal(await quantity.isDisabled(), !editable);
+    assert.equal(await price.isDisabled(), !editable);
     const note = dialog.getByLabel('备注', {exact: true});
     await note.fill('输入验证');
     assert.equal(await note.inputValue(), '输入验证');
     if (scenario === 'draft') {
       await quantity.fill('2'); await price.fill('42.8333');
       assert.equal(await quantity.inputValue(), '2'); assert.equal(await price.inputValue(), '42.8333');
+      await checkWarehouseProducts(page, dialog, quantity, price);
+      assert.deepEqual(stored.products, before.products);
+    } else if (scenario === 'read-only') {
+      await checkReadOnlyWarehouse(page, dialog);
+      assert.deepEqual(stored.orders[0].items, before.orders[0].items);
+      assert.deepEqual(stored.products, before.products);
+    } else {
+      assert.equal(requests.some(request => request.scenario === scenario && request.path === 'jst/warehouse-products'), false,
+        'A locked order with an existing warehouse must not request a new product catalog');
     }
     if (['erp', 'credit-task'].includes(scenario)) {
       assert.match(await dialog.locator('.approval-lock-note').innerText(), /聚水潭推送任务，核心信息暂时锁定/);
@@ -200,13 +359,14 @@ try {
       assert.deepEqual({...stored.orders[0], note: before.orders[0].note, updated: before.orders[0].updated}, before.orders[0]);
       assert.deepEqual(stored.customers, before.customers); assert.deepEqual(stored.products, before.products);
     }
-    reports.push({scenario, coreEditable: scenario === 'draft', noteEditable: true});
+    reports.push({scenario, coreEditable: editable, noteEditable: true});
     await context.close();
   }
   assert.deepEqual(errors, []); assert.deepEqual(unexpected, []);
   const writes = requests.filter(request => request.method !== 'GET');
-  assert.equal(writes.length, 2); assert(writes.every(request => request.path === 'state'));
-  console.log(JSON.stringify({passed: true, reports, syntheticAnnotationSaves: writes.length, approvalOrErpWrites: 0}, null, 2));
+  assert.deepEqual(writes.map(request => request.scenario), [...editableScenarios, 'erp', 'credit-task']);
+  assert(writes.every(request => request.path === 'state'));
+  console.log(JSON.stringify({passed: true, reports, syntheticAnnotationSaves: 2, syntheticDraftSaves: 2, approvalOrErpWrites: 0}, null, 2));
 } finally {
   await browser?.close(); await server.close();
 }

@@ -61,6 +61,127 @@ class JushuitanServiceTest {
   verify(client).query(eq("/open/inventory/query"),argThat(b-> b instanceof Map<?,?> values
       && Long.valueOf(10048859).equals(values.get("wms_co_id")) && Boolean.TRUE.equals(values.get("has_lock_qty"))));
  }
+ private ObjectNode catalogSku(String sku) {
+  return m.createObjectNode().put("id","p-"+sku).put("jstSku",sku).put("jstEnvironment","sandbox")
+      .put("source","jushuitan").put("enabled",true);
+ }
+ private ObjectNode stockRow(long warehouse, String sku, int qty) {
+  return m.createObjectNode().put("wms_co_id",warehouse).put("sku_id",sku).put("qty",qty);
+ }
+ private ObjectNode inventoryPage(boolean more, JsonNode... rows) {
+  var result=m.createObjectNode().put("code",0);
+  result.putObject("data").put("has_next",more).putArray("inventorys").addAll(Arrays.asList(rows));
+  return result;
+ }
+ @Test void warehouseProductsRejectUnknownOrInactiveWarehousesBeforeQueryingStock() throws Exception {
+  when(db.products()).thenReturn(m.createArrayNode().add(catalogSku("A")));
+  when(client.query(eq("/open/wms/partner/query"),any())).thenReturn(json("""
+    {"code":0,"data":{"has_next":false,"datas":[{"wms_co_id":1,"status":"停用"}]}}
+    """));
+  for(long id:new long[]{0,1,2})assertThrows(ApiException.class,()->service.warehouseProducts(id));
+  verify(client,never()).query(eq("/open/inventory/query"),any());
+ }
+ @Test void inventoryFromAnotherWarehouseCannotValidateAnUpload() throws Exception {
+  when(client.query(eq("/open/inventory/query"),any())).thenReturn(inventoryPage(false,stockRow(2,"A",5)));
+  assertThrows(ApiException.class,()->service.inventory("A",10048859));
+  assertEquals("FAILED",service.submit("o1",input(),admin).path("status").asText());
+  verify(client,never()).upload(any());
+ }
+ @Test void warehouseProductsUseOnlyCurrentCatalogSkusAndKeepZeroStockAcrossPages() {
+  when(db.products()).thenReturn(m.createArrayNode().add(catalogSku("001")).add(catalogSku("B")).add(catalogSku("C"))
+      .add(catalogSku("other").put("jstEnvironment","production")).add(catalogSku("old").put("historicalOnly",true))
+      .add(catalogSku("off").put("enabled",false)).add(catalogSku("local").put("source","manual"))
+      .add(catalogSku("")).add(catalogSku("X,Y")));
+  var pages=new ArrayList<Integer>();
+  when(client.query(eq("/open/inventory/query"),any())).thenAnswer(call->{
+   JsonNode params=m.valueToTree(call.getArgument(1,Object.class));
+   assertEquals(10048859L,params.path("wms_co_id").longValue());
+   assertTrue(params.path("has_lock_qty").booleanValue());
+   assertEquals(Set.of("001","B","C"),Set.of(params.path("sku_ids").asText().split(",")));
+   int page=params.path("page_index").intValue();pages.add(page);
+   return page==1?inventoryPage(true,stockRow(10048859,"001",0).put("cost_price",200))
+       :inventoryPage(false,stockRow(10048859,"B",5));
+  });
+  var result=service.warehouseProducts(10048859);
+  assertEquals(List.of(1,2),pages);
+  assertEquals("10048859",result.path("warehouseId").textValue());
+  assertEquals("主仓",result.path("warehouseName").textValue());
+  var items=result.path("items");
+  assertTrue(items.isArray());assertEquals(2,items.size());
+  var quantities=new HashMap<String,Integer>();
+  for(var item:items) {
+   assertFalse(item.has("cost_price"));assertTrue(item.path("qty").isNumber());
+   quantities.put(item.path("skuId").textValue(),item.path("qty").intValue());
+  }
+  assertEquals(Map.of("001",0,"B",5),quantities);
+  verify(db,never()).state(any(JsonNode.class));verify(client,never()).upload(any());
+ }
+ @Test void warehouseProductsSplitCatalogAtOneHundredAndAcceptEmptyResults() {
+  var catalog=m.createArrayNode();
+  var expected=new HashSet<String>();
+  for(int i=0;i<101;i++){expected.add("SKU-"+i);catalog.add(catalogSku("SKU-"+i));}
+  when(db.products()).thenReturn(catalog);
+  var batches=new ArrayList<Integer>();
+  when(client.query(eq("/open/inventory/query"),any())).thenAnswer(call->{
+   JsonNode params=m.valueToTree(call.getArgument(1,Object.class));
+   assertEquals(10048859L,params.path("wms_co_id").longValue());
+   assertEquals(1,params.path("page_index").intValue());
+   var requested=params.path("sku_ids").asText().split(",");
+   batches.add(requested.length);
+   for(var sku:requested)assertTrue(expected.remove(sku),sku);
+   return inventoryPage(false);
+  });
+  assertEquals(m.createArrayNode(),service.warehouseProducts(10048859).path("items"));
+  assertTrue(expected.isEmpty());assertEquals(List.of(100,1),batches);
+ }
+ @Test void warehouseProductsCacheIsScopedToBothWarehouseAndSkuMembership() throws Exception {
+  when(client.query(eq("/open/wms/partner/query"),any())).thenReturn(json("""
+    {"code":0,"data":{"has_next":false,"datas":[{"wms_co_id":1,"status":"生效"},{"wms_co_id":2,"status":"生效"}]}}
+    """));
+  when(db.products()).thenReturn(m.createArrayNode().add(catalogSku("A")));
+  when(client.query(eq("/open/inventory/query"),any())).thenReturn(
+      inventoryPage(false,stockRow(1,"A",6)),inventoryPage(false),inventoryPage(false,stockRow(1,"B",8)));
+  var first=service.warehouseProducts(1);
+  assertEquals(6,first.path("items").get(0).path("qty").intValue());
+  assertEquals(first,service.warehouseProducts(1));
+  assertEquals(m.createArrayNode(),service.warehouseProducts(2).path("items"));
+  assertEquals(first,service.warehouseProducts(1));
+  when(db.products()).thenReturn(m.createArrayNode().add(catalogSku("B")));
+  assertEquals("B",service.warehouseProducts(1).path("items").get(0).path("skuId").textValue());
+  when(client.query(eq("/open/wms/partner/query"),any())).thenReturn(json("""
+    {"code":0,"data":{"has_next":false,"datas":[{"wms_co_id":1,"status":"停用"}]}}
+    """));
+  assertThrows(ApiException.class,()->service.warehouseProducts(1));
+  verify(client,times(3)).query(eq("/open/inventory/query"),any());
+ }
+ @Test void malformedInventoryWrongWarehouseAndUnexpectedOrDuplicateSkusAreNeverCached() throws Exception {
+  when(db.products()).thenReturn(m.createArrayNode().add(catalogSku("A")));
+  var row=stockRow(10048859,"A",1);
+  for(var bad:List.of(
+      json("{\"code\":0,\"data\":{\"inventorys\":[]}}"),
+      json("{\"code\":0,\"data\":{\"inventorys\":[],\"has_next\":0}}"),
+      json("{\"code\":0,\"data\":{\"inventorys\":{},\"has_next\":false}}"),
+      json("{\"code\":0,\"data\":{\"inventorys\":[],\"has_next\":false,\"page_index\":2}}"),
+      json("{\"code\":0,\"data\":{\"inventorys\":[],\"has_next\":false,\"data_count\":1}}"),
+      inventoryPage(true),inventoryPage(true,row),
+      inventoryPage(false,row.deepCopy().putNull("wms_co_id")),inventoryPage(false,stockRow(2,"A",1)),
+      inventoryPage(false,row.deepCopy().putNull("sku_id")),inventoryPage(false,stockRow(10048859,"a",1)),
+      inventoryPage(false,row.deepCopy().put("qty","1")),inventoryPage(false,row,row))) {
+   when(client.query(eq("/open/inventory/query"),any())).thenReturn(bad);
+   assertThrows(ApiException.class,()->service.warehouseProducts(10048859),bad::toString);
+  }
+  when(client.query(eq("/open/inventory/query"),any())).thenReturn(inventoryPage(false,row));
+  assertEquals(1,service.warehouseProducts(10048859).path("items").size());
+ }
+ @Test void failedPageDoesNotPublishPartialResultsOrPreventRetry() {
+  when(db.products()).thenReturn(m.createArrayNode().add(catalogSku("A")).add(catalogSku("B")));
+  when(client.query(eq("/open/inventory/query"),any())).thenReturn(inventoryPage(true,stockRow(10048859,"A",1)))
+      .thenThrow(new ApiException("第二页不可用")).thenReturn(inventoryPage(false,stockRow(10048859,"B",2)));
+  assertThrows(ApiException.class,()->service.warehouseProducts(10048859));
+  var items=service.warehouseProducts(10048859).path("items");
+  assertEquals(1,items.size());assertEquals("B",items.get(0).path("skuId").textValue());
+  verify(client,times(3)).query(eq("/open/inventory/query"),any());
+ }
  @Test void invalidWarehouseNeverUploads() throws Exception {
   var request=(ObjectNode)input();request.put("warehouseId",999);
   assertEquals("FAILED",service.submit("o1",request,admin).path("status").asText());

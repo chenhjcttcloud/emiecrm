@@ -101,7 +101,7 @@ try {
       const item = {route: pathname, orderId: id, taxDeclaration: order?.taxDeclaration === true};
       laneRequests.push(item); requests.push(item);
     });
-    // The fixture deliberately has no ERP connection. Only these two read-only
+    // The fixture deliberately has no ERP connection. Only these read-only
     // catalog responses are supplied in the ordinary lane so its form can be
     // completed. Both business POST routes still reach the real CRM API.
     if (!tax) {
@@ -110,6 +110,9 @@ try {
         shops: [{id: 901, name: 'UI只读测试店铺'}], warehouses: [{id: 902, name: 'UI只读测试仓库'}],
       }}));
       await page.route('**/api/jst/logistics-companies?*', route => route.fulfill({json: []}));
+      await page.route('**/api/jst/warehouse-products?warehouseId=902', route => route.fulfill({json: {
+        warehouseId: '902', items: [{skuId: product.jstSku, qty: 1}],
+      }}));
     }
     try {
       const dialog = await fillOrder(page, tax);

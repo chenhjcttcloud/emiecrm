@@ -3,6 +3,10 @@
 .order-warehouse-picker .read-field{margin-bottom:8px}
 .order-warehouse-picker .form-hint{margin:6px 0 0}
 .order-warehouse-error{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:#b57570;font-size:12px;line-height:1.7;margin:8px 0}
+.warehouse-products-note,.bulk-products .warehouse-products-note{margin:0 0 10px;color:#526384;font-size:12px;line-height:1.65;overflow-wrap:anywhere}
+.warehouse-products-warning{margin-top:4px;color:#b74b31}
+.line-row .product-batch-trigger[aria-invalid=true]{border-color:#d58769;background:#fff7f2}
+.bulk-product-table .warehouse-qty{white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
 .order-credit-policy{margin:0 0 12px;padding:12px 14px;border:1px solid #e3e9fb;border-radius:10px;background:#f7f9ff;color:#526384;font-size:12px;line-height:1.7;overflow-wrap:anywhere}
 .order-credit-policy strong{font-weight:600;color:#354b7d}
 .order-credit-policy p{margin:3px 0 0}

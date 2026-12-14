@@ -75,4 +75,29 @@ class JushuitanInventoryControllerTest {
     doReturn(new Actor("forbidden","无权限",Set.of())).when(auth).actor(any());
     mvc.perform(get("/api/jst/logistics-companies").param("warehouseId","15136229")).andExpect(status().isForbidden());
   }
+
+  @Test void warehouseProductsRequireBusinessReadBeforeValidatingOrLookingUpTheWarehouse() throws Exception {
+    when(auth.actor(any())).thenThrow(new ApiException(401, "请先登录"));
+    mvc.perform(get("/api/jst/warehouse-products")).andExpect(status().isUnauthorized());
+    doReturn(new Actor("forbidden", "无权限", Set.of())).when(auth).actor(any());
+    mvc.perform(get("/api/jst/warehouse-products").param("warehouseId", "15136229"))
+        .andExpect(status().isForbidden());
+    verifyNoInteractions(service);
+  }
+
+  @Test void warehouseProductsAcceptOnlyExactPositiveIdentifiersAndPreserveTheResponse() throws Exception {
+    String path = "/api/jst/warehouse-products";
+    mvc.perform(get(path)).andExpect(status().isBadRequest());
+    for (String raw : new String[]{"", "0", "-1", "01", "1.0", "1e3", "true", "+1", " 1", "9223372036854775808"})
+      mvc.perform(get(path).param("warehouseId", raw)).andExpect(status().isBadRequest());
+    verifyNoInteractions(service);
+
+    var result = new ObjectMapper().readTree("""
+        {"warehouseId":"9223372036854775807","items":[{"skuId":"001","qty":0}]}
+        """);
+    when(service.warehouseProducts(Long.MAX_VALUE)).thenReturn(result);
+    mvc.perform(get(path).param("warehouseId", Long.toString(Long.MAX_VALUE)))
+        .andExpect(status().isOk()).andExpect(content().json(result.toString()));
+    verify(service).warehouseProducts(Long.MAX_VALUE);
+  }
 }

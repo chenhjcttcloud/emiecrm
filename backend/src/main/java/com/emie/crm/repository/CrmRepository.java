@@ -47,6 +47,12 @@ public class CrmRepository {
     return rows.isEmpty() ? NullNode.instance : parse((String) rows.getFirst().get("payload"));
   }
 
+  /** Warehouse selection only needs the catalog, never the full order and customer history. */
+  public JsonNode products() {
+    return jdbc.query("SELECT JSON_EXTRACT(payload, '$.products') FROM state WHERE id=1",
+        rs -> rs.next() ? parse(rs.getString(1)) : mapper.createArrayNode());
+  }
+
   /** Serialize with business writes without transferring or parsing the unused JSON snapshot. */
   public void lockState() {
     jdbc.queryForList("SELECT id FROM state WHERE id=1 FOR UPDATE");

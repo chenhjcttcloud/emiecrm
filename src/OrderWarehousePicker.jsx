@@ -14,10 +14,12 @@ export default function OrderWarehousePicker({api,value={},disabled=false,logist
  useEffect(()=>{
   if(disabled)return;
   let active=true;setLoading(true);setError('');setMessage('');setTerms({mode:'UNCONFIGURED',description:''});setReady(false);setLoaded(false);
-  api(credit?'jst/credit-shipping-options':'jst/warehouses').then(result=>{
+  api(credit?'jst/credit-shipping-options':'jst/warehouses').then(async result=>{
+   if(!active)return;
    if(credit&&(!result||typeof result!=='object'||Array.isArray(result)||result.mode!=='CREDIT'||typeof result.enabled!=='boolean'))throw Error('账期推送设置格式无效，请重试');
    if(credit&&result.enabled&&!['NATIVE_CREDIT','ON_ACCOUNT_TENDER'].includes(result.accountingMode))throw Error('账期会计口径尚未确认，请核对推送设置。');
-   const source=credit?result.warehouses??[]:result;
+   // Read-only connections can still plan a draft. Shop and submission readiness stay locked.
+   const source=!credit?result:result.enabled?result.warehouses??[]:await api('jst/warehouses');
    if(!Array.isArray(source)||(credit&&!Array.isArray(result.shops??[])))throw Error('发货选项格式无效，请重试');
    function choices(list,label){
     const next=[],seen=new Set();
@@ -75,7 +77,7 @@ export default function OrderWarehousePicker({api,value={},disabled=false,logist
    <input type="hidden" name="shopId" value={shopId}/><input type="hidden" name="shopName" value={shopId?shopName:''}/>
    <input type="hidden" name="creditFulfillment" value="true"/><input type="hidden" name="creditShippingReady" value={ready&&!loading&&!error?'true':'false'}/>
    <input type="hidden" name="creditShippingChoiceValid" value={shopUnavailable||unavailable?'false':'true'}/></>}
-  <OrderSelect label="发货仓库" required={credit} value={warehouseId} options={options} onChange={change} disabled={loading||(credit&&!ready)}
+  <OrderSelect label="发货仓库" required={credit} value={warehouseId} options={options} onChange={change} disabled={loading||!loaded}
    placeholder={loading?'正在加载仓库…':credit?'请选择发货仓库':'请选择发货仓库（选填）'} searchPlaceholder="搜索仓库名称或编号"/>
   <input type="hidden" name="warehouseId" value={warehouseId}/><input type="hidden" name="warehouseName" value={warehouseId?name:''}/>
   {credit&&<OrderLogisticsPicker api={api} value={draft} warehouseId={warehouseId} disabled={logisticsLocked} onChange={onChange}/>}

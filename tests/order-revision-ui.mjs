@@ -131,6 +131,11 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
         else if (path === 'jst/credit-shipping-options') data = {enabled: true, mode: 'CREDIT',
           accountingMode: 'ON_ACCOUNT_TENDER', creditTermDescription: '隔离测试账期设置',
           shops: [{id: 15, name: '测试员'}], warehouses: [{id: 1, name: '测试仓库'}]};
+        else if (path === 'jst/warehouse-products') {
+          assert(reopened || ['direct', 'non-credit'].includes(scenario), 'Never query a warehouse for a locked revision');
+          assert.equal(url.searchParams.get('warehouseId'), '1');
+          data = {warehouseId: '1', items: [{skuId: 'TEST', qty: 0}]};
+        }
         else if (path.endsWith('/history')) data = {entries: []};
         else if (path.endsWith('/flow')) data = {nodes: [], timeline: []};
         else if (['auth/feishu/config', 'feishu/receipt-approvals/config', 'tax-transfers/config'].includes(path)) data = {enabled: false};
@@ -213,6 +218,7 @@ try {
       }
       await page.waitForFunction(() => !document.querySelector('input[aria-label="数量"]').disabled);
       for (const field of coreFields) assert.equal(await field.isDisabled(), false);
+      await dialog.getByText('测试仓库 · 1 种商品有库存记录').waitFor();
       if (!['direct','non-credit'].includes(scenario)) assert.match(await panel.innerText(), /保留原\s*CRM\s*单号/);
       await quantity.fill('3'); await price.fill('42.8333');
       await customer.click();
