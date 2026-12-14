@@ -12,6 +12,7 @@ import {fileURLToPath} from 'node:url';
 import {resolve, extname} from 'node:path';
 import {gzipSync} from 'node:zlib';
 import {performance} from 'node:perf_hooks';
+import {fixtureEditorContext,fixtureApplyEditorCommand} from './order-editor-fixture.mjs';
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -35,6 +36,7 @@ function syntheticState() {
 }
 const initial = process.env.UI_FIXTURE_STATE ? JSON.parse(await readFile(process.env.UI_FIXTURE_STATE, 'utf8')) : syntheticState();
 let stored = structuredClone(initial), approvalGeneration = 0, account = 'a';
+let editorBehavior='success',editorFormal=false,reservations=0,editorLookupFailure=0;const editorLedger=new Map();
 const requests = [], unexpected = [], forbidden = [], browserErrors = [], reports = [];
 let inFlight = 0, lastRequestAt = 0;
 const html = old ? '<!doctype html><html><head><meta charset="utf-8"><script type="module" src="/fixture.js"></script><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div></body></html>' : await readFile(resolve(root, 'dist/index.html'), 'utf8');
@@ -82,11 +84,34 @@ const server = createServer(async (req, res) => {
           record.submittedRevision = JSON.parse(Buffer.concat(chunks).toString()).revision;
           return respond(409, {error: '数据已更新，请重新打开表单'});
         }
+        if (path === 'orders/number-reservations') {
+          const chunks=[];for await(const chunk of req)chunks.push(chunk);reservations++;
+          return respond(200,{orderNumber:'N261214'+String(9000+reservations)});
+        }
+        const editor=/^orders\/([^/]+)\/editor-(draft|submit)$/.exec(path);
+        if(editor){
+          const chunks=[];for await(const chunk of req)chunks.push(chunk);const bytes=Buffer.concat(chunks);record.bodyBytes=bytes.length;record.body=JSON.parse(bytes.toString());
+          const body=record.body;assert.equal(body.order.id,decodeURIComponent(editor[1]));
+          assert.deepEqual(Object.keys(body).filter(key=>['data','state','orders','customers','products'].includes(key)),[]);
+          const ledgerKey=account+':'+body.requestId;
+          if(editorLedger.has(ledgerKey))return respond(200,editorLedger.get(ledgerKey));
+          if(editorBehavior==='unknown-missing')return respond(503,{error:'合成请求结果暂未确认'});
+          if(body.baseOrderEtag!==null&&!stored.orders.some(order=>order.id===body.order.id))return respond(404,{error:'订单不存在'});
+          try{const applied=fixtureApplyEditorCommand(stored,body,editor[2]);stored=applied.state;editorLedger.set(ledgerKey,applied.result);
+            if(editorBehavior==='unknown-committed')return respond(503,{error:'合成响应丢失'});
+            return respond(200,applied.result);
+          }catch(error){return respond(error.status||500,{error:error.message})}
+        }
         if (path === 'logout') return respond(200, {ok: true});
         forbidden.push({path, method: req.method}); return respond(405, {error: 'Fixture forbids writes'});
       }
       await delay(path === 'state' ? 100 : 10);
       if (path === 'state') return respond(200, url.searchParams.get('knownRevision') === String(stored.revision) ? {unchanged: true, revision: stored.revision} : stored);
+      if(path==='orders/editor-context'){
+        try{return respond(200,fixtureEditorContext(stored,{orderId:url.searchParams.get('orderId')||undefined}))}
+        catch(error){return respond(error.status||500,{error:error.message})}
+      }
+      if(/^orders\/[^/]+\/editor-requests\//.test(path)){if(editorLookupFailure)return respond(editorLookupFailure,{error:'合成恢复查询暂时失败'});const id=decodeURIComponent(path.split('/').at(-1));const result=editorLedger.get(account+':'+id);return respond(200,result?{found:true,...result}:{found:false})}
       if (path === 'orders/list') return respond(200, orderPage(url));
       if (path === 'sales/items') return respond(200, itemPage());
       if (path === 'dashboard/sales') return respond(200, dashboard);
@@ -95,9 +120,11 @@ const server = createServer(async (req, res) => {
       if (path === 'feishu/approvals') return respond(200, stored.orders.slice(1, 16).map((o, i) => ({orderId: o.id,
         status: 'APPROVED', instanceCode: 'fixture-' + approvalGeneration + '-' + i, canCancel: false, canDelete: false})));
       if (path === 'status') return respond(200, {setup: true, loginRequired: true, testMode: true});
+      if(path==='system/payment-methods')return respond(200,editorFormal?[{id:'bank',name:'银行转账',status:'启用'}]:[]);
       if (path === 'jst/config') return respond(200, {configured: false, environment: 'sandbox'});
-      if (path === 'jst/credit-shipping-options') return respond(200, {enabled: false, mode: 'CREDIT', shops: [], warehouses: []});
-      if (path === 'feishu/approvals/config') return respond(200, {enabled: false, required: true, canSubmit: false, salesEnabled: false});
+      if(path==='jst/warehouse-products')return respond(200,{warehouseId:url.searchParams.get('warehouseId'),items:stored.products.map(product=>({skuId:product.jstSku,qty:10}))});
+      if (path === 'jst/credit-shipping-options') return respond(200, {enabled: editorFormal, mode: 'CREDIT',accountingMode:'ON_ACCOUNT_TENDER', shops: [{id:1,name:'测试店铺'}], warehouses: [{id:123,name:'测试仓库'}]});
+      if (path === 'feishu/approvals/config') return respond(200, {enabled: editorFormal, required: true, canSubmit: editorFormal, salesEnabled: editorFormal,salesRecipientRequired:true,salesDiscountRequired:false});
       if (path === 'feishu/receipt-approvals/config') return respond(200, {enabled: false, required: false});
       if (['auth/feishu/config', 'tax-transfers/config'].includes(path)) return respond(200, {enabled: false});
       if (['system/users', 'system/payment-methods', 'feishu/receipt-approvals', 'tax-transfers', 'jst/shipments', 'jst/warehouses', 'jst/logistics-companies'].includes(path)) return respond(200, []);
@@ -129,7 +156,7 @@ try {
       new MutationObserver(() => {if ([...document.querySelectorAll('.empty[role="status"]')].some(e => e.textContent.includes('正在加载数据'))) window.__blockedSeen = true;}).observe(document, {childList: true, subtree: true});
     });
     const page = await context.newPage(); page.setDefaultTimeout(30_000);
-    page.on('pageerror', error => browserErrors.push(error.message));
+    page.on('pageerror',error=>{browserErrors.push(error.message);console.error('Browser error:',error.message)});
     if (profile !== 'fast') {
       const cdp = await context.newCDPSession(page); await cdp.send('Network.enable');
       await cdp.send('Network.emulateNetworkConditions', {offline: false, latency: 80, downloadThroughput: 500000, uploadThroughput: 1000000});
@@ -306,6 +333,107 @@ try {
     reports.push({step: 'order-page-size', checks, customerPaginationUnchanged: true, persistedAcrossModulesAndReload: true,
       accountIsolation: true, invalidStorageFallback: true, backendPageClamp: true});
   }
+  async function checkCompactEditor() {
+    stored=syntheticState(); account='a'; editorFormal=true; editorBehavior='success'; editorLedger.clear();
+    const fixture=await newPage(),p=fixture.page;
+    const dialog=p.getByRole('dialog',{name:'订单与收款表单',exact:true});
+    const results=[];
+    async function restart(){stored=syntheticState();editorLedger.clear();editorBehavior='success';await p.goto(fixture.url);await p.reload();await p.locator('.order-id-link').first().waitFor();await settled(p)}
+    async function select(label,text){await dialog.getByRole('button',{name:new RegExp('^'+label+'，')}).click();await p.getByRole('listbox',{name:label,exact:true}).getByRole('option').filter({hasText:text}).first().click()}
+    async function newForm(formal=false){
+      await p.getByRole('button',{name:'新建销售订单',exact:true}).click();await dialog.waitFor();
+      await select('客户名称','测试客户0');
+      if(formal){await select('聚水潭店铺','测试店铺');await select('发货仓库','测试仓库')}
+      await dialog.getByRole('button',{name:'添加产品明细',exact:true}).click();
+      const picker=p.getByRole('dialog',{name:'添加商品',exact:true});
+      await picker.getByRole('checkbox',{name:'选择商品 测试商品0',exact:true}).check();await picker.getByRole('button',{name:'添加所选商品',exact:true}).click();
+      await dialog.getByRole('spinbutton',{name:'数量',exact:true}).fill('2.333333');await dialog.getByRole('spinbutton',{name:'销售价',exact:true}).fill('0.002612');
+      await dialog.getByLabel('备注',{exact:true}).fill('compact mine');
+      if(formal){
+        for(const [label,value]of [['省份','广东省'],['城市','深圳市'],['区 / 县','南山区']]){await dialog.getByRole('button',{name:new RegExp('^'+label+'，')}).click();const search=p.getByRole('combobox',{name:'搜索或填写'+label,exact:true});await search.fill(value);await search.press('Enter')}
+        await dialog.getByRole('textbox',{name:'详细地址',exact:true}).fill('合成地址1号');
+      }
+      await settled(p);
+    }
+    async function editFirst(){
+      await p.locator('.order-menu-trigger').first().click();await p.getByRole('group',{name:'订单操作',exact:true}).getByRole('button',{name:'编辑',exact:true}).click();await dialog.waitFor();await settled(p);
+    }
+    async function clickSave(status=200,label='保存草稿'){
+      const [response]=await Promise.all([p.waitForResponse(r=>/\/editor-(draft|submit)$/.test(new URL(r.url()).pathname)&&r.request().method()==='POST'),dialog.getByRole('button',{name:label,exact:true}).click()]);
+      assert.equal(response.status(),status);await settled(p);return response;
+    }
+    function noFullSince(first,name){const calls=requests.slice(first);assert.equal(calls.some(r=>r.path==='state'||r.path==='jst/shipments'),false,name+': compact must never fetch/save complete state or all shipments');const writes=calls.filter(r=>/^orders\/.*\/editor-(draft|submit)$/.test(r.path));assert(writes.every(r=>r.bodyBytes<10_000),name+': one-order byte budget');results.push({name,stateRequests:0,orderWrites:writes.length,maxBodyBytes:Math.max(0,...writes.map(r=>r.bodyBytes))})}
+    try{
+      await restart();let first=requests.length;
+      await newForm(true);stored={...stored,revision:stored.revision+1,orders:stored.orders.map((row,i)=>i===1?{...row,note:'unrelated remote'}:row)};
+      await clickSave(200,'提交订单');await dialog.waitFor({state:'hidden'});
+      const formal=requests.slice(first).find(r=>r.path.endsWith('/editor-submit'));assert(formal.body.approval);assert.equal(formal.body.order.items[0].price,'0.002612');assert.equal(formal.body.order.items[0].qty,'2.333333');
+      noFullSince(first,'formal-unrelated-update');
+      await restart();first=requests.length;await editFirst();await dialog.getByLabel('备注',{exact:true}).fill('local kept');await dialog.getByRole('spinbutton',{name:'数量',exact:true}).fill('2');
+      stored={...stored,revision:stored.revision+1,orders:stored.orders.map((row,i)=>i?row:{...row,owner:'远端签单人',paid:5})};
+      await clickSave(409);assert.equal(await dialog.getByLabel('备注',{exact:true}).inputValue(),'local kept');assert(await dialog.getByRole('button',{name:'提交订单',exact:true}).isDisabled());
+      const review=dialog.getByRole('region',{name:'订单更新核对'});
+      await review.getByRole('button',{name:'刷新并核对',exact:true}).click();await review.getByRole('button',{name:'应用核对结果',exact:true}).click();
+      assert.equal(await dialog.getByLabel('备注',{exact:true}).inputValue(),'local kept');assert.equal(await dialog.getByRole('spinbutton',{name:'数量',exact:true}).inputValue(),'2');
+      assert((await dialog.getByRole('button',{name:/^签单人，/}).innerText()).includes('远端签单人'));
+      await clickSave();await dialog.waitFor({state:'hidden'});assert.equal(stored.orders[0].paid,5);assert.equal(stored.orders[0].note,'local kept');noFullSince(first,'nonoverlap-review');
+      await restart();first=requests.length;await editFirst();await dialog.getByLabel('备注',{exact:true}).fill('mine note');await dialog.getByRole('spinbutton',{name:'数量',exact:true}).fill('2');
+      stored={...stored,revision:stored.revision+1,orders:stored.orders.map((row,i)=>i?row:{...row,note:'latest note',items:[{...row.items[0],qty:3}]})};
+      await clickSave(409);await review.getByRole('button',{name:'刷新并核对',exact:true}).click();
+      const apply=review.getByRole('button',{name:'应用核对结果',exact:true});assert(await apply.isDisabled());
+      await review.getByRole('group',{name:'备注被双方修改，请选择',exact:true}).getByRole('radio',{name:/^保留我填写/}).check();
+      await review.getByRole('group',{name:'产品明细被双方修改，请选择',exact:true}).getByRole('radio',{name:/^采用最新/}).check();await apply.click();
+      assert.equal(await dialog.getByLabel('备注',{exact:true}).inputValue(),'mine note');assert.equal(await dialog.getByRole('spinbutton',{name:'数量',exact:true}).inputValue(),'3');
+      await clickSave();await dialog.waitFor({state:'hidden'});noFullSince(first,'overlap-user-choices');
+      await restart();first=requests.length;await editFirst();await dialog.getByRole('spinbutton',{name:'销售价',exact:true}).fill('0.002612');
+      stored={...stored,revision:stored.revision+1,products:stored.products.map((row,i)=>i?row:{...row,price:'999'})};
+      await clickSave(409);await review.getByRole('button',{name:'刷新并核对',exact:true}).click();assert(await apply.isDisabled());
+      assert.match(await review.innerText(),/999/,'reference review must show the new product price before acknowledgement');
+      await review.getByRole('checkbox',{name:/已核对更新后的客户和商品资料/}).check();await apply.click();
+      assert.equal(await dialog.getByRole('spinbutton',{name:'销售价',exact:true}).inputValue(),'0.002612');await clickSave();await dialog.waitFor({state:'hidden'});noFullSince(first,'reference-review-keeps-price');
+      await restart();first=requests.length;await newForm();editorBehavior='unknown-committed';await clickSave(503);await dialog.waitFor({state:'hidden'});noFullSince(first,'lost-response-ledger-confirmed');
+      await restart();first=requests.length;await newForm();editorBehavior='unknown-missing';editorLookupFailure=503;const reservationBefore=reservations;
+      await clickSave(503);await dialog.getByRole('button',{name:'重试本次提交',exact:true}).waitFor();
+      const attempted=requests.slice(first).filter(r=>/\/editor-draft$/.test(r.path));assert.equal(attempted.length,1);const frozen=structuredClone(attempted[0].body);
+      assert(await dialog.getByRole('button',{name:'取消',exact:true}).isDisabled());assert(await dialog.getByRole('spinbutton',{name:'数量',exact:true}).isDisabled());
+      for(const code of [403,404]){
+        editorLookupFailure=code;
+        await Promise.all([p.waitForResponse(r=>r.url().includes('/editor-requests/')&&r.status()===code),dialog.getByRole('button',{name:'重试本次提交',exact:true}).click()]);await settled(p);
+        assert(await dialog.getByRole('button',{name:'取消',exact:true}).isDisabled());assert(await dialog.getByRole('spinbutton',{name:'数量',exact:true}).isDisabled());
+        assert.equal(requests.slice(first).filter(r=>/\/editor-draft$/.test(r.path)).length,1,'lookup4xx cannot create another attempt');
+      }
+      editorLookupFailure=0;editorBehavior='success';await clickSave(200,'重试本次提交');await dialog.waitFor({state:'hidden'});
+      const retried=requests.slice(first).filter(r=>/\/editor-draft$/.test(r.path));assert.equal(retried.length,2);assert.deepEqual(retried[1].body,frozen);assert.equal(reservations,reservationBefore+1);noFullSince(first,'unknown-original-id-body-retry');
+      await restart();first=requests.length;await editFirst();await dialog.getByLabel('备注',{exact:true}).fill('deleted draft retained');stored={...stored,orders:stored.orders.slice(1),revision:stored.revision+1};
+      await clickSave(404);assert.equal(await dialog.getByLabel('备注',{exact:true}).inputValue(),'deleted draft retained');await dialog.getByRole('button',{name:'取消',exact:true}).click();noFullSince(first,'deleted-target-no-create');
+      await restart();await p.getByRole('button',{name:'收款管理',exact:true}).click();await p.getByRole('button',{name:'预收款',exact:true}).click();await p.getByRole('heading',{name:'预收款',exact:true}).waitFor();await settled(p);
+      first=requests.length;await p.getByRole('button',{name:'新建',exact:true}).click();await dialog.waitFor();await select('客户名称','测试客户0');
+      await dialog.getByRole('button',{name:/^第1行收款方式：/}).click();await p.locator('.payment-picker-options').getByRole('button',{name:'银行转账',exact:true}).click();
+      await dialog.getByRole('spinbutton',{name:'第1行预收款金额',exact:true}).fill('88.35');await dialog.getByLabel('第1行收款发生日期',{exact:true}).fill('2026-12-14');
+      await settled(p);let releaseFull;const fullGate=new Promise(done=>{releaseFull=done});let fullHeld=false;
+      await p.route(origin+'/api/state*',async route=>{fullHeld=true;await fullGate;await route.continue()},{times:1});
+      try{
+        const requested=p.waitForRequest(request=>new URL(request.url()).pathname==='/api/state');
+        await clickSave();await requested;await p.waitForFunction(()=>!document.querySelector('.dialog-layer.is-open'));
+        assert(fullHeld,'advance full refresh may start only as background work');
+        const fullResponse=p.waitForResponse(response=>new URL(response.url()).pathname==='/api/state');releaseFull();await fullResponse;await settled(p);
+      }finally{releaseFull();await p.unroute(origin+'/api/state*')}
+      assert.equal(stored.orders[0].type,'预收款订单');assert.equal(stored.orders[0].total,88.35);results.push({name:'advance-closes-before-full-refresh',fullRefreshAfterClose:true});
+      await restart();let releaseContext;const contextGate=new Promise(done=>{releaseContext=done});
+      await p.route(origin+'/api/orders/editor-context*',async route=>{await contextGate;try{await route.continue()}catch{}},{times:1});
+      try{
+        const request=p.waitForRequest(request=>new URL(request.url()).pathname==='/api/orders/editor-context');
+        await p.getByRole('button',{name:'新建销售订单',exact:true}).click();await request;
+        await p.getByRole('button',{name:'客户管理',exact:true}).click();await p.locator('.customer-table tbody tr').first().waitFor();releaseContext();await settled(p);
+        assert.equal(await dialog.count(),0,'late editor context cannot open a modal on another module');
+        await p.getByRole('button',{name:'订单管理',exact:true}).click();await p.locator('.order-id-link').first().waitFor();await settled(p);
+        await p.getByRole('button',{name:'新建销售订单',exact:true}).click();await dialog.waitFor();await dialog.getByRole('button',{name:'取消',exact:true}).click();
+      }finally{releaseContext();await p.unroute(origin+'/api/orders/editor-context*')}
+      results.push({name:'late-context-navigation',noStaleModal:true,nextOpenUsable:true});
+    }finally{await fixture.context.close();stored=syntheticState();account='a';editorFormal=false;editorBehavior='success';editorLookupFailure=0;editorLedger.clear()}
+    reports.push({step:'compact-order-editor',checks:results,smallSingleOrderBody:true,draftAndPricePreserved:true,unknownOriginalIdentity:true});
+  }
+  if (!benchOnly) await checkCompactEditor();
   if (!benchOnly || process.env.UI_PAGINATION_CHECK === '1') await checkOrderPagination();
   const {page, context, url} = await newPage();
   const orderReady = () => page.locator('.data-table tbody .order-id-link').first().waitFor();
@@ -385,7 +513,8 @@ try {
     let first = requests.length;
     await p.getByRole('button', {name: '新建销售订单', exact: true}).click();
     let dialog = p.getByRole('dialog', {name: '订单与收款表单', exact: true}); await dialog.waitFor();
-    assert(requests.slice(first).some(r => r.path === 'state' && r.method === 'GET'), 'opening a cold order form must first load full current data');
+    assert(requests.slice(first).some(r=>r.path==='orders/editor-context'),'opening an order form must read current compact context');
+    assert.equal(requests.slice(first).some(r=>r.path==='state'||r.path==='jst/shipments'),false,'new order must not read complete state or all shipments');
     await dialog.getByRole('button', {name: '取消', exact: true}).click(); await dialog.waitFor({state: 'hidden'});
     await p.getByRole('button', {name: '客户管理', exact: true}).click(); await p.locator('.customer-table tbody tr').first().waitFor(); await settled(p);
     stored = {...stored, revision: 2, customers: stored.customers.map((c, i) => i ? c : {...c, contact: '最新联系人'})};

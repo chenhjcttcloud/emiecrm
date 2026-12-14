@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'vite';
+import {fixtureEditorContext,fixtureApplyEditorCommand} from './order-editor-fixture.mjs';
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -12,7 +13,7 @@ const taxAccounts = {
   'tax-unassigned': {},
 };
 const editableScenarios = ['draft', 'read-only'];
-const scenarios = [...editableScenarios, 'pending', 'approved', 'erp', 'credit-task', ...Object.keys(taxAccounts)];
+const scenarios = [...editableScenarios, 'pending', 'approved', 'erp', 'credit-task', 'missing-customer', 'missing-product', ...Object.keys(taxAccounts)];
 const warehouses = [
   {id: '101', name: '慢响应仓'}, {id: '102', name: '甲仓'},
   {id: '103', name: '乙仓'}, {id: '104', name: '重试仓'},
@@ -31,9 +32,9 @@ function fixture() {
       {id: 'p3', name: '停用商品', source: 'jushuitan', enabled: false, jstSku: 'DISABLED', price: 10},
       {id: 'p4', name: '历史商品', source: 'jushuitan', enabled: true, historicalOnly: true, jstSku: 'OLD', price: 11},
     ],
-    orders: [{id: 'fixture-order', type: '销售订单', status: scenario === 'approved' ? '已批准' : '草稿',
-      customerId: 'c1', customer: '测试客户', owner: '测试员', total: 100, paid: 0,
-      items: [{product: 'p1', qty: 1, price: 100}], note: '原备注', attachments: [],
+    orders: [{id: 'fixture-order', type: '销售订单', status: ['approved','missing-customer','missing-product'].includes(scenario) ? '已批准' : '草稿',
+      ...(scenario==='missing-customer'?{}:{customerId:'c1'}), customer: '测试客户', owner: '测试员', total: 100, paid: 0,
+      items: [{product:scenario==='missing-product'?'missing-sku':'p1', qty: 1, price: 100}], note: '原备注', attachments: [],
       approvalDraft: {creditFulfillment: true,
         ...(editableScenarios.includes(scenario) ? {recipientName: '测试收件人', recipientPhone: '00000000000',
           recipientProvince: '广东省', recipientCity: '深圳市', recipientDistrict: '龙岗区', recipientAddress: '隔离测试路1号'} : {}),
@@ -52,7 +53,7 @@ function shipment() {
 }
 const server = await createServer({root, configFile: false, logLevel: 'error',
   server: {host: '127.0.0.1', port: 0, hmr: false},
-  plugins: [{name: 'order-edit-fixture', configureServer(server) {
+  plugins: [{name:'order-edit-fixture',enforce:'pre',transform(code,id){if(process.env.UI_STRICT_MODE==='1'&&id.endsWith('/src/main.jsx'))return code.replace('render(<AuthBoundary>','render(<React.StrictMode><AuthBoundary>').replace('</AuthBoundary>);','</AuthBoundary></React.StrictMode>);')},configureServer(server) {
     server.middlewares.use(async (req, res, next) => {
       if (!req.url.startsWith('/api/')) return next();
       const url = new URL(req.url, 'http://127.0.0.1'), path = url.pathname.slice(5);
@@ -62,13 +63,12 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
         res.end(JSON.stringify(data));
       };
       if (req.method !== 'GET') {
-        if (req.method === 'POST' && path === 'state' && [...editableScenarios, 'erp', 'credit-task'].includes(scenario)) {
+        if (req.method === 'POST' && path === 'orders/fixture-order/editor-draft' && [...editableScenarios,'erp','credit-task','missing-customer','missing-product'].includes(scenario)) {
           const chunks = [];
           for await (const chunk of req) chunks.push(chunk);
           const body = JSON.parse(Buffer.concat(chunks).toString());
-          assert.equal(body.revision, stored.revision);
-          stored = {...body.data, revision: stored.revision + 1};
-          return respond(200, stored);
+          const applied=fixtureApplyEditorCommand(stored,body,'draft');stored=applied.state;
+          return respond(200,applied.result);
         }
         unexpected.push({method: req.method, path});
         return respond(405, {error: 'Fixture forbids this write'});
@@ -79,6 +79,7 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
       else if (path === 'me') data = {name: 'fixture', displayName: '测试员', role: '管理员', ...taxAccounts[scenario],
         ...(reassigned ? {canDeclareOverseasTax: false} : {}),
         permissions: ['business.read', 'business.write', 'payment.write', 'order.approve']};
+      else if(path==='orders/editor-context')data=fixtureEditorContext(stored,{orderId:url.searchParams.get('orderId')||undefined,approval:record,shipment:ship});
       else if (path === 'state') data = stored;
       else if (path === 'orders/list') data = {displayOnly: true, rows: stored.orders,
         total: 1, page: 1, pageSize: 20, summary: {orderCount: 1, pendingCount: 0, total: '100.00'},
@@ -212,7 +213,7 @@ async function checkWarehouseProducts(page, dialog, quantity, price) {
   await warehouse('返回错误仓号');
   await reload.waitFor();
   assert(await add.isDisabled() && await firstLine.isDisabled() && await submit.isDisabled());
-  const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/state' && response.request().method() === 'POST');
+  const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/orders/fixture-order/editor-draft' && response.request().method() === 'POST');
   await dialog.getByRole('button', {name: '保存草稿', exact: true}).click();
   assert.equal((await saved).status(), 200);
   await dialog.waitFor({state: 'detached'});
@@ -295,7 +296,7 @@ try {
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = await context.newPage();
     page.setDefaultTimeout(10_000);
-    page.on('pageerror', error => errors.push(error.message));
+    page.on('pageerror',error=>{errors.push(error.message);console.error('Browser error:',error.message)});
     await page.goto(origin + '/#sales-orders');
     if (Object.hasOwn(taxAccounts, scenario)) {
       const allowed = taxAccounts[scenario].canDeclareOverseasTax === true;
@@ -348,10 +349,9 @@ try {
       assert.equal(requests.some(request => request.scenario === scenario && request.path === 'jst/warehouse-products'), false,
         'A locked order with an existing warehouse must not request a new product catalog');
     }
-    if (['erp', 'credit-task'].includes(scenario)) {
-      assert.match(await dialog.locator('.approval-lock-note').innerText(), /聚水潭推送任务，核心信息暂时锁定/);
-      assert(await dialog.getByRole('button', {name: '重新发起飞书审批', exact: true}).isDisabled());
-      const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/state' && response.request().method() === 'POST');
+    if (['erp','credit-task','missing-customer','missing-product'].includes(scenario)) {
+      if(['erp','credit-task'].includes(scenario)){assert.match(await dialog.locator('.approval-lock-note').innerText(),/聚水潭推送任务，核心信息暂时锁定/);assert(await dialog.getByRole('button',{name:'重新发起飞书审批',exact:true}).isDisabled())}
+      const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/orders/fixture-order/editor-draft' && response.request().method() === 'POST');
       await dialog.getByRole('button', {name: '保存备注和附件', exact: true}).click();
       assert.equal((await saved).status(), 200);
       await page.waitForFunction(() => !document.querySelector('.dialog-layer.is-open'));
@@ -364,9 +364,10 @@ try {
   }
   assert.deepEqual(errors, []); assert.deepEqual(unexpected, []);
   const writes = requests.filter(request => request.method !== 'GET');
-  assert.deepEqual(writes.map(request => request.scenario), [...editableScenarios, 'erp', 'credit-task']);
-  assert(writes.every(request => request.path === 'state'));
-  console.log(JSON.stringify({passed: true, reports, syntheticAnnotationSaves: 2, syntheticDraftSaves: 2, approvalOrErpWrites: 0}, null, 2));
+  assert.deepEqual(writes.map(request => request.scenario), [...editableScenarios,'erp','credit-task','missing-customer','missing-product']);
+  assert(writes.every(request=>request.path==='orders/fixture-order/editor-draft'));
+  assert.equal(requests.some(request=>request.path==='state'&&request.method==='POST'),false);
+  console.log(JSON.stringify({passed: true, reports, syntheticAnnotationSaves: 4, syntheticDraftSaves: 2, approvalOrErpWrites: 0}, null, 2));
 } finally {
   await browser?.close(); await server.close();
 }

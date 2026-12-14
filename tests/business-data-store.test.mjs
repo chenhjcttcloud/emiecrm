@@ -350,3 +350,44 @@ test('分页路由切到普通页才启动完整读取，返回分页时不重�
  store.dispose();await store.start(false,{deferInitialRead:true});
  assert.equal(calls,1);assert.strictEqual(store.getSnapshot().data,full);
 });
+
+test('compact/context标记只要出现就拒绝，false不能绕过完整数据guard',async()=>{
+ const store=createBusinessDataStore(async()=>state(1));await store.start(true);
+ for(const marker of ['displayOnly','editorContext','compact'])for(const value of [true,false]){
+  const input={...state(2),[marker]:value};assert.throws(()=>store.setData(input),/完整业务数据/);await assert.rejects(store.save(input),/完整业务数据/);
+ }
+});
+test('compact失效保留完整数据显示，旧full读取及unchanged不能恢复fresh',async()=>{
+ for(const unchanged of [false,true]){
+  const pending=deferred();let calls=0;
+  const store=createBusinessDataStore(async()=>++calls===1?state(1,['old']):calls===2?pending.promise:state(3,['current']));
+  await store.start(true);const oldRead=store.refresh();await Promise.resolve();store.markStale();
+  pending.resolve(unchanged?{unchanged:true,revision:1}:state(2,['late']));assert.equal(await oldRead,null);
+  assert.equal(store.getSnapshot().stale,true);assert.equal(store.getSnapshot().data.revision,1);
+  assert.equal((await store.ensureFresh()).revision,3);assert.equal(calls,3);assert.equal(store.getSnapshot().stale,false);
+ }
+});
+test('失效前已提交的legacy save ack不能洗白缓存，next legacy仍真读',async()=>{
+ const oldSave=deferred();let reads=0;
+ const store=createBusinessDataStore(async(_path,body)=>body?oldSave.promise:state(++reads===1?1:3));
+ await store.start(true);const saving=store.save(state(1));await Promise.resolve();store.markStale();oldSave.resolve(state(2,['late-ack']));
+ assert.equal(await saving,null);assert.equal(store.getSnapshot().stale,true);assert.equal(store.getSnapshot().data.revision,1);
+ assert.equal((await store.ensureFresh()).revision,3);assert.equal(reads,2);
+});
+test('失效后的ensureFresh读取失败不返回旧数据，后续能重试',async()=>{
+ let reads=0;const store=createBusinessDataStore(async()=>{if(++reads===2)throw Error('离线');return state(reads)});
+ await store.start(true);store.markStale();assert.equal(await store.ensureFresh(),null);assert.equal(store.getSnapshot().stale,true);
+ assert.equal((await store.ensureFresh()).revision,3);assert.equal(store.getSnapshot().stale,false);
+});
+test('外部旧full ack在compact失效后只能更新展示，不能恢复fresh',async()=>{
+ let reads=0;const store=createBusinessDataStore(async()=>state(++reads===1?1:3));await store.start(true);store.markStale();store.setData(state(2,['old-external-ack']));
+ assert.equal(store.getSnapshot().data.revision,2);assert.equal(store.getSnapshot().stale,true);assert.equal((await store.ensureFresh()).revision,3);assert.equal(reads,2);
+});
+test('失效后条件读取期间更高版本外部ack，unchanged或低版本full不得洗白',async()=>{
+ for(const result of [{unchanged:true,revision:1},state(1)]){
+  let reads=0;const pending=deferred(),store=createBusinessDataStore(async()=>++reads===1?state(1):reads===2?pending.promise:state(3));
+  await store.start(true);store.markStale();const refreshing=store.ensureFresh();await Promise.resolve();store.setData(state(2));pending.resolve(result);
+  assert.equal(await refreshing,null);assert.equal(store.getSnapshot().stale,true);assert.equal(store.getSnapshot().data.revision,2);
+  assert.equal((await store.ensureFresh()).revision,3);assert.equal(store.getSnapshot().stale,false);
+ }
+});

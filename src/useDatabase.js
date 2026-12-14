@@ -24,6 +24,8 @@ export default function useDatabase(canWrite,{deferInitialRead=false}={}){
  const setDatabase=useCallback(update=>store.current.setData(update),[]);
  const retry=useCallback(()=>store.current.retry(),[]);
  const refresh=useCallback(options=>store.current.refresh(options),[]);
+ const markStale=useCallback(()=>store.current.markStale(),[]);
+ const ensureFresh=useCallback(()=>store.current.ensureFresh(),[]);
  return[snapshot.data,save,setDatabase,snapshot.loading,snapshot.loadError,retry,
-  refresh,snapshot.refreshing,snapshot.refreshError,snapshot.loaded];
+  refresh,snapshot.refreshing,snapshot.refreshError,snapshot.loaded,markStale,ensureFresh];
 }

@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'vite';
+import {fixtureEditorContext,fixtureApplyEditorCommand} from './order-editor-fixture.mjs';
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -70,7 +71,7 @@ function revisionResponse() {
 
 const server = await createServer({root, configFile: false, logLevel: 'error',
   server: {host: '127.0.0.1', port: 0, hmr: false},
-  plugins: [{name: 'order-revision-fixture', configureServer(server) {
+  plugins: [{name:'order-revision-fixture',enforce:'pre',transform(code,id){if(process.env.UI_STRICT_MODE==='1'&&id.endsWith('/src/main.jsx'))return code.replace('render(<AuthBoundary>','render(<React.StrictMode><AuthBoundary>').replace('</AuthBoundary>);','</AuthBoundary></React.StrictMode>);')},configureServer(server) {
     server.middlewares.use(async (req, res, next) => {
       if (!req.url.startsWith('/api/')) return next();
       const url = new URL(req.url, 'http://127.0.0.1'), path = url.pathname.slice(5);
@@ -87,23 +88,23 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
           request.body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
           if (req.method === 'POST' && path === revisionPath) {
             assert(['reopen', 'reopen-read-fails', 'paused', 'stale'].includes(scenario), 'Blocked scenarios must not request a revision');
-            assert.equal(request.body.revision, stored.revision);
+            assert.equal(request.body.revision,stored.revision);
+            const opened=requests.filter(row=>row.scenario===scenario&&row.path==='orders/editor-context'&&row.contextRevision!==undefined).at(-1);
+            assert(opened,'revision action requires an editor context');
+            assert.equal(request.body.revision,opened.contextRevision,'revision POST must carry the version read by the opened editor');
+            assert.deepEqual(Object.keys(request.body),['revision'],'specialized revision API keeps its original compact revision body');
             if (scenario === 'stale') return respond(409, {error: '数据已由其他操作更新，请刷新后重试'});
             assert.equal(reopened, false, 'One click must not create a second revision');
             reopened = true;
             stored = {...stored, revision: stored.revision + 1};
             return respond(200, {state: stored, revision: revision()});
           }
-          if (req.method === 'POST' && path === 'state' && ['reopen','paused','direct','non-credit'].includes(scenario)) {
-            assert(reopened || ['direct','non-credit'].includes(scenario), 'Core draft changes require a confirmed revision or an order without any execution task');
-            assert.equal(request.body.revision, stored.revision);
-            assert.equal(request.body.data.orders.length, 1);
-            assert.equal(request.body.data.orders[0].id, orderId);
-            assert.equal(request.body.data.orders[0].orderNumber, orderNumber);
-            assert.equal(request.body.data.orders[0].status, '草稿');
-            assert.equal(request.body.data.orders[0].paid, 0);
-            stored = {...request.body.data, revision: stored.revision + 1};
-            return respond(200, stored);
+          if(req.method==='POST'&&path==='orders/'+orderId+'/editor-draft'&&['reopen','paused','direct','non-credit'].includes(scenario)){
+            assert(reopened||['direct','non-credit'].includes(scenario),'Core changes require a confirmed revision or an order without any execution task');
+            assert.equal(request.body.order.id,orderId);assert.equal(request.body.order.status,'草稿');
+            assert.equal(Object.hasOwn(request.body,'data'),false,'ordinary draft save stays compact after the specialized revision action');
+            const applied=fixtureApplyEditorCommand(stored,request.body,'draft');stored=applied.state;
+            return respond(200,applied.result);
           }
           unexpected.push(request);
           return respond(405, {error: 'Synthetic fixture forbids this write'});
@@ -114,6 +115,7 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
         if (path === 'status') data = {setup: true, loginRequired: true, testMode: true};
         else if (path === 'me') data = {name: 'fixture', displayName: '测试员', role: '销售',
           permissions: ['business.read', 'business.write', 'payment.write']};
+        else if(path==='orders/editor-context'){request.contextRevision=stored.revision;data=fixtureEditorContext(stored,{orderId:url.searchParams.get('orderId')||undefined,approval:record,shipment:ship})}
         else if (path === 'state') data = stored;
         else if (path === revisionPath) {
           if (scenario === 'reopen-read-fails' && reopened) return respond(503,{error:'读取修订条件失败，请重试'});
@@ -169,7 +171,7 @@ try {
     });
     const page = await context.newPage();
     page.setDefaultTimeout(10_000);
-    page.on('pageerror', error => errors.push({scenario, error: error.message}));
+    page.on('pageerror',error=>{errors.push({scenario,error:error.message});console.error('Browser error:',error.message)});
     page.on('console', message => {
       if (/Encountered two children with the same key/.test(message.text())) errors.push({scenario, error: message.text()});
     });
@@ -199,8 +201,23 @@ try {
       assert.equal(await dialog.getByRole('button', {name: '保存备注和附件', exact:true}).isDisabled(), false);
     }
 
+    const openedContext=requests.slice(start).find(request=>request.path==='orders/editor-context');
+    assert.equal(openedContext.contextRevision,before.revision);
+    async function clickReopen(){
+      const freshContext=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/orders/editor-context');
+      const [response]=await Promise.all([
+        page.waitForResponse(response=>new URL(response.url()).pathname==='/api/'+revisionPath&&response.request().method()==='POST'),
+        panel.getByRole('button',{name:reopenLabel,exact:true}).click()
+      ]);
+      assert.equal(response.request().postDataJSON().revision,openedContext.contextRevision,'reopen uses context revision, not a partial view revision');
+      if(response.ok()){
+        const latest=await freshContext;assert.equal(latest.status(),200);const data=await latest.json();
+        assert.equal(data.revision,before.revision+1);assert.equal(data.order.id,orderId);
+      }else{freshContext.catch(()=>{});}
+      return response;
+    }
     if (scenario === 'reopen-read-fails') {
-      await panel.getByRole('button', {name: reopenLabel, exact:true}).click();
+      await clickReopen();
       await panel.getByRole('alert').filter({hasText:'读取修订条件失败，请重试'}).waitFor();
       for (const field of coreFields) assert(await field.isDisabled());
       assert(await dialog.getByRole('button', {name:'请先核对并开始修改',exact:true}).isDisabled());
@@ -209,7 +226,7 @@ try {
     } else if (['reopen','paused','direct','non-credit'].includes(scenario)) {
       if (!['direct','non-credit'].includes(scenario)) {
         const confirmed=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/'+revisionPath&&response.request().method()==='GET');
-        await panel.getByRole('button', {name: reopenLabel, exact: true}).click();
+        await clickReopen();
         assert.equal((await confirmed).status(),200);
       }
       else if (scenario === 'direct') {
@@ -226,7 +243,7 @@ try {
       if (scenario !== 'non-credit') {await recipient.fill('新收件人'); await phone.fill('11111111111'); await address.fill('隔离测试新路20号');}
       assert.equal(await quantity.inputValue(), '3'); assert.equal(await price.inputValue(), '42.8333');
       if (scenario !== 'non-credit') {assert.equal(await recipient.inputValue(), '新收件人'); assert.equal(await address.inputValue(), '隔离测试新路20号');}
-      const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/state' && response.request().method() === 'POST');
+      const saved = page.waitForResponse(response => new URL(response.url()).pathname==='/api/orders/'+orderId+'/editor-draft'&&response.request().method()==='POST');
       await dialog.getByRole('button', {name: '保存草稿', exact: true}).click();
       assert.equal((await saved).status(), 200);
       await page.waitForFunction(() => !document.querySelector('.dialog-layer.is-open'));
@@ -242,7 +259,7 @@ try {
       }
       assert.deepEqual(stored.customers, before.customers); assert.deepEqual(stored.products, before.products);
     } else if (scenario === 'stale') {
-      await panel.getByRole('button', {name: reopenLabel, exact: true}).click();
+      await clickReopen();
       await panel.getByRole('alert').filter({hasText: '数据已由其他操作更新，请刷新后重试'}).waitFor();
       for (const field of coreFields) assert(await field.isDisabled());
       assert.deepEqual(stored, before);
@@ -258,8 +275,10 @@ try {
       assert.deepEqual(stored, before);
     }
     const writes = requests.slice(start).filter(request => request.method !== 'GET');
-    assert.deepEqual(writes.map(request => request.path), ['reopen','paused'].includes(scenario) ? [revisionPath, 'state'] : ['direct','non-credit'].includes(scenario) ? ['state'] : ['stale','reopen-read-fails'].includes(scenario) ? [revisionPath] : []);
+    assert.deepEqual(writes.map(request => request.path), ['reopen','paused'].includes(scenario) ? [revisionPath,'orders/'+orderId+'/editor-draft'] : ['direct','non-credit'].includes(scenario) ? ['orders/'+orderId+'/editor-draft'] : ['stale','reopen-read-fails'].includes(scenario) ? [revisionPath] : []);
     reports.push({scenario, coreEditable: ['reopen','paused','direct','non-credit'].includes(scenario), crmIdentityRetained: true,
+      openedContextRevision:openedContext.contextRevision,revisionPosted:writes.find(request=>request.path===revisionPath)?.body?.revision,
+      freshContextAfterReopen:!reopened||requests.slice(start).some(request=>request.path==='orders/editor-context'&&request.contextRevision===before.revision+1),
       writes: writes.map(request => ({method: request.method, path: request.path}))});
     await context.close();
   }

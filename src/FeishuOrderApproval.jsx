@@ -84,10 +84,12 @@ export function useFeishuApprovals(api, active, onStateUpdate, refreshData) {
     version.current++;
     setBusy(previous => ({...previous, [orderId]: true}));
     try {
-      const result = await api(action === 'delete' ? `orders/${encodeURIComponent(orderId)}/delete` : `feishu/approvals/orders/${encodeURIComponent(orderId)}/${action}`, body);
+      const compact = action === 'editor-submit' || action === 'editor-draft';
+      const result = await api(compact ? `orders/${encodeURIComponent(orderId)}/${action}` : action === 'delete' ? `orders/${encodeURIComponent(orderId)}/delete` : `feishu/approvals/orders/${encodeURIComponent(orderId)}/${action}`, body);
       if (action === 'delete') {onState.current(result);return result;}
-      const record = ['create-and-submit', 'cancel'].includes(action) ? result.approval : result;
+      const record = compact || ['create-and-submit', 'cancel'].includes(action) ? result.approval : result;
       if (record) remember(record);
+      if (compact) return result;
       if (result.state) onState.current(result.state);
       else {
         stateSync.current.markChanged();

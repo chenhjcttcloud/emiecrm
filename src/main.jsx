@@ -17,6 +17,9 @@ import LegacyCustomerSource,{LegacyCustomerNote} from './LegacyCustomerSource';
 import {customerFieldRequired,firstMissingCustomerField,isLegacyCustomer} from './legacyCustomerModel';
 import useDatabase from './useDatabase';
 import {captureBusinessForm,replaceBusinessFormRecord} from './businessFormSnapshot';
+import {editorViewData,buildOrderEditorCommand,frozenAttemptOrder,validateEditorResult,mergeOrderEditorDraft} from './orderEditorModel';
+import {readEditorContext,readEditorRequest} from './orderEditorApi';
+import OrderEditorConflict,{changedEditorReferences} from './OrderEditorConflict';
 import {recordId} from './recordId';
 import {reserveOrderNumber,orderNumber,orderNumberForId} from './orderNumber';
 import BusinessImage from './BusinessImage';
@@ -128,8 +131,12 @@ function App({user,onLogout}){
  </WorkspaceShell>;
  return <BusinessApp database={database} onChangeOrderView={changeOrderTab} user={user} onLogout={onLogout} page={['sales-orders','order-items'].includes(page)?'orders':page==='receipt-orders'?'receipts':page} navigationPage={page} salesMode={page==='sales-orders'||page==='order-items'} setPage={setPage} orderIntent={orderIntent} onOrderIntentHandled={()=>setOrderIntent(null)} onOpenSalesOrder={openSalesOrder}/>;
 }
-function BusinessApp({database,onChangeOrderView,user,onLogout,page,setPage,navigationPage=page,salesMode=false,orderIntent,onOrderIntentHandled,onOpenSalesOrder}){const pagedOrders=navigationPage==='sales-orders';const[customerFilters,setCustomerFilters]=useState(emptyCustomerFilters);const[bulkProducts,setBulkProducts]=useState(false);const[orderFilters,setOrderFilters]=useState(emptyOrderFilters);const[db,save,setDatabase,loading,loadError,retryLoad,refreshData,refreshing,refreshError,fullLoaded]=database;const[query,search]=useState('');const[filter,setFilter]=useState('');const[sort,setSort]=useState(false);const[modal,setModal]=useState(null);const[draft,setDraft]=useState({});const[message,notify]=useState('');const[showFilter,toggleFilter]=useState(false);
+function BusinessApp({database,onChangeOrderView,user,onLogout,page,setPage,navigationPage=page,salesMode=false,orderIntent,onOrderIntentHandled,onOpenSalesOrder}){const pagedOrders=navigationPage==='sales-orders';const[customerFilters,setCustomerFilters]=useState(emptyCustomerFilters);const[bulkProducts,setBulkProducts]=useState(false);const[orderFilters,setOrderFilters]=useState(emptyOrderFilters);const[db,save,setDatabase,loading,loadError,retryLoad,refreshData,refreshing,refreshError,fullLoaded,markDatabaseStale,ensureFreshData]=database;const[query,search]=useState('');const[filter,setFilter]=useState('');const[sort,setSort]=useState(false);const[modal,setModal]=useState(null);const[draft,setDraft]=useState({});const[message,notify]=useState('');const[showFilter,toggleFilter]=useState(false);
 const[detailsOrder,setDetailsOrder]=useState(null);
+const[editorContext,setEditorContext]=useState(null),[editorConflict,setEditorConflict]=useState(null),[editorReloading,setEditorReloading]=useState(false);
+const editorRef=useRef(null),editorBase=useRef(null),editorTarget=useRef(null),editorTicket=useRef(0),editorController=useRef(null);
+const setEditor=value=>{editorRef.current=value;setEditorContext(value)};
+useEffect(()=>()=>{editorTicket.current++;editorController.current?.abort();openingRequest.current=false},[navigationPage]);
 const[revisionEdit,setRevisionEdit]=useState(null);const[revisionWorking,setRevisionWorking]=useState(false);const[revisionCapabilityData,setRevisionCapabilityData]=useState(null);
 const listedOrders=useMemo(()=>visibleBusinessOrders(db.orders),[db.orders]);const activeOrders=useMemo(()=>activeBusinessOrders(db.orders),[db.orders]);
 const[jstOrder,setJstOrder]=useState(null);const[documentOrder,setDocumentOrder]=useState(null);const[settlementOpen,setSettlementOpen]=useState(false);const fullJst=useJushuitan(api,pagedOrders&&!fullLoaded?null:db.revision);
@@ -156,11 +163,13 @@ const orderListParams={query,type:salesOrderType,filters:orderFilters,sort:order
 const orderList=useOrderList(api,pagedOrders,{...orderListParams,page:listPage,pageSize});
 const orderListBusy=pagedOrders&&(orderList.loading||orderList.refreshing);
 const shipmentRecords=useMemo(()=>pagedOrders?mergeOrderListShipments(fullJst.records,orderList.data?.shipments):fullJst.records,[pagedOrders,fullJst.records,orderList.data?.shipments]);
-const jst={...fullJst,records:dialogActive.current?fullJst.records:shipmentRecords,update:record=>{fullJst.update(record);if(pagedOrders)void orderList.refresh({afterInflight:true})}};
+const editorShipment=editorContext?.order?{...shipmentRecords,[editorContext.order.id]:editorContext.shipment}:null;
+const jst={...fullJst,records:editorShipment||(dialogActive.current?fullJst.records:shipmentRecords),update:record=>{fullJst.update(record);if(pagedOrders)void orderList.refresh({afterInflight:true})}};
 const refreshVisibleData=useCallback(options=>{
+ if(editorRef.current)return pagedOrders?orderList.refresh(options):Promise.resolve(editorRef.current);
  if(!pagedOrders)return refreshData(options);
  const list=orderList.refresh(options);
- if(!dialogActive.current)return list;
+ if(!dialogActive.current||editorRef.current)return list;
  return Promise.all([list,refreshData(options)]).then(([rows,state])=>rows&&state?state:null);
 },[pagedOrders,orderList.refresh,refreshData]);
 useEffect(()=>{if(pagedOrders&&fullLoaded)void orderList.refresh({afterInflight:true})},[pagedOrders,fullLoaded,db.revision,orderList.refresh]);
@@ -171,9 +180,11 @@ const taxTransfers=useTaxTransfers(api,canDeclareOverseasTax&&user.permissions.i
 const canRegisterReceipt=['business.read','business.write','payment.write'].every(permission=>user.permissions.includes(permission));
 const receiptReservations=useMemo(()=>reservedReceiptOrderIds(receiptApprovals.rows),[receiptApprovals.rows]);
 useEffect(()=>{if(receiptAttempt&&receiptApprovals.rows.some(row=>row.id===receiptAttempt.requestId||row.requestId===receiptAttempt.requestId))setReceiptAttempt(null)},[receiptAttempt,receiptApprovals.rows]);
-const draftApprovalRecord=approvals.records[draft.id];
+const formApprovals=editorContext?.order?{...approvals,records:{...approvals.records,[editorContext.order.id]:editorContext.approval}}:approvals;
+const draftApprovalRecord=formApprovals.records[draft.id];
+const draftTaxTransfer=editorContext?.order&&editorContext.order.id===draft.id?editorContext.taxTransfer:taxTransfers.records[draft.id];
 const taxOrder=isTaxDeclarationOrder(draft);
-const taxLocked=modal==='order'&&taxTransferLocked(draft,taxTransfers.records[draft.id]);
+const taxLocked=modal==='order'&&taxTransferLocked(draft,draftTaxTransfer);
 const pendingTaxLocked=modal==='order'&&taxOrder&&draft.status==='审批中'&&(!draftApprovalRecord||approvalLocksOrder(draftApprovalRecord));
 const formApprovalConfig=approvals.config;
 const orderLocked=modal==='order'&&(taxLocked||pendingTaxLocked||['已批准','已取消'].includes(draft.status)||approvalLocksOrder(draftApprovalRecord)||unconfirmed);
@@ -183,7 +194,7 @@ const draftRework=modal==='order'?orderReworkView(draft,draftApprovalRecord,jst.
 const orderERPBound=modal==='order'&&!editingRevision&&Boolean(jst.records[draft.id]||draftApprovalRecord?.creditPush);
 const reworkDirect=revisionCapabilityData?.orderId===draft.id&&revisionCapabilityData?.editMode==='DIRECT'&&revisionCapabilityData?.canEditCore===true;
 const reworkNeedsCheck=Boolean((draftRework||hasDraftRevision)&&!editingRevision&&(orderERPBound||!reworkDirect));
-const orderCoreLocked=orderLocked||orderERPBound||revisionWorking||reworkNeedsCheck;
+const orderCoreLocked=orderLocked||orderERPBound||revisionWorking||reworkNeedsCheck||Boolean(editorConflict)||editorReloading;
 const orderSubmissionProblem=modal==='order'&&!orderLocked?submissionProblem(approvals.config,draft,approvals.error):'';
 const hasCustomerFilters=Boolean(query||filter||Object.values(customerFilters).some(Boolean));
 function clearCustomerSearch(){
@@ -193,18 +204,19 @@ function clearCustomerSearch(){
   setListPage(1);
 }
 const [admin,setAdmin]=useState(false);const[receipts,setReceipts]=useState([]);const[accounts,setAccounts]=useState([]);const[logs,setLogs]=useState([]);
-const formData=formSnapshot.current||db;
+const formData=editorContext?editorViewData(editorContext):formSnapshot.current||db;
+const formCustomerOptions=useMemo(()=>{const byId=new Map(formData.customers.map(customer=>[customer.id,customer]));return customerOptions(formData.customers).map(option=>({...option,detail:byId.get(option.value)?.entity||''}))},[formData.customers]);
 const editProducts=modal==='order'&&!orderCoreLocked;
 const scopedWarehouse=editProducts&&isSalesApprovalOrder(draft)?draft.approvalDraft?.warehouseId:'';
 const productCatalog=useWarehouseProducts(api,scopedWarehouse,editProducts?formData.products:null,draft.items);
 const productPickerDisabled=submitting||orderCoreLocked||productCatalog.loading||Boolean(productCatalog.error);
-useEffect(()=>{if(!modal&&!detailsOrder&&!settlementOpen&&!customerImportOpen&&!receiptEntry&&!jstOrder&&!documentOrder&&!admin&&!opening){dialogActive.current=false;formSnapshot.current=null}},[modal,detailsOrder,settlementOpen,customerImportOpen,receiptEntry,jstOrder,documentOrder,admin,opening]);
+useEffect(()=>{if(!modal&&!detailsOrder&&!settlementOpen&&!customerImportOpen&&!receiptEntry&&!jstOrder&&!documentOrder&&!admin&&!opening){dialogActive.current=false;formSnapshot.current=null;setEditor(null);setEditorConflict(null)}},[modal,detailsOrder,settlementOpen,customerImportOpen,receiptEntry,jstOrder,documentOrder,admin,opening]);
 const mainArea=useRef(null);useEffect(()=>{mainArea.current?.scrollTo({top:0,left:0,behavior:'instant'})},[page]);
-const[staff,setStaff]=useState([]);useEffect(()=>{let active=true;api('system/users').then(users=>{if(active)setStaff(users.filter(u=>u.status==='启用').map(u=>u.displayName))}).catch(()=>{});return()=>{active=false}},[page]);const memberNames=useMemo(()=>[...new Set([...owners,...staff,...formData.orders.map(o=>o.owner),...formData.customers.map(c=>c.owner),user.displayName||user.name].filter(Boolean))],[staff,formData.orders,formData.customers,user.displayName,user.name]);
+const[staff,setStaff]=useState([]);useEffect(()=>{let active=true;api('system/users').then(users=>{if(active)setStaff(users.filter(u=>u.status==='启用').map(u=>u.displayName))}).catch(()=>{});return()=>{active=false}},[page]);const memberNames=useMemo(()=>[...new Set([...owners,...staff,...(editorContext?.owners||formData.orders.map(o=>o.owner)),...formData.customers.map(c=>c.owner),user.displayName||user.name].filter(Boolean))],[staff,formData.orders,formData.customers,editorContext?.owners,user.displayName,user.name]);
 const[paymentMethods,setPaymentMethods]=useState([]),[paymentMethodsLoading,setPaymentMethodsLoading]=useState(true),[paymentMethodsError,setPaymentMethodsError]=useState(''),[paymentMethodsVersion,setPaymentMethodsVersion]=useState(0);
 useEffect(()=>{let active=true;setPaymentMethodsLoading(true);setPaymentMethodsError('');setPaymentMethods([]);api('system/payment-methods').then(rows=>{const names=enabledPaymentMethodNames(rows);if(active)setPaymentMethods(names)}).catch(e=>{if(active){setPaymentMethods([]);setPaymentMethodsError(e.message);toast(e.message)}}).finally(()=>{if(active)setPaymentMethodsLoading(false)});return()=>{active=false}},[page,modal,paymentMethodsVersion]);
 const prepaymentMethodProblem=modal==='order'&&draft.type==='预收款订单'&&!orderLocked?(paymentMethodsLoading?'正在读取收款方式配置…':paymentMethodsError?'无法读取收款方式配置，请重新加载':!paymentMethods.length?'暂无启用的收款方式，请先在系统管理中配置':''):'';
-useEffect(()=>{search('');setFilter('');toggleFilter(false);setOrderFilters(emptyOrderFilters());setCustomerFilters(emptyCustomerFilters());setModal(null);setDetailsOrder(null);setBulkProducts(false);setReceiptEntry(false);setCustomerImportOpen(false)},[page]);const isSystem=page.startsWith('sys-');
+useEffect(()=>{search('');setFilter('');toggleFilter(false);setOrderFilters(emptyOrderFilters());setCustomerFilters(emptyCustomerFilters());setModal(null);setOpening(false);setOpeningTarget('');setEditor(null);setEditorConflict(null);setEditorReloading(false);setDetailsOrder(null);setBulkProducts(false);setReceiptEntry(false);setCustomerImportOpen(false)},[page]);const isSystem=page.startsWith('sys-');
 const orderItemsView=page==='orders'&&navigationPage==='order-items';
 const title={orders:'订单管理',receipts:'收款',advance:'预收款',customers:'客户管理',products:'产品管理','sys-users':'用户管理','sys-roles':'角色权限','sys-departments':'部门管理','sys-audit':'操作日志','sys-backup':'数据备份'}[page];
 function toast(text){notify(text);setTimeout(()=>notify(''),3000)}
@@ -224,10 +236,25 @@ function activateDialog(show,current){
  try{show(formSnapshot.current)}catch(error){dialogActive.current=false;formSnapshot.current=null;throw error}
 }
 function currentOrder(current,row){const latest=current.orders.find(order=>order.id===row.id&&!order.deletedAt);if(!latest)throw Error('订单已更新或移除，请刷新列表后重试');return latest}
-function withCurrentData(show){
+async function withCurrentData(show){
  if(pagedOrders)return withFreshData(show,'action');
  if(openingRequest.current||dialogActive.current)return;
- try{activateDialog(show,db)}catch(error){toast(error.message)}
+ openingRequest.current=true;setOpening(true);
+ const requestedPage=navigationPage;
+ try{const current=await ensureFreshData();if(activePage.current!==requestedPage)return;if(!current)throw Error('数据刷新失败，请重试后再打开表单');activateDialog(show,current)}
+ catch(error){toast(error.message)}finally{openingRequest.current=false;setOpening(false)}
+}
+async function withEditorContext(row,show){
+ if(openingRequest.current||dialogActive.current)return;
+ const ticket=++editorTicket.current,requestedPage=navigationPage,controller=new AbortController();editorController.current?.abort();editorController.current=controller;
+ openingRequest.current=true;setOpening(true);setOpeningTarget(row?'order:'+row.id:'action');
+ try{
+  const context=await readEditorContext(api,row?.id,{signal:controller.signal});
+  if(controller.signal.aborted||ticket!==editorTicket.current||activePage.current!==requestedPage)return;
+  editorTarget.current=row?.id||null;setEditor(context);formSnapshot.current=null;dialogActive.current=true;
+  try{show(editorViewData(context))}catch(error){setEditor(null);dialogActive.current=false;throw error}
+ }catch(error){if(!controller.signal.aborted&&ticket===editorTicket.current)toast(error.message)}
+ finally{if(ticket===editorTicket.current){openingRequest.current=false;setOpening(false);setOpeningTarget('')}}
 }
 async function withFreshData(show,target){
  if(openingRequest.current||dialogActive.current)return;
@@ -246,14 +273,16 @@ async function withFreshData(show,target){
  finally{openingRequest.current=false;setOpening(false);setOpeningTarget('')}
 }
 function open(kind,row){if(submittingRequest.current||unconfirmed)return;const show=current=>{
- setSubmitError('');setRevisionEdit(null);setRevisionCapabilityData(null);approvalAttempt.current=null;orderNumberReservation.current=null;
+ setSubmitError('');setEditorConflict(null);setRevisionEdit(null);setRevisionCapabilityData(null);approvalAttempt.current=null;orderNumberReservation.current=null;
  const collection=kind==='customer'?'customers':kind==='product'?'products':'orders';
  const latest=row?current[collection].find(entry=>entry.id===row.id&&!entry.deletedAt):null;
+ const latestApproval=kind==='order'&&editorRef.current?editorRef.current.approval:approvals.records[latest?.id];
+ const latestTransfer=kind==='order'&&editorRef.current?editorRef.current.taxTransfer:taxTransfers.records[latest?.id];
  if(row&&!latest)throw Error('这条记录已更新或移除，请刷新列表后重试');
  if(kind==='order'&&!canDeclareOverseasTax&&isTaxDeclarationOrder(latest))throw Error('订单不存在');
  if(kind==='order'&&latest?.status==='已取消')throw Error('已取消订单不能编辑，可查看订单详情');
- if(kind==='order'&&taxTransferLocked(latest,taxTransfers.records[latest?.id]))throw Error('海外退税订单国内审批已通过或已转交，请查看订单详情');
- if(kind==='order'&&isTaxDeclarationOrder(latest)&&latest.status==='审批中'&&(!approvals.records[latest.id]||approvalLocksOrder(approvals.records[latest.id])))throw Error('海外退税订单正在国内审批，请先在飞书撤回或等待审批结果再编辑');
+ if(kind==='order'&&taxTransferLocked(latest,latestTransfer))throw Error('海外退税订单国内审批已通过或已转交，请查看订单详情');
+ if(kind==='order'&&isTaxDeclarationOrder(latest)&&latest.status==='审批中'&&(!latestApproval||approvalLocksOrder(latestApproval)))throw Error('海外退税订单正在国内审批，请先在飞书撤回或等待审批结果再编辑');
  if(kind==='payment'&&isTaxDeclarationOrder(latest))throw Error('海外退税订单的收款由海外 CRM 处理');
  if(kind==='payment'){
   if(!canRegisterReceipt)throw Error('当前账号没有登记收款权限');
@@ -267,8 +296,9 @@ function open(kind,row){if(submittingRequest.current||unconfirmed)return;const s
  const next=latest?{...structuredClone(latest),...(kind==='payment'?{method:paymentMethods[0]||''}:{})}:kind==='customer'?{name:'',entity:'',owner:'',status:'',channel:'',links:'',contact:'',position:'',phone:'',wechat:'',balance:0}:kind==='product'?{name:'',code:'',category:'',unit:'',price:'',model:'',cost:'',image:''}:{type:page==='advance'?'预收款订单':'销售订单',owner:user.displayName||user.name,customer:'',note:'',total:'',method:'',items:page==='advance'?[]:[{product:'',qty:'',price:''}],attachments:[]};
  if(kind==='order'&&!latest&&next.type==='预收款订单')next.paymentDetails=prepaymentDetailsForDraft(next);
  if(['order','payment'].includes(kind)&&!Array.isArray(next.items))next.items=[];
+ if(kind==='order'&&editorRef.current)editorBase.current=structuredClone(next);
  setModal(kind);setDraft(next);
-};return row?withFreshData(show,kind+':'+row.id):withCurrentData(show)}
+};if(kind==='order')return withEditorContext(row,show);setEditor(null);return row?withFreshData(show,kind+':'+row.id):withCurrentData(show)}
 function viewOrder(row){
  return withFreshData(current=>{
   const latest=current.orders.find(order=>order.id===row.id&&!order.deletedAt);
@@ -287,52 +317,87 @@ useEffect(()=>{
  return()=>{window.removeEventListener('focus',refreshVisible);document.removeEventListener('visibilitychange',refreshVisible)};
 },[page,canRefresh,refreshVisibleData]);
 function patch(k,v){
- if(submittingRequest.current||unconfirmed||taxLocked||pendingTaxLocked||draft.status==='已取消'||(orderCoreLocked&&!['note','attachments'].includes(k)))return;
+ if(submittingRequest.current||unconfirmed||editorConflict||editorReloading||taxLocked||pendingTaxLocked||draft.status==='已取消'||(orderCoreLocked&&!['note','attachments'].includes(k)))return;
  setSubmitError('');
  setDraft(d=>{const next={...d,[k]:v};if(k==='taxDeclaration'&&v)next.approvalDraft=taxApprovalDraft(d.approvalDraft);if(k==='type'&&v!=='销售订单')delete next.taxDeclaration;if(k==='customerId'){next.customer=formData.customers.find(c=>c.id===v)?.name||'';if(isSalesApprovalOrder(d))next.approvalDraft={...d.approvalDraft,recipientName:undefined,recipientPhone:undefined,recipientProvince:undefined,recipientCity:undefined,recipientDistrict:undefined,recipientAddress:undefined}}if(k==='type'&&v!=='预收款订单')delete next.paymentDetails;if(k==='type'&&next.approvalDraft){if(v!=='销售订单'){const{shopId,shopName,creditFulfillment,...other}=next.approvalDraft;next.approvalDraft=other}if(!['销售订单','海外提货单'].includes(v)){const{warehouseId,warehouseName,...other}=next.approvalDraft;next.approvalDraft=other}}return next});
 }
 function revisionCapabilities(value){setRevisionCapabilityData(value?{...value,orderId:draft.id}:null);if(value?.editMode==='BLOCKED')setRevisionEdit(null)}
 function revisionBusy(value){setRevisionWorking(value);submittingRequest.current=value}
 function revisionActive(revision){setRevisionEdit(current=>current?.id===revision.id&&current?.orderId===draft.id?current:{...revision,orderId:draft.id})}
-function revisionReopened(result){
+async function revisionReopened(result){
  const current=result?.state,entry=current?.orders?.find(order=>order.id===draft.id);
  if(!entry)throw Error('修订响应缺少原订单，请刷新后重新打开');
- formSnapshot.current=captureBusinessForm(current);setDatabase(current);setDraft(structuredClone(entry));
+ setDatabase(current);
+ const ticket=editorTicket.current;
+ setEditorReloading(true);
+ try{
+  const context=await readEditorContext(api,entry.id,{signal:editorController.current?.signal});
+  if(ticket!==editorTicket.current)return;
+  setEditor(context);editorBase.current=structuredClone(context.order);setDraft(structuredClone(context.order));
+ }catch(error){
+  if(ticket===editorTicket.current){setEditorConflict({error:error.message});toast(error.message)}
+  return;
+ }finally{if(ticket===editorTicket.current)setEditorReloading(false)}
  if(result.revision)revisionActive(result.revision);else setRevisionEdit(null);setSubmitError('');approvals.retry();
- void fullJst.refreshShipments();if(pagedOrders)void orderList.refresh({afterInflight:true});
+ if(pagedOrders)void orderList.refresh({afterInflight:true});
  toast(result.revision?'原任务已归档，可以修改后重新提交':'可以修改订单后重新提交');
 }
-function closeForm(){if(!uploading&&!submittingRequest.current&&!unconfirmed)setModal(null)}
-async function saveAndSubmitOrder(entry,details={}){
- const attempt=approvalAttempt.current??{orderId:entry.id,requestId:recordId('approval-')};
- approvalAttempt.current=attempt;
- entry.id=attempt.orderId;
- entry.approvalRequestId=attempt.requestId;
- const approval={...details,...(draftApprovalRecord?.retryVersion?{retryVersion:draftApprovalRecord.retryVersion}:{})};
- const next=replaceBusinessFormRecord(formData,'orders',entry);
- attempt.body??={data:structuredClone(next),revision:formData.revision,approval};
- try{
-  const result=await approvals.request(entry.id,'create-and-submit',attempt.body);
-  if(!result)return false;
-  setUnconfirmed(false);approvalAttempt.current=null;
-  toast('订单已保存，'+(approvalLabels[result.approval.status]||'飞书审批状态已更新'));
-  return true;
- }catch(error){
-  const clientError=error.status>0&&error.status<500;
-  const latest=await api('state').catch(()=>null);
-  if(latest){
-   setDatabase(latest);
-   if(latest.orders.some(row=>row.id===entry.id&&row.approvalRequestId===attempt.requestId)){
-    approvals.retry();setUnconfirmed(false);approvalAttempt.current=null;
-    toast('订单已保存，请在列表查看飞书审批状态');
-    return true;
-   }
-  }
-  if(clientError&&latest){approvalAttempt.current=null;setUnconfirmed(false);throw error}
-  if(clientError&&error.status!==409){approvalAttempt.current=null;throw error}
-  setUnconfirmed(true);
-  throw Error('暂未确认订单提交结果。请在当前表单重试，系统会沿用本次订单编号，不会重复发起审批。');
+function closeForm(){
+ if(uploading||submittingRequest.current||unconfirmed)return;
+ editorTicket.current++;editorController.current?.abort();setEditorReloading(false);setModal(null);
+}
+function finishEditorResult(result,attempt){
+ validateEditorResult(result,attempt);
+ if(result.approval)approvals.remember(result.approval);
+ markDatabaseStale();setUnconfirmed(false);approvalAttempt.current=null;setEditorConflict(null);setModal(null);
+ toast(attempt.operation==='submit'?'订单已保存，'+(approvalLabels[result.approval?.status]||'正在处理审批'):'订单已保存');
+ void orderList.refresh({afterInflight:true});
+ if(!pagedOrders)void refreshData({afterInflight:true});
+}
+async function saveCompactOrder(entry,details,operation,options={}){
+ const wasUnknown=unconfirmed;
+ let attempt=approvalAttempt.current;
+ if(!attempt){
+  const requestId=recordId('order-editor-');
+  const approval=details===undefined?undefined:{...details,...(draftApprovalRecord?.retryVersion?{retryVersion:draftApprovalRecord.retryVersion}:{})};
+  attempt={orderId:entry.id,requestId,operation,displayOrder:structuredClone(entry),body:buildOrderEditorCommand(editorRef.current,entry,requestId,approval,options)};
+  approvalAttempt.current=attempt;
  }
+ try{
+  if(unconfirmed){const confirmed=await readEditorRequest(api,attempt);if(confirmed){finishEditorResult(confirmed,attempt);return true}}
+  const result=await approvals.request(attempt.orderId,'editor-'+attempt.operation,attempt.body);
+  if(!result){if(!wasUnknown)approvalAttempt.current=null;return false}
+  finishEditorResult(result,attempt);return true;
+ }catch(error){
+  if(!wasUnknown&&error.status>=400&&error.status<500){
+   approvalAttempt.current=null;setUnconfirmed(false);
+   if(error.status===409)setEditorConflict({error:error.message});
+   throw error;
+  }
+  try{const confirmed=await readEditorRequest(api,attempt);if(confirmed){finishEditorResult(confirmed,attempt);return true}}catch{}
+  setUnconfirmed(true);
+  throw Error('暂未确认订单保存结果。请保留当前表单并重试本次提交，系统会沿用原订单编号和申请编号。');
+ }
+}
+async function saveAndSubmitOrder(entry,details={}){return saveCompactOrder(entry,details,'submit')}
+async function reloadEditorConflict(){
+ if(editorReloading||submittingRequest.current)return;
+ const ticket=editorTicket.current;
+ setEditorReloading(true);
+ try{
+  const latest=await readEditorContext(api,editorTarget.current,{signal:editorController.current?.signal});
+  if(ticket!==editorTicket.current)return;
+  const changes=changedEditorReferences(editorRef.current,latest,draft);
+  setEditorConflict({base:structuredClone(editorBase.current),mine:structuredClone(draft),latest,choices:{},changes,referencesReviewed:changes.length===0});
+ }catch(error){if(ticket===editorTicket.current){setEditorConflict(previous=>({...previous,error:error.message}));setSubmitError(error.message)}}
+ finally{if(ticket===editorTicket.current)setEditorReloading(false)}
+}
+function applyEditorReview(){
+ if(!editorConflict?.latest)return;
+ const {base,mine,latest,choices,referencesReviewed}=editorConflict;
+ const merged=mergeOrderEditorDraft(base,mine,latest.order||base,choices);
+ if(merged.conflicts.length||!referencesReviewed)return;
+ setEditor(latest);editorBase.current=structuredClone(latest.order||base);setDraft(merged.draft);setEditorConflict(null);setSubmitError('资料已核对，请再次提交。');
 }
 async function retryTaxOrder(order){
  try{await taxTransfers.request(order.id,'retry');toast('正在重试同步海外，将沿用原订单编号')}
@@ -347,9 +412,11 @@ async function submit(e,status){
  if(unconfirmed&&status==='草稿')return;
  submittingRequest.current=true;setSubmitting(true);setSubmitError('');
  try{
-  const kind=modal;const frozen=unconfirmed&&approvalAttempt.current?.body?.data?.orders?.find(order=>order.id===approvalAttempt.current.orderId);let entry=frozen?structuredClone(frozen):{...draft};
+  const kind=modal;const frozen=unconfirmed&&frozenAttemptOrder(approvalAttempt.current);let entry=frozen?structuredClone(frozen):{...draft};
+  if(kind==='order'&&unconfirmed&&approvalAttempt.current){await saveCompactOrder(entry,undefined,approvalAttempt.current.operation);return}
+  if(kind==='order'&&(editorConflict||editorReloading))throw Error('请先完成订单更新核对');
   if(kind==='order'&&entry.status==='已取消')throw Error('已取消订单不能编辑');
-  if(kind==='order'&&taxTransferLocked(entry,taxTransfers.records[entry.id])&&!unconfirmed)throw Error('海外退税订单已转交海外处理，不能修改');
+  if(kind==='order'&&taxTransferLocked(entry,draftTaxTransfer)&&!unconfirmed)throw Error('海外退税订单已转交海外处理，不能修改');
   if(kind==='order'&&pendingTaxLocked&&!unconfirmed)throw Error('国内审批中的海外退税订单全部内容已锁定，请先在飞书撤回审批再编辑');
   if(kind==='customer'||kind==='product'){
    if(kind==='customer'){const missing=firstMissingCustomerField(entry,formData.customers.find(customer=>customer.id===entry.id));if(missing)throw Error('请填写'+missing[1])}
@@ -362,8 +429,7 @@ async function submit(e,status){
    if((orderLocked||status==='备注和附件')&&!unconfirmed){
     const prior=formData.orders.find(order=>order.id===entry.id);
     if(!prior)throw Error('订单已变化，请重新打开订单');
-    await save(replaceBusinessFormRecord(formData,'orders',{...prior,note:entry.note,attachments:entry.attachments,updated:stamp()}));
-    setModal(null);toast('备注和附件已保存');return;
+    await saveCompactOrder({...prior,note:entry.note,attachments:entry.attachments},undefined,'draft',{notesOnly:true});return;
    }
    if(reworkNeedsCheck&&!unconfirmed)throw Error('请先在“修改并重新提交”中核对原任务并开始修改');
    if(!entry.id)entry.type=page==='advance'?'预收款订单':'销售订单';
@@ -420,7 +486,7 @@ async function submit(e,status){
    }
    if(entryTax)entry.approvalDraft=taxApprovalDraft(entry.approvalDraft);
    entry.status=orderLocked?draft.status:status||(draft.status==='已批准'?'已批准':'审批中');
-   await save(replaceBusinessFormRecord(formData,'orders',entry));
+   await saveCompactOrder(entry,undefined,'draft');return;
   }
   setModal(null);toast(status==='草稿'?'草稿已保存':'保存成功');
  }catch(error){setSubmitError(error.message);toast(error.message)}
@@ -537,10 +603,10 @@ const currentListPage=pagedOrders?(orderList.data?.page||listPage):Math.min(list
 const visibleRows=canDeclareOverseasTax?pageRows:pageRows.filter(row=>!isTaxDeclarationOrder(row));
 async function exportData(){if(pagedOrders){try{const response=await authorizedFetch('/api/orders/export?'+orderListQuery(orderListParams,true));if(!response.ok){let error;try{error=await response.json()}catch{}throw Error(error?.error||'导出订单失败')}const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download=title+'.csv';link.click();URL.revokeObjectURL(url)}catch(error){toast(error.message)}return}const keys=page==='customers'?['name','entity','balance','owner','status','channel','contact','phone','wechat']:page==='products'?['code','name','category','unit','price']:['id','owner','type','status','customer','total','paid','note'];const csv=page==='customers'?customerExportCsv(rows):'\uFEFF'+[keys,...rows.map(r=>keys.map(k=>(k==='id'&&['orders','advance'].includes(page)?orderNumber(r):salesMode&&['total','paid'].includes(k)?jst.records[r.id]?.effectiveOrder?.[k]??r[k]:r[k])??''))].map(a=>a.map(csvCell).join(',')).join('\r\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=title+'.csv';a.click();URL.revokeObjectURL(url)}
 const fields=(label,key,options,type='text',required=false)=>options?
- <OrderSelect label={label} required={required} disabled={submitting||revisionWorking||unconfirmed||taxLocked||pendingTaxLocked||(editingRevision&&key==='type')||(orderCoreLocked&&key!=='note')} value={String(draft[key]||'')}
+ <OrderSelect label={label} required={required} disabled={submitting||Boolean(editorConflict)||editorReloading||revisionWorking||unconfirmed||taxLocked||pendingTaxLocked||(editingRevision&&key==='type')||(orderCoreLocked&&key!=='note')} value={String(draft[key]||'')}
   onChange={value=>patch(key,value)} placeholder={'请选择'+label} searchPlaceholder={'搜索'+label}
   options={options.map(value=>({value,label:value==='预收款订单'?'预收款':value}))}/>:
- <label className="field"><span>{label}{required&&<em>*</em>}</span><input disabled={submitting||revisionWorking||unconfirmed||taxLocked||pendingTaxLocked||(editingRevision&&key==='type')||(orderCoreLocked&&key!=='note')} required={required} type={type} step={type==='number'?'any':undefined} min={type==='number'?0:undefined} value={draft[key]??''} placeholder={type==='number'?'请输入数字':'请输入文本'} onChange={e=>patch(key,e.target.value)}/></label>;
+ <label className="field"><span>{label}{required&&<em>*</em>}</span><input disabled={submitting||Boolean(editorConflict)||editorReloading||revisionWorking||unconfirmed||taxLocked||pendingTaxLocked||(editingRevision&&key==='type')||(orderCoreLocked&&key!=='note')} required={required} type={type} step={type==='number'?'any':undefined} min={type==='number'?0:undefined} value={draft[key]??''} placeholder={type==='number'?'请输入数字':'请输入文本'} onChange={e=>patch(key,e.target.value)}/></label>;
 const originalCustomer=formData.customers.find(customer=>customer.id===draft.id);
 const customerFields=(label,key,options,type='text')=>fields(label,key,options&&isLegacyCustomer(originalCustomer)&&draft[key]&&!options.includes(draft[key])?[draft[key],...options]:options,type,customerFieldRequired(originalCustomer,key));
 const newButton=<button className="primary" disabled={opening||!user.permissions.includes('business.write')} onClick={()=>open(page==='customers'?'customer':page==='products'?'product':'order')}><Icon name="plus" size={17}/>{salesMode?'新建销售订单':'新建'}</button>;
@@ -600,7 +666,7 @@ return <><WorkspaceShell user={user} onLogout={onLogout} page={navigationPage} g
 <JushuitanSettlement open={settlementOpen} api={api} customers={formData.customers} approvals={approvals} DialogLayer={DialogLayer} Icon={Icon} onClose={()=>setSettlementOpen(false)} onCreated={result=>{const next=result.state;setDatabase(previous=>Number(next.revision)>=Number(previous.revision)?next:previous);if(result.approval)approvals.remember(result.approval);else approvals.retry();setSettlementOpen(false);toast('结算补录单已保存，'+(approvalLabels[result.approval?.status]||'请查看飞书审批状态'))}}/>
 {detailsOrder&&<OrderDetails customers={db.customers} revision={db.revision} canReviewHistory={user.permissions.includes('system.manage')} onHistoryReviewed={state=>{setDatabase(state);setDetailsOrder(previous=>state.orders.find(order=>order.id===previous?.id)||previous)}} key={detailsOrder.id} order={db.orders.find(order=>order.id===detailsOrder.id)||detailsOrder} customer={db.customers.find(customer=>customer.id===detailsOrder.customerId)} products={db.products} approvals={approvals} taxTransfer={taxTransfers.records[detailsOrder.id]} taxError={taxTransfers.error} taxBusy={taxTransfers.busy[detailsOrder.id]} onRetryTax={user.permissions.includes('business.write')?()=>retryTaxOrder(detailsOrder):undefined} shipment={jst.records[detailsOrder.id]} api={api} DialogLayer={DialogLayer} Badge={Badge} Icon={Icon} onClose={()=>setDetailsOrder(null)} canRequestExternalApproval={user.permissions.includes('business.write')} onShipmentUpdate={jst.update} canCreditPush={user.permissions.includes('business.write')&&user.permissions.includes('order.approve')} onCreditPush={body=>pushCreditOrder(detailsOrder.id,body)} onSubmitApproval={user.permissions.includes('business.write')?async order=>{const record=approvals.records[order.id];const result=await approvals.request(order.id,'submit',{orderUpdated:order.updated,...(record?.retryVersion?{retryVersion:record.retryVersion}:{})});if(result)toast(approvalLabels[result.status]||'飞书审批状态已更新')}:undefined}/>}
 <JushuitanDocuments order={documentOrder} api={api} canSettle={user.permissions.includes('payment.write')&&!isCompletedLegacyOrder(documentOrder)} canWrite={user.permissions.includes('business.write')&&!isCompletedLegacyOrder(documentOrder)} Icon={Icon} DialogLayer={DialogLayer} onClose={()=>setDocumentOrder(null)}/>
-<ShipmentDialog canRequestExternalApproval={user.permissions.includes('business.write')} canSettle={user.permissions.includes('payment.write')} paymentMethods={paymentMethods} order={jstOrder} db={formData} api={api} record={jstOrder?jst.records[jstOrder.id]:null} config={jst.config} onUpdate={jst.update} onClose={()=>setJstOrder(null)} DialogLayer={DialogLayer} canWrite={user.permissions.includes('order.approve')&&user.permissions.includes('business.write')}/><DialogLayer open={Boolean(modal)} onClose={closeForm} kind={['order','payment'].includes(modal)?'drawer':'modal'}>{modal&&<form aria-busy={submitting} onSubmit={submit} onClick={e=>e.stopPropagation()} className={['order','payment'].includes(modal)?'drawer':'modal'}><div className="modal-title"><h2>{modal==='order'?(page==='advance'?(draft.id?'编辑预收款':'新建预收款'):(draft.id?(draftRework?'修改并重新提交':orderCoreLocked?'修改订单备注和附件':'编辑订单'):'新建订单')):modal==='payment'?'编辑回款信息':modal==='customer'?(draft.id?'编辑客户':'新建客户'):draft.id?'编辑记录':'创建记录'}</h2><button type="button" disabled={uploading||submitting||unconfirmed} onClick={closeForm} aria-label="关闭"><Icon name="close" size={18}/></button></div><div className="modal-body">{modal==='order'&&<LegacyOrderSource order={draft} approval={draftApprovalRecord}/>} {orderERPBound&&!orderLocked&&<p className="approval-lock-note">订单已登记聚水潭推送任务，核心信息暂时锁定。{draftRework?draftRework.message:'可单独保存备注和附件；重新发起审批时沿用已冻结的原资料。'}</p>}{orderLocked&&!unconfirmed&&<p className="approval-lock-note">{taxOrder?'海外退税订单国内审批中或已批准，全部订单内容已锁定。请在飞书撤回审批后再修改；国内通过后自动同步海外。':'订单已提交审批，核心信息已锁定，可补充备注和附件。修改备注和附件不会更新已提交的飞书审批内容。'}</p>}{modal==='order'&&draft.id&&draft.type==='销售订单'&&!taxOrder&&draft.source!=='jushuitan-settlement'&&<OrderRevisions key={'revision-'+draft.id} order={draft} api={api} stateRevision={formData.revision} canWrite={user.permissions.includes('business.write')} busy={submitting||uploading||unconfirmed} showBlockedReason={Boolean(draftRework)} workflow={draftRework} onCapability={revisionCapabilities} onReopened={revisionReopened} onActiveRevision={revisionActive} onBusyChange={revisionBusy}/>} {['order','payment'].includes(modal)&&draft.id&&<OrderChangeLog key={draft.id} orderId={draft.id} orderNumber={orderNumber(draft)} api={api}/>} {modal==='customer'?<><LegacyCustomerSource customer={draft}/>{customerFields('客户名称','name')}{customerFields('客户主体','entity')}<div className="read-field">客户预付款<p>{money(draft.balance)}</p><small>{isLegacyCustomer(draft)?'根据期初预收款、预收款和核销记录自动计算。':'根据预收款和核销记录自动计算。'}</small></div>{customerFields('负责人','owner',memberNames)}{customerFields('客户状态','status',['达成合作','跟进中','潜在客户','暂停合作'])}{customerFields('销售渠道','channel',['线下门店','淘宝店铺','其他','电商平台'])}<label className="field"><span>线上销售店铺&链接</span><div className="rich-toolbar">店铺名称与链接</div><textarea aria-label="线上销售店铺和链接" value={draft.links||''} onChange={e=>patch('links',e.target.value)} placeholder="请输入文本"/></label>{customerFields('联系人名称','contact')}{fields('联系人职位','position')}{customerFields('联系人手机','phone',null,'tel')}{fields('联系人微信','wechat')}<CustomerExternalLinks value={draft.externalLinks||[]} onChange={value=>patch('externalLinks',value)} disabled={!user.permissions.includes('business.write')} environment={jst.config?.environment||'production'}/></>:modal==='product'?<>{fields('产品长代码','code')}{fields('聚水潭 SKU 编码','jstSku')}{fields('产品名称','name',null,'text',true)}{fields('产品类型','category',['配件类','主机类','数码类','家电类','其他'])}{fields('单位','unit',['个','件','套','箱'])}<label className="field"><span>产品图片</span><FileDropZone label="上传产品图片" disabled={uploading||submitting||unconfirmed} accept="image/png,image/jpeg,image/gif,image/webp" onFiles={files=>upload(files,true)}>{draft.image&&<BusinessImage className="drop-image-preview" src={draft.image} alt="产品图片"/>}</FileDropZone><small>请上传 0MB-5MB 的图片</small></label>{fields('销售价','price',null,'number')}{fields('规格型号','model')}{fields('成本价','cost',null,'number')}</>:<>{modal==='payment'?<><div className="read-field">订单编号<p>{orderNumber(draft)}</p></div><div className="read-field">签单人<p><Person name={draft.owner}/></p></div><div className="read-field">客户名称<p><Badge>{draft.customer}</Badge></p></div></>:<>{draft.id?fields(page==='advance'?'类型':'订单类型','type',['销售订单','预收款订单','海外提货单'],'text',true):<div className="read-field">{page==='advance'?'类型':'订单类型'}<p>{page==='advance'?'预收款':'销售订单'}</p></div>}{fields('签单人','owner',memberNames,'text',true)}<div>{draft.id&&!draft.customerId&&<p className="form-hint">历史客户：{draft.customer||'未填写'}。请重新选择客户以确认归属。</p>}<OrderSelect disabled={submitting||orderCoreLocked} label="客户名称" required placeholder="请选择客户" searchPlaceholder="搜索客户名称、主体、联系人或电话" options={customerOptions(formData.customers).map(option=>({...option,detail:formData.customers.find(customer=>customer.id===option.value)?.entity||''}))} value={draft.customerId||''} onChange={id=>patch('customerId',id)}/></div></>}
+<ShipmentDialog canRequestExternalApproval={user.permissions.includes('business.write')} canSettle={user.permissions.includes('payment.write')} paymentMethods={paymentMethods} order={jstOrder} db={formData} api={api} record={jstOrder?jst.records[jstOrder.id]:null} config={jst.config} onUpdate={jst.update} onClose={()=>setJstOrder(null)} DialogLayer={DialogLayer} canWrite={user.permissions.includes('order.approve')&&user.permissions.includes('business.write')}/><DialogLayer open={Boolean(modal)} onClose={closeForm} kind={['order','payment'].includes(modal)?'drawer':'modal'}>{modal&&<form aria-busy={submitting} onSubmit={submit} onClick={e=>e.stopPropagation()} className={['order','payment'].includes(modal)?'drawer':'modal'}><div className="modal-title"><h2>{modal==='order'?(page==='advance'?(draft.id?'编辑预收款':'新建预收款'):(draft.id?(draftRework?'修改并重新提交':orderCoreLocked?'修改订单备注和附件':'编辑订单'):'新建订单')):modal==='payment'?'编辑回款信息':modal==='customer'?(draft.id?'编辑客户':'新建客户'):draft.id?'编辑记录':'创建记录'}</h2><button type="button" disabled={uploading||submitting||unconfirmed} onClick={closeForm} aria-label="关闭"><Icon name="close" size={18}/></button></div><div className="modal-body">{modal==='order'&&<LegacyOrderSource order={draft} approval={draftApprovalRecord}/>} {orderERPBound&&!orderLocked&&<p className="approval-lock-note">订单已登记聚水潭推送任务，核心信息暂时锁定。{draftRework?draftRework.message:'可单独保存备注和附件；重新发起审批时沿用已冻结的原资料。'}</p>}{orderLocked&&!unconfirmed&&<p className="approval-lock-note">{taxOrder?'海外退税订单国内审批中或已批准，全部订单内容已锁定。请在飞书撤回审批后再修改；国内通过后自动同步海外。':'订单已提交审批，核心信息已锁定，可补充备注和附件。修改备注和附件不会更新已提交的飞书审批内容。'}</p>}{modal==='order'&&draft.id&&draft.type==='销售订单'&&!taxOrder&&draft.source!=='jushuitan-settlement'&&<OrderRevisions key={'revision-'+draft.id} order={draft} api={api} stateRevision={editorContext?.revision??formData.revision} canWrite={user.permissions.includes('business.write')} busy={submitting||uploading||unconfirmed||editorReloading||Boolean(editorConflict)} showBlockedReason={Boolean(draftRework)} workflow={draftRework} onCapability={revisionCapabilities} onReopened={revisionReopened} onActiveRevision={revisionActive} onBusyChange={revisionBusy}/>} {['order','payment'].includes(modal)&&draft.id&&<OrderChangeLog key={draft.id} orderId={draft.id} orderNumber={orderNumber(draft)} api={api}/>} {modal==='customer'?<><LegacyCustomerSource customer={draft}/>{customerFields('客户名称','name')}{customerFields('客户主体','entity')}<div className="read-field">客户预付款<p>{money(draft.balance)}</p><small>{isLegacyCustomer(draft)?'根据期初预收款、预收款和核销记录自动计算。':'根据预收款和核销记录自动计算。'}</small></div>{customerFields('负责人','owner',memberNames)}{customerFields('客户状态','status',['达成合作','跟进中','潜在客户','暂停合作'])}{customerFields('销售渠道','channel',['线下门店','淘宝店铺','其他','电商平台'])}<label className="field"><span>线上销售店铺&链接</span><div className="rich-toolbar">店铺名称与链接</div><textarea aria-label="线上销售店铺和链接" value={draft.links||''} onChange={e=>patch('links',e.target.value)} placeholder="请输入文本"/></label>{customerFields('联系人名称','contact')}{fields('联系人职位','position')}{customerFields('联系人手机','phone',null,'tel')}{fields('联系人微信','wechat')}<CustomerExternalLinks value={draft.externalLinks||[]} onChange={value=>patch('externalLinks',value)} disabled={!user.permissions.includes('business.write')} environment={jst.config?.environment||'production'}/></>:modal==='product'?<>{fields('产品长代码','code')}{fields('聚水潭 SKU 编码','jstSku')}{fields('产品名称','name',null,'text',true)}{fields('产品类型','category',['配件类','主机类','数码类','家电类','其他'])}{fields('单位','unit',['个','件','套','箱'])}<label className="field"><span>产品图片</span><FileDropZone label="上传产品图片" disabled={uploading||submitting||unconfirmed} accept="image/png,image/jpeg,image/gif,image/webp" onFiles={files=>upload(files,true)}>{draft.image&&<BusinessImage className="drop-image-preview" src={draft.image} alt="产品图片"/>}</FileDropZone><small>请上传 0MB-5MB 的图片</small></label>{fields('销售价','price',null,'number')}{fields('规格型号','model')}{fields('成本价','cost',null,'number')}</>:<>{modal==='payment'?<><div className="read-field">订单编号<p>{orderNumber(draft)}</p></div><div className="read-field">签单人<p><Person name={draft.owner}/></p></div><div className="read-field">客户名称<p><Badge>{draft.customer}</Badge></p></div></>:<>{draft.id?fields(page==='advance'?'类型':'订单类型','type',['销售订单','预收款订单','海外提货单'],'text',true):<div className="read-field">{page==='advance'?'类型':'订单类型'}<p>{page==='advance'?'预收款':'销售订单'}</p></div>}{fields('签单人','owner',memberNames,'text',true)}<div>{draft.id&&!draft.customerId&&<p className="form-hint">历史客户：{draft.customer||'未填写'}。请重新选择客户以确认归属。</p>}<OrderSelect disabled={submitting||orderCoreLocked} label="客户名称" required placeholder="请选择客户" searchPlaceholder="搜索客户名称、主体、联系人或电话" options={formCustomerOptions} value={draft.customerId||''} onChange={id=>patch('customerId',id)}/></div></>}
 {modal==='order'&&canDeclareOverseasTax&&draft.type==='销售订单'&&draft.source!=='jushuitan-settlement'&&
  <label className="tax-declaration-option">
   <input type="checkbox" checked={taxOrder} disabled={submitting||orderCoreLocked||editingRevision}
@@ -612,10 +678,10 @@ return <><WorkspaceShell user={user} onLogout={onLogout} page={navigationPage} g
  </label>}
 {modal==='order'&&isSalesApprovalOrder(draft)&&<OrderWarehousePicker api={api} order={draft} owner={draft.owner} value={draft.approvalDraft} disabled={submitting||orderCoreLocked} onChange={value=>patch('approvalDraft',value)}/>}{(modal==='order'||draft.type!=='预收款订单')&&<><div className="field"><div className="order-editor-products-tools"><span>{modal==='payment'?'产品明细':draft.type==='预收款订单'?'产品明细（选填）':'订单产品明细'} {draft.type!=='预收款订单'&&<em>*</em>}</span>{modal==='order'&&<button type="button" className="link-btn" disabled={productPickerDisabled} onClick={()=>setBulkProducts(true)}>添加产品明细</button>}</div>
  <WarehouseProductStatus catalog={productCatalog} name={draft.approvalDraft?.warehouseName} lines={draft.items}/>
- <div className="line-items"><div className="line-head"><span></span><span>产品名称</span><span>规格型号</span><span>数量</span><span>销售价</span><span>总金额</span></div>{draft.items.map((item,i)=><div className="line-row" key={i}><span className="row-index">{i+1}</span>{modal==='payment'?<span>{formData.products.find(p=>p.id===item.product)?.name||'--'}</span>:<button type="button" disabled={productPickerDisabled} aria-invalid={productCatalog.missing.has(item.product)||undefined} className="payment-picker-trigger product-batch-trigger" aria-label={'选择产品（第'+(i+1)+'行）'} title="添加商品" onClick={()=>setBulkProducts(true)}><span>{formData.products.find(p=>p.id===item.product)?.name||'请选择产品'}</span><Icon name="chevron" size={14}/></button>}<span>{formData.products.find(p=>p.id===item.product)?.model||'--'}</span>{['qty','price'].map(k=>modal==='payment'?<span key={k}>{item[k]}</span>:<input disabled={submitting||orderCoreLocked} key={k} aria-label={k==='qty'?'数量':'销售价'} type="number" min={k==='qty'?0.000001:0} step="any" value={item[k]} onChange={e=>patch('items',draft.items.map((x,n)=>n===i?{...x,[k]:e.target.value}:x))}/>)}<span className="line-total" aria-label={'总金额（第'+(i+1)+'行）'}>{orderTotal([item])===null?'—':'¥ '+orderTotal([item]).toFixed(2)}</span>{modal!=='payment'&&(draft.type==='预收款订单'||draft.items.length>1||productCatalog.missing.has(item.product))&&<button type="button" className="remove-line" disabled={submitting||orderCoreLocked} onClick={()=>patch('items',draft.items.filter((_,n)=>n!==i))} aria-label={'移除产品明细（第'+(i+1)+'行）'}><Icon name="close" size={18}/></button>}</div>)}{!draft.items.length&&<p className="form-hint">暂无产品明细，可点击“添加产品明细”选择商品。</p>}</div></div><div className="read-field">{draft.type==='预收款订单'?'商品明细合计':'订单总额'}<p>¥ {modal==='payment'?draft.total:(orderTotal(draft.items)??0).toFixed(2)}</p>{draft.type==='预收款订单'&&<small>预收款金额独立填写，添加商品不会改变预收款金额。</small>}</div></>}{modal==='payment'&&<><div className="read-field">回款状态<p><Badge tone="warning">{draft.paid?'部分回款':'待回款'}</Badge></p></div><p>已收款 ¥ {draft.paid}　待收款 ¥ {(draft.total-draft.paid).toFixed(2)}</p>{fields('本次收款金额','payment',null,'number',true)}{<div><OrderSelect label="收款方式" required disabled={submitting} placeholder="请选择收款方式" options={[...paymentMethods,...(draft.type==='预收款订单'||draft.source==='jushuitan-settlement'?[]:['预收款核销'])].map(value=>({value,label:value}))} value={draft.method||''} onChange={value=>patch('method',value)}/></div>}</>}{modal==='payment'&&draft.source==='jushuitan-settlement'&&fields('实际到账日期','receivedOn',null,'date',true)}{fields('备注','note')}{modal==='order'&&!taxOrder&&!orderLocked&&!orderERPBound&&draft.type==='销售订单'&&draft.source!=='jushuitan-settlement'&&<p className="form-hint">该备注会传至聚水潭，供仓库发货参考。</p>}{modal==='order'&&draft.type==='预收款订单'?<ReceiptVoucherUpload value={draft.attachments||[]} onChange={images=>patch('attachments',images)} disabled={submitting||unconfirmed} onBusyChange={setUploading}/>:<div className="field"><span>图片附件</span><FileDropZone label="上传图片附件" disabled={uploading||submitting||unconfirmed||taxLocked||pendingTaxLocked} accept="image/png,image/jpeg,image/gif,image/webp" multiple onFiles={upload}/><div className="attachment-list">{draft.attachments?.map((a,i)=><span key={i}><BusinessImage src={a.url} alt={a.name||"图片附件"}/><button type="button" disabled={submitting||unconfirmed||taxLocked||pendingTaxLocked} onClick={()=>patch('attachments',draft.attachments.filter((_,n)=>n!==i))} aria-label="关闭"><Icon name="close" size={18}/></button></span>)}</div></div>}{modal==='order'&&draft.type==='预收款订单'&&<PrepaymentPaymentDetails
- order={approvalAttempt.current?.body?.data?.orders?.find(order=>order.id===approvalAttempt.current.orderId)||draft}
+ <div className="line-items"><div className="line-head"><span></span><span>产品名称</span><span>规格型号</span><span>数量</span><span>销售价</span><span>总金额</span></div>{draft.items.map((item,i)=><div className="line-row" key={i}><span className="row-index">{i+1}</span>{modal==='payment'?<span>{formData.products.find(p=>p.id===item.product)?.name||'--'}</span>:<button type="button" disabled={productPickerDisabled} aria-invalid={productCatalog.missing.has(item.product)||undefined} className="payment-picker-trigger product-batch-trigger" aria-label={'选择产品（第'+(i+1)+'行）'} title="添加商品" onClick={()=>setBulkProducts(true)}><span>{formData.products.find(p=>p.id===item.product)?.name||'请选择产品'}</span><Icon name="chevron" size={14}/></button>}<span>{formData.products.find(p=>p.id===item.product)?.model||'--'}</span>{['qty','price'].map(k=>modal==='payment'?<span key={k}>{item[k]}</span>:<input disabled={submitting||orderCoreLocked} key={k} aria-label={k==='qty'?'数量':'销售价'} type="number" min={k==='qty'?0.000001:0} step="any" value={item[k]} onChange={e=>patch('items',draft.items.map((x,n)=>n===i?{...x,[k]:e.target.value}:x))}/>)}<span className="line-total" aria-label={'总金额（第'+(i+1)+'行）'}>{orderTotal([item])===null?'—':'¥ '+orderTotal([item]).toFixed(2)}</span>{modal!=='payment'&&(draft.type==='预收款订单'||draft.items.length>1||productCatalog.missing.has(item.product))&&<button type="button" className="remove-line" disabled={submitting||orderCoreLocked} onClick={()=>patch('items',draft.items.filter((_,n)=>n!==i))} aria-label={'移除产品明细（第'+(i+1)+'行）'}><Icon name="close" size={18}/></button>}</div>)}{!draft.items.length&&<p className="form-hint">暂无产品明细，可点击“添加产品明细”选择商品。</p>}</div></div><div className="read-field">{draft.type==='预收款订单'?'商品明细合计':'订单总额'}<p>¥ {modal==='payment'?draft.total:(orderTotal(draft.items)??0).toFixed(2)}</p>{draft.type==='预收款订单'&&<small>预收款金额独立填写，添加商品不会改变预收款金额。</small>}</div></>}{modal==='payment'&&<><div className="read-field">回款状态<p><Badge tone="warning">{draft.paid?'部分回款':'待回款'}</Badge></p></div><p>已收款 ¥ {draft.paid}　待收款 ¥ {(draft.total-draft.paid).toFixed(2)}</p>{fields('本次收款金额','payment',null,'number',true)}{<div><OrderSelect label="收款方式" required disabled={submitting} placeholder="请选择收款方式" options={[...paymentMethods,...(draft.type==='预收款订单'||draft.source==='jushuitan-settlement'?[]:['预收款核销'])].map(value=>({value,label:value}))} value={draft.method||''} onChange={value=>patch('method',value)}/></div>}</>}{modal==='payment'&&draft.source==='jushuitan-settlement'&&fields('实际到账日期','receivedOn',null,'date',true)}{fields('备注','note')}{modal==='order'&&!taxOrder&&!orderLocked&&!orderERPBound&&draft.type==='销售订单'&&draft.source!=='jushuitan-settlement'&&<p className="form-hint">该备注会传至聚水潭，供仓库发货参考。</p>}{modal==='order'&&draft.type==='预收款订单'?<ReceiptVoucherUpload value={draft.attachments||[]} onChange={images=>patch('attachments',images)} disabled={submitting||unconfirmed||editorReloading||Boolean(editorConflict)} onBusyChange={setUploading}/>:<div className="field"><span>图片附件</span><FileDropZone label="上传图片附件" disabled={uploading||submitting||unconfirmed||Boolean(editorConflict)||editorReloading||taxLocked||pendingTaxLocked} accept="image/png,image/jpeg,image/gif,image/webp" multiple onFiles={upload}/><div className="attachment-list">{draft.attachments?.map((a,i)=><span key={i}><BusinessImage src={a.url} alt={a.name||"图片附件"}/><button type="button" disabled={submitting||unconfirmed||editorReloading||Boolean(editorConflict)||taxLocked||pendingTaxLocked} onClick={()=>patch('attachments',draft.attachments.filter((_,n)=>n!==i))} aria-label="关闭"><Icon name="close" size={18}/></button></span>)}</div></div>}{modal==='order'&&draft.type==='预收款订单'&&<PrepaymentPaymentDetails
+ order={frozenAttemptOrder(approvalAttempt.current)||draft}
  methods={paymentMethods} loading={paymentMethodsLoading} error={paymentMethodsError} disabled={submitting||orderCoreLocked||uploading}
- locked={orderCoreLocked} onChange={value=>patch('paymentDetails',value)} onRefresh={()=>setPaymentMethodsVersion(value=>value+1)} Icon={Icon}/>}{modal==='order'&&<ApprovalFormFields prepaymentDetails={draft.type==='预收款订单'} key={'fields-'+(draft.id||'new')} order={draft} config={formApprovalConfig} disabled={submitting||orderCoreLocked} customer={formData.customers.find(customer=>customer.id===draft.customerId)} products={formData.products} onChange={value=>patch('approvalDraft',value)} onDiscountChange={(index,value)=>patch('items',draft.items.map((item,position)=>position===index?{...item,approvalDiscount:value}:item))}/>} {modal==='order'&&(!taxOrder||draftApprovalRecord||!taxTransfers.records[draft.id])&&<ApprovalFlow key={draft.id||'new'} order={draft} approvals={approvals} api={api} Badge={Badge}/>} {modal==='order'&&taxOrder&&draft.id&&<TaxTransferSummary order={draft} transfer={taxTransfers.records[draft.id]} error={taxTransfers.error} Badge={Badge}/>}</>}{submitError&&<p className="system-error approval-submit-error" role="alert">{submitError}</p>}</div><div className="modal-footer"><button type="button" className="secondary" disabled={uploading||submitting||unconfirmed} onClick={closeForm}>取消</button>{modal==='order'&&!orderCoreLocked&&user.permissions.includes('business.write')&&<button type="button" className="secondary" disabled={uploading||submitting||revisionWorking||unconfirmed} onClick={e=>submit(e,'草稿')}>保存草稿</button>}{modal==='order'&&(orderERPBound||reworkNeedsCheck)&&!orderLocked&&user.permissions.includes('business.write')&&<button type="button" className="secondary" disabled={uploading||submitting||revisionWorking||unconfirmed} onClick={e=>submit(e,'备注和附件')}>保存备注和附件</button>}<button className="primary" type="submit" disabled={uploading||submitting||revisionWorking||taxLocked||pendingTaxLocked||reworkNeedsCheck||Boolean(productCatalog.problem)||Boolean(orderSubmissionProblem)||Boolean(prepaymentMethodProblem)||!user.permissions.includes(modal==='payment'?'payment.write':'business.write')}>{submitting?'正在提交…':uploading?'图片上传中…':unconfirmed?'重试本次提交':reworkNeedsCheck?'请先核对并开始修改':modal==='order'&&draftRework?'修改后重新提交':modal==='order'&&orderLocked?'保存备注和附件':modal==='order'&&taxOrder?'提交国内飞书审批':modal==='order'&&draft.type==='销售订单'&&draft.source!=='jushuitan-settlement'?(orderERPBound?'重新发起飞书审批':'提交订单'):modal==='order'&&isApprovalOrder(draft)?'提交飞书审批':'提交'}</button></div></form>}</DialogLayer>
+ locked={orderCoreLocked} onChange={value=>patch('paymentDetails',value)} onRefresh={()=>setPaymentMethodsVersion(value=>value+1)} Icon={Icon}/>}{modal==='order'&&<ApprovalFormFields prepaymentDetails={draft.type==='预收款订单'} key={'fields-'+(draft.id||'new')} order={draft} config={formApprovalConfig} disabled={submitting||orderCoreLocked} customer={formData.customers.find(customer=>customer.id===draft.customerId)} products={formData.products} onChange={value=>patch('approvalDraft',value)} onDiscountChange={(index,value)=>patch('items',draft.items.map((item,position)=>position===index?{...item,approvalDiscount:value}:item))}/>} {modal==='order'&&(!taxOrder||draftApprovalRecord||!taxTransfers.records[draft.id])&&<ApprovalFlow key={draft.id||'new'} order={draft} approvals={formApprovals} api={api} Badge={Badge}/>} {modal==='order'&&taxOrder&&draft.id&&<TaxTransferSummary order={draft} transfer={draftTaxTransfer} error={taxTransfers.error} Badge={Badge}/>}</>}{modal==='order'&&editorConflict&&<OrderEditorConflict value={editorConflict} loading={editorReloading} onReload={reloadEditorConflict} onChange={setEditorConflict} onApply={applyEditorReview}/>} {submitError&&<p className="system-error approval-submit-error" role="alert">{submitError}</p>}</div><div className="modal-footer"><button type="button" className="secondary" disabled={uploading||submitting||unconfirmed} onClick={closeForm}>取消</button>{modal==='order'&&!orderCoreLocked&&user.permissions.includes('business.write')&&<button type="button" className="secondary" disabled={uploading||submitting||Boolean(editorConflict)||editorReloading||revisionWorking||unconfirmed} onClick={e=>submit(e,'草稿')}>保存草稿</button>}{modal==='order'&&(orderERPBound||reworkNeedsCheck)&&!orderLocked&&user.permissions.includes('business.write')&&<button type="button" className="secondary" disabled={uploading||submitting||Boolean(editorConflict)||editorReloading||revisionWorking||unconfirmed} onClick={e=>submit(e,'备注和附件')}>保存备注和附件</button>}<button className="primary" type="submit" disabled={uploading||submitting||Boolean(editorConflict)||editorReloading||revisionWorking||taxLocked||pendingTaxLocked||reworkNeedsCheck||Boolean(productCatalog.problem)||Boolean(orderSubmissionProblem)||Boolean(prepaymentMethodProblem)||!user.permissions.includes(modal==='payment'?'payment.write':'business.write')}>{submitting?'正在提交…':uploading?'图片上传中…':unconfirmed?'重试本次提交':reworkNeedsCheck?'请先核对并开始修改':modal==='order'&&draftRework?'修改后重新提交':modal==='order'&&orderLocked?'保存备注和附件':modal==='order'&&taxOrder?'提交国内飞书审批':modal==='order'&&draft.type==='销售订单'&&draft.source!=='jushuitan-settlement'?(orderERPBound?'重新发起飞书审批':'提交订单'):modal==='order'&&isApprovalOrder(draft)?'提交飞书审批':'提交'}</button></div></form>}</DialogLayer>
 <BulkProductPicker key={productCatalog.warehouseId} open={bulkProducts&&editProducts&&!productPickerDisabled}
  onClose={()=>setBulkProducts(false)} onConfirm={ids=>{patch('items',addOrderProducts(draft.items,productCatalog.available,ids));setBulkProducts(false)}}
  products={productCatalog.available} stock={productCatalog.stock} warehouseName={productCatalog.name||draft.approvalDraft?.warehouseName||'仓库 '+productCatalog.warehouseId}
