@@ -14,12 +14,12 @@ export function itemsFromOrder(order,products=[]){
 }
 
 export function receiptProducts(receipt,order,products=[]){
- if(Array.isArray(receipt?.items))return {items:receipt.items,itemsSource:['order','unknown'].includes(receipt.itemsSource)?receipt.itemsSource:'snapshot'};
+ if(Array.isArray(receipt?.items))return {items:receipt.items,itemsSource:['order','unknown','settlement'].includes(receipt.itemsSource)?receipt.itemsSource:'snapshot'};
  if(receipt&&Object.hasOwn(receipt,'items'))return {items:[],itemsSource:'unknown'};
  return order&&Array.isArray(order.items)?{items:itemsFromOrder(order,products),itemsSource:'order'}:{items:[],itemsSource:'unknown'};
 }
 
-export const productSourceLabel=source=>({snapshot:'收款时商品快照',order:'当前关联订单',unknown:'未记录商品资料'}[source]||'未记录商品资料');
+export const productSourceLabel=source=>({settlement:'聚水潭关联销售单',snapshot:'收款时商品快照',order:'当前关联订单',unknown:'未记录商品资料'}[source]||'未记录商品资料');
 export function productSummary(items=[]){
  const rows=Array.isArray(items)?items:[];
  if(!rows.length)return '暂无产品明细';
@@ -27,8 +27,8 @@ export function productSummary(items=[]){
 }
 export function productDetailsText(items=[]){
  return (Array.isArray(items)?items:[]).map(item=>[
-  item.name||item.product||'未命名产品',item.sku&&`SKU：${item.sku}`,item.model&&`规格：${item.model}`,
-  `数量：${item.qty??'—'}`,`单价：${unitPriceMoney(item.price)}`,`小计：${receiptProductMoney(orderTotal([item]))}`,
+  item.name||item.product||'未命名产品',item.sku&&`SKU：${item.sku}`,item.model&&`规格：${item.model}`,item.soId&&`聚水潭单号：${item.soId}`,
+  `数量：${item.qty??'—'}`,`单价：${unitPriceMoney(item.price)}`,`小计：${receiptProductMoney(item.price==null?null:orderTotal([item]))}`,
  ].filter(Boolean).join('；')).join('\n');
 }
 export function canReceiveOrder(order){

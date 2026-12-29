@@ -294,6 +294,92 @@ class FeishuApprovalClientTest {
     assertThrows(FeishuApprovalClient.NotFound.class, () -> client.instance("persisted-uuid"));
   }
 
+  @Test void searchUsesTheFrozenTemplateAndInitiatorAndReturnsAllInstanceSummaries() throws Exception {
+    var client = client("new-template", "");
+    authorized();
+    responses.add("""
+        {"code":0,"data":{"instance_list":[{"instance":{"serial_id":"123","code":"first","status":"modified",
+          "start_time":"1700000000000","user_id":"ou_actor"}}],"count":2,"has_more":true,"page_token":"a+b/c=&x#"}}
+        """);
+    responses.add("""
+        {"code":0,"data":{"instance_list":[{"instance":{"serial_id":"124","code":"second","status":"approved",
+          "start_time":"1700000000001","user_id":"ou_actor"}}],"count":2,"has_more":false}}
+        """);
+    var results = client.searchInstances("frozen-code", "ou_actor", 1700000000000L, 1700000100000L);
+    assertEquals(2, results.size());
+    assertEquals("modified", results.getFirst().path("status").asText());
+    assertEquals("124", results.getLast().path("serial_id").asText());
+    assertEquals("second", results.getLast().path("code").asText());
+    assertEquals(3, requests.size());
+    String url = "https://open.feishu.cn/open-apis/approval/v4/instances/query?user_id_type=open_id&page_size=50";
+    assertEquals(url, requests.get(1).uri().toString());
+    assertEquals(url + "&page_token=a%2Bb%2Fc%3D%26x%23", requests.get(2).uri().toString());
+    for (var request : requests.subList(1, 3)) {
+      assertEquals("POST", request.method());
+      assertEquals("Bearer test-token", request.headers().firstValue("Authorization").orElseThrow());
+      assertEquals(mapper.readTree("""
+          {"user_id":"ou_actor","approval_code":"frozen-code","locale":"zh-CN",
+           "instance_start_time_from":"1700000000000","instance_start_time_to":"1700000100000"}
+          """), mapper.readTree(body(request)));
+    }
+    responses.add("""
+        {"code":0,"data":{"instance_list":[],"count":0,"has_more":false}}
+        """);
+    assertTrue(client.searchInstances("frozen-code", "ou_actor", 1, 2).isEmpty());
+  }
+
+  @Test void invalidSearchParametersCannotReachTheNetwork() {
+    var client = client("sales-code", "");
+    for (String invalid : Arrays.asList(null, "", "bad/id", "a&b")) {
+      assertThrows(ApiException.class, () -> client.searchInstances(invalid, "ou_actor", 1, 2));
+      assertThrows(ApiException.class, () -> client.searchInstances("sales-code", invalid, 1, 2));
+    }
+    assertThrows(ApiException.class, () -> client.searchInstances("sales-code", "ou_actor", 0, 1));
+    assertThrows(ApiException.class, () -> client.searchInstances("sales-code", "ou_actor", 2, 2));
+    assertThrows(ApiException.class, () -> client.searchInstances("sales-code", "ou_actor", 2, 1));
+    assertTrue(requests.isEmpty());
+  }
+
+  @Test void searchRejectsIncompleteOrRepeatedPagesWithoutReturningPartialResults() {
+    var client = client("sales-code", "");
+    authorized();
+    for (String page : List.of(
+        "{\"has_more\":false,\"count\":2}",
+        "{\"instance_list\":[],\"count\":2,\"has_more\":false}",
+        "{\"instance_list\":[{}],\"count\":2,\"has_more\":false}",
+        "{\"instance_list\":[{\"instance\":{\"code\":\"one\"}}],\"count\":2,\"has_more\":false}",
+        "{\"instance_list\":[{\"instance\":{\"code\":\"two\"}}],\"count\":2}",
+        "{\"instance_list\":[{\"instance\":{\"code\":\"two\"}}],\"count\":3,\"has_more\":false}",
+        "{\"instance_list\":[{\"instance\":{\"code\":\"two\"}}],\"count\":2,\"has_more\":true}")) {
+      responses.add(searchPage("one", "next", 2));
+      responses.add("{\"code\":0,\"data\":" + page + "}");
+      assertEquals(502, assertThrows(ApiException.class, () -> client.searchInstances("sales-code", "ou_actor", 1, 2)).status());
+    }
+    responses.add(searchPage("one", "cursor", 3));
+    responses.add(searchPage("two", "cursor", 3));
+    assertTrue(assertThrows(ApiException.class, () -> client.searchInstances("sales-code", "ou_actor", 1, 2))
+        .getMessage().contains("分页"));
+    responses.add("{\"code\":99991672,\"msg\":\"private details\"}");
+    var failure = assertThrows(ApiException.class, () -> client.searchInstances("sales-code", "ou_actor", 1, 2));
+    assertEquals(503, failure.status());
+    assertFalse(failure.getMessage().contains("private"));
+  }
+
+  @Test void searchBoundsRequestsEvenWhenEachPageHasANewCursor() {
+    var client = client("sales-code", "");
+    authorized();
+    for (int page = 0; page < 20; page++) responses.add(searchPage("code-" + page, "token-" + page, 21));
+    assertTrue(assertThrows(ApiException.class, () -> client.searchInstances("sales-code", "ou_actor", 1, 2))
+        .getMessage().contains("上限"));
+    assertEquals(21, requests.size());
+  }
+
+  private static String searchPage(String code, String token, int count) {
+    return """
+        {"code":0,"data":{"instance_list":[{"instance":{"code":"%s"}}],"count":%d,"has_more":true,"page_token":"%s"}}
+        """.formatted(code, count, token);
+  }
+
   @Test void previewUsesExplicitOpenIdIdentity() throws Exception {
     var client = client("sales-code", "");
     authorized();

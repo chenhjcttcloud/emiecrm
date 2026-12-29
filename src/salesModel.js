@@ -2,15 +2,23 @@ import{csvCell}from'./csv.js';
 import{moneyCents}from'./orderMoney.js';
 import{orderNumberForId}from'./orderNumber.js';
 import{isTaxDeclarationOrder}from'./taxTransferModel.js';
+import{hasLegacyApproval,isRejectedLegacyOrder,legacyCollectionView}from'./legacyHistoryModel.js';
 
 export function salesOrderFinance(order,effective={},creditFulfillment=false){
  if(isTaxDeclarationOrder(order)){
   const paid=moneyCents(order.paid??0);
   return{status:'海外处理',tone:'cyan',paid:paid===null?null:paid/100,outstanding:0};
  }
- const total=moneyCents(effective?.total??order.total),paid=moneyCents(creditFulfillment?order.paid??0:effective?.paid??order.paid??0);
+ const currentTotal=effective?.total??order.total,currentPaid=creditFulfillment?order.paid??0:effective?.paid??order.paid??0;
+ const total=moneyCents(currentTotal),paid=moneyCents(currentPaid);
+ if(isRejectedLegacyOrder(order))return{status:'已驳回（历史）',tone:'warning',paid:paid===null?null:paid/100,outstanding:0};
+ const source=legacyCollectionView(order,currentTotal,currentPaid);
+ if(source)return{status:source.conflict?`${source.status}（历史待核）`:source.status,
+  ...(source.conflict?{difference:source.difference}:{}),
+  tone:source.status==='已回款'&&!source.conflict?'green':'warning',paid:paid===null?null:paid/100,
+  outstanding:source.difference===null?null:Math.max(0,source.difference)};
  if(total===null||paid===null)return{status:'待核对',tone:'warning',paid:null,outstanding:null};
- return{status:total===0?'无需回款':paid>=total?'已回款':paid>0?'部分回款':'未回款',tone:total>0&&paid>=total?'green':'warning',paid:paid/100,outstanding:Math.max(0,total-paid)/100};
+ return{status:total===0?'无需回款':paid>=total?'已回款':paid>0?'部分回款':hasLegacyApproval(order)?'待回款':'未回款',tone:total>0&&paid>=total?'green':'warning',paid:paid/100,outstanding:Math.max(0,total-paid)/100};
 }
 
 export function salesQuantity(value){
@@ -23,6 +31,7 @@ export function salesQuantity(value){
 
 export function salesItemsCsv(rows,includeCosts=false,orders=[]){
  const fields=[['商品名称','product'],['产品代码','code'],['规格型号','model'],['条码','barcode'],['上市时间','listedOn'],['客户名称','customer'],['签单人','owner'],['订单编号','orderId'],['归属日期','date'],['审批状态','status'],['数量','qty'],['销售单价','price'],['销售小计','amount']];
+ if(rows.some(row=>row.soId))fields.push(['聚水潭单号','soId'],['发货日期','shippedOn']);
  if(includeCosts)fields.push(['历史成本单价','unitCost'],['历史成本小计','cost'],['历史毛利','profit']);
  return'\uFEFF'+[fields.map(([label])=>label),...rows.map(row=>fields.map(([,key])=>(key==='orderId'?row.orderNumber||orderNumberForId(row.orderId,orders):row[key])??''))].map(row=>row.map(csvCell).join(',')).join('\r\n');
 }

@@ -2,6 +2,7 @@ package com.emie.crm.service;
 
 import static com.emie.crm.common.exception.ApiException.require;
 
+import com.emie.crm.common.exception.ApiException;
 import com.emie.crm.repository.CrmRepository;
 import com.emie.crm.security.Actor;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -16,8 +17,13 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 /** Read-only list projections never enter the complete business-state save contract. */
 @Service
@@ -25,13 +31,16 @@ public class OrderListService {
   private static final Set<String> TYPES = Set.of("销售订单", "海外提货单", "预收款订单", "all");
   private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
   private static final Pattern OFFSET = Pattern.compile("(?:[zZ]|[+-][0-9]{2}:?[0-9]{2})$");
+  private static final Pattern INDEX_KEY = Pattern.compile("0|[1-9][0-9]{0,9}");
   private static final List<String> ROW_FIELDS = List.of("id", "orderNumber", "type", "source", "status", "customer",
       "customerId", "owner", "total", "paid", "method", "created", "updated", "note", "attachments", "deletedAt", "taxDeclaration");
   private static final List<String> SHIPMENT_FIELDS = List.of("orderId", "creditFulfillment", "status", "nativeStatus",
       "message", "soId", "oId", "accountingMode", "updatedAt", "editVersion");
+  @Value("${CRM_JST_ENV:sandbox}") private String environment = "sandbox";
   private final CrmRepository db;
   private final BusinessService business;
   private final JushuitanService jushuitan;
+  private final AtomicReference<ListState> listState = new AtomicReference<>();
 
   public OrderListService(CrmRepository db, BusinessService business, JushuitanService jushuitan) {
     this.db = db; this.business = business; this.jushuitan = jushuitan;
@@ -50,54 +59,184 @@ public class OrderListService {
     boolean descending() { return !"asc".equals(sort) && !"false".equals(sort); }
   }
 
-  private record Snapshot(JsonNode state, List<JsonNode> orders, Map<String, JsonNode> shipments) {}
+  private static final String FINANCE_REVIEW = "超收待财务核对";
+
+  private record ListState(JsonNode state, long revision, Map<String, String> searchText) {}
+  private record Snapshot(JsonNode state, List<JsonNode> orders, Map<String, JsonNode> shipments,
+                          Map<String, String> searchText) {}
 
   public ObjectNode list(int page, int pageSize, Filters input, Actor actor) {
-    actor.require("business.read");
+    actor.requireOrderRead();
     require(page >= 1 && pageSize >= 1 && pageSize <= 100, "订单分页或筛选参数无效");
     Filters filters = input.validated();
     Snapshot snapshot = snapshot(actor);
-    List<JsonNode> matching = matching(snapshot.orders(), filters);
+    List<JsonNode> matching = matching(snapshot, filters);
     int current = (int)Math.min(page, Math.max(1L, (matching.size() + (long)pageSize - 1) / pageSize));
     int start = (current - 1) * pageSize;
     var result = db.object().put("displayOnly", true).put("total", matching.size()).put("page", current).put("pageSize", pageSize);
     if (snapshot.state().has("revision")) result.set("revision", snapshot.state().path("revision").deepCopy());
     ArrayNode rows = result.putArray("rows");
     ObjectNode shipments = result.putObject("shipments");
-    for (JsonNode order : matching.subList(start, Math.min(start + pageSize, matching.size()))) {
-      rows.add(projectOrder(order));
+    var visible = matching.subList(start, Math.min(start + pageSize, matching.size()));
+    var submitters = OrderSubmitter.load(db, visible.stream().map(order -> order.path("id").asText()).toList());
+    for (JsonNode order : visible) {
       String id = order.path("id").asText();
+      var row = projectOrder(order);
+      OrderSubmitter.annotate(row, submitters.get(id));
+      rows.add(row);
       JsonNode shipment = snapshot.shipments().get(id);
-      if (shipment != null) shipments.set(id, projectShipment(shipment));
+      if (shipment != null) shipments.set(id, projectShipment(shipment, order));
     }
+    annotateNotes(rows);
     result.set("summary", summary(snapshot, filters.type()));
     result.set("options", options(snapshot.state(), actor));
     return result;
   }
 
+  // Never send the editor snapshot, unrelated customers, catalog, or approval history to an order reader.
+  public ObjectNode detail(String id, Actor actor) {
+    actor.requireOrderRead();
+    var state = business.state();
+    var order = currentOrder(state, id, actor);
+    var result = db.object().put("displayOnly", true);
+    var view = projectOrder(order);
+    OrderSubmitter.annotate(view, OrderSubmitter.load(db, List.of(id)).get(id));
+    result.set("order", view);
+    for (String key : List.of("freight", "freightMode", "previousOrderNumbers"))
+      if (order.has(key)) view.set(key, order.path(key));
+    if (order.path("paymentDetails").isArray()) {
+      var payments = view.putArray("paymentDetails");
+      for (var payment : order.path("paymentDetails")) payments.add(project(payment, List.of("method", "amount", "receiptDate")));
+    }
+    if (order.has("settlement")) view.set("settlement", project(order.path("settlement"),
+        List.of("cycle", "periodStart", "periodEnd", "erpAmount", "adjustmentReason")));
+    if (JushuitanDocumentService.isSettlement(order))
+      view.set("settlementItems", SettlementItems.load(db, environment, actor, List.of(order)).getOrDefault(id, db.array()));
+    for (var customer : state.path("customers"))
+      if (order.hasNonNull("customerId") && order.path("customerId").equals(customer.path("id"))) {
+        result.set("customer", project(customer, List.of("name", "entity")));
+        break;
+      }
+    var productIds = new HashSet<String>();
+    detailItems(order, view, productIds);
+    var shipment = jushuitan.orderShipment(id, actor);
+    if (shipment != null) {
+      var shipping = project(shipment, SHIPMENT_FIELDS);
+      var effective = shipment.path("effectiveOrder");
+      if (effective.isObject()) {
+        var execution = project(effective, List.of("total", "paid", "freight", "freightMode", "freeAmount", "note"));
+        detailItems(effective, execution, productIds);
+        shipping.set("effectiveOrder", execution);
+      }
+      var parcels = shipping.putArray("shipments");
+      for (var parcel : shipment.path("shipments")) parcels.add(project(parcel, List.of("id", "company", "trackingNumber")));
+      result.set("shipment", shipping);
+    }
+    var products = result.putArray("products");
+    for (var product : state.path("products"))
+      if (productIds.contains(product.path("id").asText()))
+        products.add(project(product, List.of("id", "name", "jstSku", "code", "model")));
+    return result;
+  }
+
+  private static JsonNode currentOrder(JsonNode state, String id, Actor actor) {
+    for (var order : state.path("orders"))
+      if (id.equals(order.path("id").asText()) && !deleted(order)
+          && (TaxOrderAccess.visible(order, actor) || TaxOrderAccess.readOnlyTaxOrder(order, actor))) return order;
+    throw new ApiException(404, "订单不存在");
+  }
+
+  private void detailItems(JsonNode source, ObjectNode target, Set<String> productIds) {
+    if (!source.path("items").isArray()) return;
+    var items = target.putArray("items");
+    for (var item : source.path("items")) {
+      items.add(project(item, List.of("product", "name", "sku", "model", "qty", "price", "discount")));
+      if (item.hasNonNull("product")) productIds.add(item.path("product").asText());
+    }
+  }
+
+  @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+  public byte[] workbook(Filters input, boolean details, Actor actor) {
+    actor.requireOrderRead();
+    if (details && !actor.permissions().contains("business.read")) actor.require("order.items.read");
+    var filters = input.validated();
+    var snapshot = snapshot(actor);
+    var orders = matching(snapshot, filters);
+    var products = new HashMap<String, JsonNode>();
+    if (details) for (var product : snapshot.state().path("products"))
+      products.put(product.path("id").asText(), product);
+    return OrderWorkbook.orders(orders, snapshot.shipments(), products,
+        details ? SettlementItems.load(db, environment, actor, orders) : Map.of(), details);
+  }
+
   /** CSV includes every matching order, independently of the currently displayed page. */
   public String export(Filters input, Actor actor) {
-    actor.require("business.read");
+    actor.requireOrderRead();
     Filters filters = input.validated();
     Snapshot snapshot = snapshot(actor);
     StringBuilder csv = new StringBuilder("\uFEFF\"id\",\"owner\",\"type\",\"status\",\"customer\",\"total\",\"paid\",\"note\"");
-    for (JsonNode order : matching(snapshot.orders(), filters)) {
-      JsonNode effective = snapshot.shipments().getOrDefault(order.path("id").asText(), db.object()).path("effectiveOrder");
+    for (JsonNode order : matching(snapshot, filters)) {
+      JsonNode shipment = snapshot.shipments().getOrDefault(order.path("id").asText(), db.object());
+      JsonNode effective = shipment.path("effectiveOrder");
       List<JsonNode> values = List.of(db.tree(displayNumber(order)), order.path("owner"), order.path("type"), order.path("status"),
           order.path("customer"), (effective.hasNonNull("total") ? effective : order).path("total"),
-          (effective.hasNonNull("paid") ? effective : order).path("paid"), order.path("note"));
+          (!shipment.path("creditFulfillment").asBoolean() && effective.hasNonNull("paid") ? effective : order).path("paid"), order.path("note"));
       csv.append("\r\n").append(String.join(",", values.stream().map(OrderListService::csvCell).toList()));
     }
     return csv.toString();
   }
 
+  // One query per visible page. Never send the reason, images or private Feishu IDs on the list.
+  private void annotateNotes(ArrayNode rows) {
+    var visible = new HashMap<String, ObjectNode>();
+    for (var row : rows) if ("已批准".equals(row.path("status").asText()))
+      visible.put(row.path("id").asText(), (ObjectNode) row);
+    if (visible.isEmpty()) return;
+    var sql = """
+        SELECT order_id,status,JSON_UNQUOTE(JSON_EXTRACT(payload,'$.applicationStatus')) AS outcome,
+          JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind')) AS kind
+        FROM feishu_order_notes_approvals WHERE seq IN (
+          SELECT MAX(seq) FROM feishu_order_notes_approvals WHERE order_id IN (
+        """ + String.join(",", Collections.nCopies(visible.size(), "?")) + ") GROUP BY order_id,JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind')))";
+    for (var match : db.rows(sql, visible.keySet().toArray())) {
+      var row = visible.get(match.get("order_id"));
+      if (row == null) continue;
+      String result = switch (String.valueOf(match.get("outcome"))) {
+        case "APPLIED" -> "备注变更已生效";
+        case "STALE" -> "备注变更已失效";
+        case "APPLY_BLOCKED" -> "备注变更待核对";
+        default -> switch (String.valueOf(match.get("status"))) {
+          case "REJECTED" -> "备注变更已驳回";
+          case "CANCELED", "DELETED" -> "备注变更已撤回";
+          case "FAILED", "UNKNOWN", "STALE" -> "备注变更待核对";
+          default -> "备注变更审批中";
+        };
+      };
+      if ("ORDER_EDIT".equals(match.get("kind"))) row.put("editApproval", result.replace("备注变更", "订单修改"));
+      else row.put("notesApproval", result);
+    }
+  }
+
   private Snapshot snapshot(Actor actor) {
-    JsonNode state = TaxOrderAccess.visibleState(business.state(), actor);
+    var source = currentListState();
+    JsonNode state = TaxOrderAccess.visibleState(source.state(), actor);
     var orders = new ArrayList<JsonNode>();
     for (JsonNode order : state.path("orders")) if (!deleted(order)) orders.add(order);
     var shipments = new HashMap<String, JsonNode>();
-    for (JsonNode shipment : jushuitan.list()) shipments.put(shipment.path("orderId").asText(), shipment);
-    return new Snapshot(state, orders, shipments);
+    for (JsonNode shipment : jushuitan.orderListRecords())
+      if (actor.permissions().contains("business.read") || JushuitanOrderAccess.shipmentAllowed(shipment, actor)) shipments.put(shipment.path("orderId").asText(), shipment);
+    return new Snapshot(state, orders, shipments, source.searchText());
+  }
+
+  // Reuse the normalized read-only snapshot while the same persisted business
+  // revision is current. Visibility and live shipment data are evaluated afresh.
+  private ListState currentListState() {
+    var previous = listState.get();
+    var state = previous == null ? business.state() : business.state(previous.revision());
+    if (previous != null && state.path("unchanged").asBoolean()) return previous;
+    var current = new ListState(state, state.path("revision").asLong(-1), new ConcurrentHashMap<>());
+    if (current.revision() >= 0) listState.compareAndSet(previous, current);
+    return current;
   }
 
   // Imported orders can have only a business date. Compute each key once, before paging or CSV export.
@@ -120,17 +259,24 @@ public class OrderListService {
     }
   }
 
-  private List<JsonNode> matching(List<JsonNode> orders, Filters filters) {
+  private List<JsonNode> matching(Snapshot snapshot, Filters filters) {
     var result = new ArrayList<DatedOrder>();
-    for (JsonNode order : orders) {
+    var encodedKeys = new HashMap<String, String>();
+    for (JsonNode order : snapshot.orders()) {
       if (!typeMatches(order, filters.type()) || !exact(order, "customer", filters.customer())
-          || !exact(order, "status", filters.status()) || !exact(order, "owner", filters.owner())) continue;
+          || !exact(order, "owner", filters.owner())) continue;
+      if (FINANCE_REVIEW.equals(filters.status())) {
+        var shipment = snapshot.shipments().get(order.path("id").asText());
+        if (shipment == null || JushuitanConfirmation.excess(shipment, order).signum() <= 0) continue;
+      } else if (!exact(order, "status", filters.status())) continue;
       if (!filters.updatedFrom().isEmpty() || !filters.updatedTo().isEmpty()) {
         String date = orderDate(order.path("updated").asText());
         if (date.isEmpty() || (!filters.updatedFrom().isEmpty() && date.compareTo(filters.updatedFrom()) < 0)
             || (!filters.updatedTo().isEmpty() && date.compareTo(filters.updatedTo()) > 0)) continue;
       }
-      if (!filters.q().isEmpty() && !searchJson(order).toLowerCase(Locale.ROOT).contains(filters.q())) continue;
+      if (!filters.q().isEmpty() && !snapshot.searchText()
+          .computeIfAbsent(order.path("id").asText(), id -> searchJson(order, encodedKeys))
+          .contains(filters.q())) continue;
       result.add(DatedOrder.of(order));
     }
     result.sort(DatedOrder.byCreation(filters.descending()));
@@ -145,7 +291,8 @@ public class OrderListService {
     }
     if (order.path("settlement").isObject()) result.set("settlement", project(order.path("settlement"), List.of("cycle")));
     if (order.path("legacySource").isObject()) {
-      var legacy = project(order.path("legacySource"), List.of("system", "reportingExcluded", "paidBaseline", "cutoffDate", "workflowCompleted"));
+      var legacy = project(order.path("legacySource"), List.of("system", "reportingExcluded", "paidBaseline",
+          "cutoffDate", "workflowCompleted", "originalAppApprovalStatus", "originalCollectionStatus"));
       if (order.path("legacySource").path("issues").isArray()) {
         var issues = legacy.putArray("issues"); order.path("legacySource").path("issues").forEach(issue -> issues.addNull());
       }
@@ -156,11 +303,29 @@ public class OrderListService {
     return result;
   }
 
-  private ObjectNode projectShipment(JsonNode shipment) {
+  private ObjectNode projectShipment(JsonNode shipment, JsonNode order) {
     ObjectNode result = project(shipment, SHIPMENT_FIELDS);
-    if (shipment.hasNonNull("externalDifference")) result.set("externalDifference", db.object().put("present", true));
+    var difference = shipment.path("externalDifference");
+    if (shipment.hasNonNull("externalDifference")) {
+      var flag = result.putObject("externalDifference").put("present", true);
+      if (JushuitanConfirmation.excess(shipment, order).signum() > 0) flag.put("financeReview", true);
+    }
+    var approval = shipment.path("externalApproval");
+    // A later ERP edit can replace the difference while the previous approval is still pending.
+    if (approval.isObject() && !knownMismatch(difference.path("id"), approval.path("changeId"))
+        && !knownMismatch(difference.path("fingerprint"), approval.path("fingerprint"))) {
+      var status = db.object();
+      for (String field : List.of("status", "applicationStatus", "approvalMode"))
+        if (approval.path(field).isTextual()) status.put(field, approval.path(field).textValue());
+      if (!status.isEmpty()) result.set("externalApproval", status);
+    }
     if (shipment.path("effectiveOrder").isObject()) result.set("effectiveOrder", project(shipment.path("effectiveOrder"), List.of("total", "paid")));
     return result;
+  }
+
+  private static boolean knownMismatch(JsonNode left, JsonNode right) {
+    String a = left.asText(""), b = right.asText("");
+    return !a.isBlank() && !b.isBlank() && !a.equals(b);
   }
 
   private ObjectNode project(JsonNode node, List<String> fields) {
@@ -196,18 +361,21 @@ public class OrderListService {
   private ObjectNode options(JsonNode state, Actor actor) {
     var customers = new LinkedHashSet<String>();
     var owners = new LinkedHashSet<String>();
-    var statuses = new LinkedHashSet<>(List.of("草稿", "审批中", "已批准"));
-    if (actor.permissions().contains("system.manage")) {
+    var statuses = new LinkedHashSet<>(List.of("草稿", "审批中", "已批准", FINANCE_REVIEW));
+    if (!actor.shopRestricted() && actor.permissions().contains("system.manage")) {
       for (var row : db.rows("SELECT COALESCE(p.display_name,u.name) AS displayName FROM users u"
           + " LEFT JOIN user_profiles p ON p.name=u.name WHERE COALESCE(p.status,'启用')='启用' ORDER BY u.name")) {
         Object name = row.get("displayName"); if (name != null && !name.toString().isEmpty()) owners.add(name.toString());
       }
     }
-    for (JsonNode customer : state.path("customers")) add(customers, customer.path("name"));
+    if (!actor.shopRestricted() && actor.permissions().contains("business.read"))
+      for (JsonNode customer : state.path("customers")) add(customers, customer.path("name"));
     for (JsonNode order : state.path("orders")) {
+      if (!actor.permissions().contains("business.read") && deleted(order)) continue;
       add(customers, order.path("customer")); add(owners, order.path("owner")); add(statuses, order.path("status"));
     }
-    for (JsonNode customer : state.path("customers")) add(owners, customer.path("owner"));
+    if (!actor.shopRestricted() && actor.permissions().contains("business.read"))
+      for (JsonNode customer : state.path("customers")) add(owners, customer.path("owner"));
     var profile = db.rows("SELECT display_name FROM user_profiles WHERE name=?", actor.name());
     Object name = profile.isEmpty() ? null : profile.getFirst().get("display_name");
     String displayName = name == null || name.toString().isEmpty() ? actor.name() : name.toString();
@@ -233,26 +401,50 @@ public class OrderListService {
   }
 
   // Match the existing JSON.stringify search, including numeric values parsed by a browser.
-  private String searchJson(JsonNode value) {
-    if (value.isNumber()) return javascriptNumber(value);
+  private String searchJson(JsonNode value, Map<String, String> encodedKeys) {
+    var result = new StringBuilder();
+    appendSearchJson(result, value, encodedKeys);
+    return result.toString().toLowerCase(Locale.ROOT);
+  }
+
+  private void appendSearchJson(StringBuilder result, JsonNode value, Map<String, String> encodedKeys) {
+    if (value.isNumber()) {
+      result.append(javascriptNumber(value));
+      return;
+    }
     if (value.isArray()) {
-      var parts = new ArrayList<String>(); value.forEach(child -> parts.add(searchJson(child)));
-      return "[" + String.join(",", parts) + "]";
+      result.append('[');
+      boolean first = true;
+      for (var child : value) {
+        if (!first) result.append(',');
+        appendSearchJson(result, child, encodedKeys);
+        first = false;
+      }
+      result.append(']');
+      return;
     }
     if (value.isObject()) {
       var indexed = new TreeMap<Long, Map.Entry<String, JsonNode>>();
       var named = new ArrayList<Map.Entry<String, JsonNode>>();
       for (var field : value.properties()) {
         String key = field.getKey();
-        if (key.matches("0|[1-9][0-9]{0,9}") && Long.parseLong(key) < 4294967295L) indexed.put(Long.parseLong(key), field);
+        if (INDEX_KEY.matcher(key).matches() && Long.parseLong(key) < 4294967295L) indexed.put(Long.parseLong(key), field);
         else named.add(field);
       }
-      var parts = new ArrayList<String>();
-      var fields = new ArrayList<>(indexed.values()); fields.addAll(named);
-      for (var field : fields) parts.add(db.encode(field.getKey()) + ":" + searchJson(field.getValue()));
-      return "{" + String.join(",", parts) + "}";
+      result.append('{');
+      boolean first = true;
+      var fields = new ArrayList<>(indexed.values());
+      fields.addAll(named);
+      for (var field : fields) {
+        if (!first) result.append(',');
+        result.append(encodedKeys.computeIfAbsent(field.getKey(), db::encode)).append(':');
+        appendSearchJson(result, field.getValue(), encodedKeys);
+        first = false;
+      }
+      result.append('}');
+      return;
     }
-    return db.encode(value);
+    result.append(db.encode(value));
   }
 
   private static String javascriptNumber(JsonNode value) {
@@ -272,7 +464,7 @@ public class OrderListService {
     try { return value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}") && LocalDate.parse(value).toString().equals(value); }
     catch (DateTimeParseException invalid) { return false; }
   }
-  private static Instant creationTime(String value) {
+  static Instant creationTime(String value) {
     if (value.isBlank()) return null;
     try {
       if (value.length() == 10) return LocalDate.parse(value).atStartOfDay(SHANGHAI).toInstant();
@@ -283,6 +475,15 @@ public class OrderListService {
 
   private static OffsetDateTime offsetTime(String value) {
     return OffsetDateTime.parse(value.replace(' ', 'T').replaceAll("([+-][0-9]{2})([0-9]{2})$", "$1:$2"));
+  }
+
+  private static final java.time.format.DateTimeFormatter EXPORT_TIME =
+      java.time.format.DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withZone(SHANGHAI);
+
+  static String exportTime(String value) {
+    if (value.length() <= 10) return value;
+    var instant = creationTime(value);
+    return instant == null ? value : EXPORT_TIME.format(instant);
   }
 
   private static String orderDate(String value) {

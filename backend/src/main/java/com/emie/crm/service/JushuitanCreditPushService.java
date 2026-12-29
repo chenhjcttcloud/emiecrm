@@ -67,8 +67,12 @@ public class JushuitanCreditPushService {
 
   public List<ObjectNode> list(Actor actor) {
     actor.require("business.read");
+    var visible = actor.shopRestricted() ? TaxOrderAccess.visibleIds(db.state(false), actor) : Set.<String>of();
     return db.rows("SELECT payload FROM jst_credit_pushes ORDER BY updated_at DESC,order_id")
-        .stream().map(row -> JushuitanCreditPushPolicy.summary(db.parse(row.get("payload").toString()))).toList();
+        .stream().map(row -> db.parse(row.get("payload").toString()))
+        .filter(task -> !actor.shopRestricted() || (visible.contains(task.path("orderId").asText())
+            && JushuitanOrderAccess.taskAllowed(task, actor)))
+        .map(JushuitanCreditPushPolicy::summary).toList();
   }
 
   /** Called while the enclosing CRM/Feishu submission transaction holds the state lock. */
@@ -218,12 +222,20 @@ public class JushuitanCreditPushService {
       var task = load(orderId, true);
       var order = order(state, orderId);
       TaxOrderAccess.requireVisible(order, actor);
+      if (actor.shopRestricted() && details.has("shopId"))
+        actor.scope().requireShop(JushuitanCreditPushPolicy.identifier(details.path("shopId")));
+      if (task != null && !task.at("/input/shopId").asText("").isBlank())
+        JushuitanOrderAccess.requireTask(task, actor);
       LegacyHistoryPolicy.requireShipmentReady(db, order);
       if (task != null && JushuitanCreditPushPolicy.isParallelJob(task)) {
         require(eligible(task, order), "订单提交资料已变化，请核对原聚水潭任务");
         if (task.path("attempted").asBoolean() || ACCEPTED.contains(task.path("status").asText())
-            || "SUBMITTING".equals(task.path("status").asText())) return JushuitanCreditPushPolicy.summary(task);
+            || "SUBMITTING".equals(task.path("status").asText())) {
+          JushuitanOrderAccess.requireTask(task, actor);
+          return JushuitanCreditPushPolicy.summary(task);
+        }
         JushuitanCreditPushPolicy.supplement(task, details);
+        JushuitanOrderAccess.requireTask(task, actor);
         task.put("updatedAt", CrmRepository.now()).put("nextAttemptAt", 0); store(task);
         db.audit(actor.name(), "补齐原订单推单资料：" + OrderNumbers.display(order));
         return JushuitanCreditPushPolicy.summary(task);
@@ -232,9 +244,13 @@ public class JushuitanCreditPushService {
       requireApproved(approval, order);
       if (task != null) approval.set("creditPush", task);
       var old = approval.path("creditPush");
+      if (old.isObject() && !old.at("/input/shopId").asText("").isBlank())
+        JushuitanOrderAccess.requireTask(old, actor);
       if (old.isObject() && (old.path("attempted").asBoolean()
-          || ACCEPTED.contains(old.path("status").asText()) || "SUBMITTING".equals(old.path("status").asText())))
+          || ACCEPTED.contains(old.path("status").asText()) || "SUBMITTING".equals(old.path("status").asText()))) {
+        JushuitanOrderAccess.requireTask(old, actor);
         return JushuitanCreditPushPolicy.summary(old);
+      }
       require(JushuitanCreditPushPolicy.sameApprovedContents(approval.path("orderSnapshot"), order), "当前订单与审批快照不一致，不能补推");
       ObjectNode push;
       if (old.isObject()) push = old.deepCopy();
@@ -248,6 +264,7 @@ public class JushuitanCreditPushService {
         push = JushuitanCreditPushPolicy.intent(approval, approval.path("orderSnapshot"), products, environment);
       }
       JushuitanCreditPushPolicy.supplement(push, details);
+      JushuitanOrderAccess.requireTask(push, actor);
       push.put("updatedAt", CrmRepository.now()).put("nextAttemptAt", 0);
       approval.set("creditPush", push); storeLegacy(approval);
       db.audit(actor.name(), "补齐账期推单资料：" + OrderNumbers.display(order));
@@ -260,7 +277,9 @@ public class JushuitanCreditPushService {
     actor.require("business.read"); actor.require("business.write"); actor.require("order.approve");
     return tx.execute(transaction -> {
       var state = db.state(true);
+      JushuitanOrderAccess.requireOrder(state, orderId, actor);
       var push = load(orderId, true);
+      JushuitanOrderAccess.requireTask(push, actor);
       require(push != null, "该订单没有账期推单意图，请先确认补推资料");
       String status = push.path("status").asText();
       if (ACCEPTED.contains(status) || ("SUBMITTING".equals(status) && push.path("leaseUntil").asLong() > System.currentTimeMillis()))
@@ -386,7 +405,7 @@ public class JushuitanCreditPushService {
 
   private void finish(Submission submission, JsonNode result, RuntimeException failure) {
     tx.executeWithoutResult(transaction -> {
-      db.state(true);
+      var state = db.state(true);
       var push = load(submission.orderId(), true);
       if (!matches(push, submission)) return;
       String status = result == null ? "UNKNOWN" : result.path("status").asText("UNKNOWN");
@@ -418,6 +437,10 @@ public class JushuitanCreditPushService {
       if (Set.of("BLOCKED", "FAILED").contains(status) && approvalStopped(push)
           && (!push.path("attempted").asBoolean() || definitelyRejected(push, linkedShipment(submission.orderId())))) pause(push);
       store(push);
+      if (ACCEPTED.contains(status)) {
+        try { OrderNumberService.adoptRevisionNumber(db, state, push); }
+        catch (ApiException failureToAdopt) { LOG.warn("Unable to display confirmed revision number for order {}: {}", submission.orderId(), failureToAdopt.getMessage()); }
+      }
     });
   }
 

@@ -39,6 +39,19 @@ test('token changes, logout cleanup and current-token 401 isolate reports withou
  const pending=api('logout',{});data.delete('crm-token');await pending;assert.notEqual(apiCacheScope(),before);assert.equal(data.has('crm-token'),false);
 });
 
+test('shop grants, revocations and scope revisions invalidate cached reports for an existing login',async()=>{
+ setup('shop-reader');
+ let user={name:'sale',permissions:['dashboard.read'],shopRestricted:false,orderScopeRevision:0,orderShops:[]};
+ globalThis.fetch=async()=>new Response(JSON.stringify(user));
+ await api('me');
+ for(const change of [{shopRestricted:true},{orderScopeRevision:1},{orderShops:[{id:'2'},{id:'1'}]}]){
+  const prior=apiCacheScope();user={...user,...change};await api('me');assert.notEqual(apiCacheScope(),prior);
+ }
+ const current=apiCacheScope();
+ user.orderShops.reverse();await api('me');assert.equal(apiCacheScope(),current);
+ user.orderShops=[];await api('me');assert.notEqual(apiCacheScope(),current);
+});
+
 test('late old me or old-token 401 cannot invalidate or log out a newer login',async()=>{
  const {data,events}=setup('prior-token'),pending=deferred();globalThis.fetch=()=>pending.promise;
  const old=api('me');data.set('crm-token','new-token');const current=apiCacheScope();

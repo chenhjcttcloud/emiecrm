@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import PaymentMethodPicker from './PaymentMethodPicker';
+import OrderSelect from './OrderSelect';
 import Pagination from './Pagination';
 import { customerOptions } from './customerOptions';
 import { moneyCents } from './orderMoney';
@@ -65,22 +66,25 @@ export function SaleBatchInput({ sales, disabled, onAdd }) {
   </div>;
 }
 
+const saleColumns = {
+  order: '聚水潭内部单号', shop: '店铺', date: '发货日', warehouse: '发货仓',
+  status: '状态', logistics: '原销售单物流摘要', amount: '聚水潭金额',
+};
+
 export function SettlementSalesTable({ sales, selected, onSelect, onRemove, disabled = false }) {
   return <div className="table-scroll">
     <table className="ledger settlement-sales">
       <thead><tr>
         {onSelect && <th scope="col">选择</th>}
-        <th scope="col">聚水潭内部单号</th><th scope="col">店铺</th>
-        <th scope="col">发货日</th><th scope="col">发货仓</th><th scope="col">状态</th>
-        <th scope="col">原销售单物流摘要</th>
-        <th scope="col">聚水潭金额</th>{onRemove && <th scope="col">操作</th>}
+        {Object.values(saleColumns).map(label => <th key={label} scope="col">{label}</th>)}
+        {onRemove && <th scope="col">操作</th>}
       </tr></thead>
       <tbody>{sales.map(sale => {
         const { oId, shopId } = saleRef(sale);
         return <tr key={`${shopId}-${oId}`}>
           {onSelect && <td><input type="checkbox" aria-label={`选择销售单 ${oId}`}
             checked={selected.has(oId)} disabled={disabled} onChange={event => onSelect(oId, event.target.checked)} /></td>}
-          <td>{oId}{sale.soId && <small>线上单号 {sale.soId}</small>}
+          <td data-label={saleColumns.order}>{oId}{sale.soId && <small>线上单号 {sale.soId}</small>}
             {!!sale.items?.length && <details className="jst-document-items settlement-sale-items">
               <summary>商品明细（{sale.items.length} 行）</summary>
               <ul>{sale.items.map((item, index) => <li key={`${item.sku}-${index}`}>
@@ -88,9 +92,13 @@ export function SettlementSalesTable({ sales, selected, onSelect, onRemove, disa
                 {item.name && item.sku && <small>{item.sku}</small>}
               </li>)}</ul>
             </details>}
-          </td><td>{shopId}</td>
-          <td>{sale.shippedOn || '—'}</td><td>{sale.warehouseName || sale.warehouseId || '—'}</td>
-          <td>{statusLabels[sale.status] || sale.status || '待查询'}</td><td><LogisticsSummary company={sale.logisticsCompany} trackingNumber={sale.trackingNumber}/></td><td>{saleAmount(sale.amount)}</td>
+          </td>
+          <td data-label={saleColumns.shop}>{shopId}</td>
+          <td data-label={saleColumns.date}>{sale.shippedOn || '—'}</td>
+          <td data-label={saleColumns.warehouse}>{sale.warehouseName || sale.warehouseId || '—'}</td>
+          <td data-label={saleColumns.status}>{statusLabels[sale.status] || sale.status || '待查询'}</td>
+          <td data-label={saleColumns.logistics}><LogisticsSummary company={sale.logisticsCompany} trackingNumber={sale.trackingNumber}/></td>
+          <td data-label={saleColumns.amount}>{saleAmount(sale.amount)}</td>
           {onRemove && <td><button type="button" className="link-btn" disabled={disabled}
             aria-label={`移除销售单 ${oId}`} onClick={() => onRemove(oId)}>移除</button></td>}
         </tr>;
@@ -109,13 +117,15 @@ export function salesAmountCents(sales) {
   return total;
 }
 
-function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, attempt, approvals }) {
+function SettlementForm({ api, customers, customerNotice, owners, submitter, Icon, onClose, onCreated, pending, attempt, approvals }) {
   const today = currentDate();
+  const options = useMemo(() => customerOptions(customers), [customers]);
   const [cycle, setCycle] = useState('day');
   const [start, setStart] = useState(today);
   const [end, setEnd] = useState(today);
   const [month, setMonth] = useState('');
   const [customerId, setCustomerId] = useState('');
+  const [owner, setOwner] = useState(submitter);
   const [shops, setShops] = useState([]);
   const [shopsLoading, setShopsLoading] = useState(true);
   const [shopError, setShopError] = useState('');
@@ -134,6 +144,7 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
   const [error, setError] = useState('');
   const [unconfirmed, setUnconfirmed] = useState(false);
   const busy = Boolean(action) || unconfirmed;
+  const signerLocked = action === 'create' || unconfirmed;
   const approvalProblem = submissionProblem(approvals.config, {type: '销售订单', source: 'jushuitan-settlement'}, approvals.error);
   const [periodStart, periodEnd] = cycle === 'month' ? monthPeriod(month) : [start, end];
   const periodValid = periodStart && periodEnd && periodStart <= periodEnd && periodEnd <= today;
@@ -142,6 +153,7 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
   const queryEnd = searchEnd || periodEnd;
   const days = (Date.parse(queryEnd) - Date.parse(queryStart)) / 86400000 + 1;
   const queryValid = periodValid && queryStart >= periodStart && queryEnd <= periodEnd && days >= 1 && days <= 31;
+  const canSearch = !busy && !customerNotice && customerId && shopId && queryValid;
   const chosen = [...selected.values()];
 
   useEffect(() => {
@@ -160,7 +172,7 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
   const erpCents = salesAmountCents(chosen);
   const totalCents = moneyCents(total);
   const requiresReason = erpCents == null || totalCents !== erpCents;
-  const canCreate = Boolean(customerId && chosen.length && totalCents > 0 && confirmed &&
+  const canCreate = Boolean(!customerNotice && owners.includes(owner) && owner && customerId && chosen.length && totalCents > 0 && confirmed &&
     (!requiresReason || adjustmentReason.trim()));
 
   function clearCandidates() {
@@ -169,14 +181,25 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
     setError('');
   }
 
-  function changePeriod() {
-    setSearchStart('');
-    setSearchEnd('');
+  function clearSales() {
     clearCandidates();
     setSelected(new Map());
     setTotal('');
     setAdjustmentReason('');
     setConfirmed(false);
+  }
+
+  function changeCustomer(value) {
+    if (value === customerId) return;
+    setCustomerId(value);
+    clearSales();
+    setNote('');
+  }
+
+  function changePeriod() {
+    setSearchStart('');
+    setSearchEnd('');
+    clearSales();
   }
 
   function selectSale(sale, checked) {
@@ -196,13 +219,13 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
   }
 
   async function loadCandidates() {
-    if (pending.current || !queryValid || !shopId) return;
+    if (pending.current || !canSearch) return;
     pending.current = true;
     clearCandidates();
     setAction('search');
     try {
       const rows = await api('jst/settlements/candidates', {
-        cycle, periodStart, periodEnd, shopId, searchStart: queryStart, searchEnd: queryEnd,
+        cycle, periodStart, periodEnd, customerId, shopId, searchStart: queryStart, searchEnd: queryEnd,
       });
       setCandidates(rows);
     } catch (problem) {
@@ -221,7 +244,7 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
     setError('');
     try {
       attempt.current ??= createSettlementApprovalRequest({
-        cycle, periodStart, periodEnd, sales: chosen.map(saleRef), customerId,
+        cycle, periodStart, periodEnd, sales: chosen.map(saleRef), customerId, owner,
         total, expectedErpAmount: erpCents == null ? null : erpCents / 100,
         adjustmentReason: requiresReason ? adjustmentReason : '', note, customerConfirmed: true,
       });
@@ -246,9 +269,12 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
     <div className="modal-body jst-form" aria-busy={Boolean(action)}>
       <p className="form-hint">结算补录须经飞书审批通过后生效；审批内容包含结算账期、金额和关联聚水潭销售单。</p>
       {approvalProblem && <p role="alert">{approvalProblem}</p>}
+      <OrderSelect label="签单人" required value={owner} options={owners.map(value => ({ value, label: value }))}
+        placeholder="请选择签单人" searchPlaceholder="搜索签单人" disabled={signerLocked} onChange={setOwner} />
+      <div className="read-field">提交人<p>{submitter}</p></div>
+      {customerNotice}
       <div className="field"><span>付款客户</span><PaymentMethodPicker label="付款客户" value={customerId}
-        options={customerOptions(customers)} disabled={busy}
-        onChange={value => { setCustomerId(value); setConfirmed(false); setError(''); }} /></div>
+        options={options} disabled={busy || Boolean(customerNotice)} onChange={changeCustomer} /></div>
       <div className="settlement-field-row">
         <label className="field"><span>结算方式</span><select value={cycle} disabled={busy}
           onChange={event => { setCycle(event.target.value); changePeriod(); }}>
@@ -287,9 +313,10 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
           {!queryValid && <p role="alert">查询日期须在发货账期内，每次最多查询 31 天。</p>}
         </details>}
         <div className="settlement-action-row">
-          <button type="button" className="secondary" onClick={loadCandidates} disabled={busy || !queryValid || !shopId}>
+          <button type="button" className="secondary" onClick={loadCandidates} disabled={!canSearch}>
             {action === 'search' ? '正在查询…' : '查询可选销售单'}
           </button>
+          {shopId && !customerId && !customerNotice && <span className="form-hint">请先选择付款客户。</span>}
         </div>
         {candidates?.length > 0 && <>
           <SettlementSalesTable sales={candidates.slice((candidatePage - 1) * 10, candidatePage * 10)}
@@ -298,7 +325,7 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
           <Pagination total={candidates.length} page={candidatePage} pageSize={10}
             onPage={setCandidatePage} label="可选销售单分页" />
         </>}
-        {candidates?.length === 0 && <p>该店铺在所选日期内没有可选销售单。</p>}
+        {candidates?.length === 0 && <p>该付款客户在所选店铺和发货日期范围内没有可选销售单。</p>}
         {!!chosen.length && <details>
           <summary>查看已选销售单（{chosen.length} 张）</summary>
           <SettlementSalesTable sales={chosen} disabled={busy}
@@ -323,12 +350,12 @@ function SettlementForm({ api, customers, Icon, onClose, onCreated, pending, att
   </form>;
 }
 
-export default function JushuitanSettlement({ open, api, customers, DialogLayer, Icon, onClose, onCreated, approvals }) {
+export default function JushuitanSettlement({ open, api, customers, customerNotice, owners, submitter, DialogLayer, Icon, onClose, onCreated, approvals }) {
   const pending = useRef(false);
   const attempt = useRef(null);
   const close = () => { if (!pending.current && !attempt.current) onClose(); };
   return <DialogLayer open={open} onClose={close} kind="drawer" label="聚水潭结算补录">
-    {open && <SettlementForm api={api} customers={customers} Icon={Icon} onClose={close} onCreated={onCreated}
+    {open && <SettlementForm api={api} customers={customers} customerNotice={customerNotice} owners={owners} submitter={submitter} Icon={Icon} onClose={close} onCreated={onCreated}
       pending={pending} attempt={attempt} approvals={approvals} />}
   </DialogLayer>;
 }

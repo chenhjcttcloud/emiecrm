@@ -33,6 +33,7 @@
 .sales-page .sales-items-table,.sales-page .sales-target-table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
 .sales-page .sales-items-table{min-width:1500px}
 .sales-page .sales-target-table{min-width:1460px}
+.sales-page .sales-target-table.is-department{min-width:980px}
 .sales-page .sales-items-table th,.sales-page .sales-items-table td,.sales-page .sales-target-table th,.sales-page .sales-target-table td{padding:14px 16px;text-align:left;border-bottom:1px solid #edf1f6;color:#6e7e96;white-space:nowrap;vertical-align:middle}
 .sales-page .sales-items-table th,.sales-page .sales-target-table th{height:44px;padding:11px 16px;background:#f8fafd;font-size:11px;font-weight:500;color:#93a0b3}
 .sales-page .sales-items-table tbody tr:last-child td,.sales-page .sales-target-table tbody tr:last-child td{border-bottom:0}

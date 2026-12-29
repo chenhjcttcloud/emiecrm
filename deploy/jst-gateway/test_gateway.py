@@ -84,17 +84,19 @@ class UploadTests(unittest.TestCase):
 
     def test_valid_numbered_uploads_pass_the_http_route_without_changing_native_payload(self):
         with patch.object(gateway, 'upstream', side_effect=self.accepted_number) as upstream, self.order_endpoint() as post:
-            for number in ['N2611260001', 'N26112610000', 'N0002290001', 'N9912319223372036854775807']:
+            for number in ['N2611260001', 'N26112610000', 'N0002290001', 'N9912319223372036854775807',
+                           'N2611260001-R1', 'N2611260001-R2']:
                 order = self.numbered_order(number)
                 status, result = post(order)
                 self.assertEqual(200, status)
                 self.assertEqual(number, result['data']['datas'][0]['so_id'])
                 upstream.assert_called_with('/open/jushuitan/orders/upload', [order])
-            self.assertEqual(4, upstream.call_count)
+            self.assertEqual(6, upstream.call_count)
 
     def test_malformed_numbered_uploads_are_rejected_before_upstream_or_idempotency_insert(self):
         with patch.object(gateway, 'upstream') as upstream, self.order_endpoint() as post:
-            for number in ['N2602290001', 'N2611260000', 'N2611269223372036854775808',
+            for number in ['N2611260001-R0', 'N2611260001-R01', 'N2611260001-R1-R2', 'N2611260001-R2147483648',
+                           'N2602290001-R1', 'N2602290001', 'N2611260000', 'N2611269223372036854775808',
                            'N261126' + '0' * 25 + '1', 'OTHER-2611260001', 'N2611260001\n', None]:
                 with self.subTest(number=number):
                     self.assertEqual((400, {'error': 'invalid_request'}), post(self.numbered_order(number)))
@@ -115,6 +117,17 @@ class UploadTests(unittest.TestCase):
                 self.assertEqual(first, post(json.loads(json.dumps(order))))
                 self.assertEqual(409, post({**order, 'labels': '不同标签'})[0])
             self.assertEqual(2, upstream.call_count)
+
+    def test_shipping_is_forwarded_separately_and_frozen_on_replay(self):
+        with patch.object(gateway, 'upstream', side_effect=self.accepted_number) as upstream, self.order_endpoint() as post:
+            order = self.numbered_order()
+            order['items'][0].update(price=24, amount=24)
+            order.update(freight=3.25, pay_amount=27.25)
+            first = post(order)
+            self.assertEqual(200, first[0])
+            self.assertEqual(first, post(order))
+            self.assertEqual(409, post({**order, 'freight': 0, 'pay_amount': 24})[0])
+            upstream.assert_called_once_with('/open/jushuitan/orders/upload', [order])
 
     def test_numbered_identity_replay_and_changed_payload_keep_existing_shop_scoped_idempotency(self):
         with patch.object(gateway, 'upstream', side_effect=self.accepted_number) as upstream, self.order_endpoint() as post:

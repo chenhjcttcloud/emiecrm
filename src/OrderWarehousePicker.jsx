@@ -2,15 +2,25 @@ import React,{useEffect,useState} from 'react';
 import OrderSelect from './OrderSelect';
 import OrderLogisticsPicker from './OrderLogisticsPicker';
 import {isCreditSalesOrder,suggestedCreditShop,warehouseIdentifier} from './feishuApprovalModel';
-import {isTaxDeclarationOrder} from './taxTransferModel';
+import {isTaxDeclarationOrder,taxWarehouse} from './taxTransferModel';
 import './orderWarehousePicker.css';
 
-export default function OrderWarehousePicker({api,value={},disabled=false,logisticsLocked=false,onChange,order,owner}){
+export default function OrderWarehousePicker(props){
+ if(isTaxDeclarationOrder(props.order))return <section className="order-warehouse-picker" aria-label="订单发货仓库">
+  <div className="read-field"><span>发货仓库</span><p>{taxWarehouse.warehouseName}（编号 {taxWarehouse.warehouseId}）</p></div>
+  <p className="form-hint">海外退税订单由海外 CRM 固定推送至此仓库。</p>
+ </section>;
+ return <SelectableWarehousePicker {...props}/>;
+}
+
+function SelectableWarehousePicker({api,assignedShops=[],value={},disabled=false,logisticsLocked=false,onChange,order,owner}){
  const draft=value&&typeof value==='object'?value:{};
  const credit=isCreditSalesOrder(order);
- const[rows,setRows]=useState([]),[shops,setShops]=useState([]),[ready,setReady]=useState(false),[message,setMessage]=useState(''),[terms,setTerms]=useState({mode:'UNCONFIGURED',description:''}),[loading,setLoading]=useState(false),[error,setError]=useState(''),[attempt,setAttempt]=useState(0),[loaded,setLoaded]=useState(false);
+ const[rows,setRows]=useState([]),[liveShops,setShops]=useState([]),[ready,setReady]=useState(false),[message,setMessage]=useState(''),[terms,setTerms]=useState({mode:'UNCONFIGURED',description:''}),[loading,setLoading]=useState(false),[error,setError]=useState(''),[attempt,setAttempt]=useState(0),[loaded,setLoaded]=useState(false);
  const warehouseId=String(draft.warehouseId??''),savedName=String(draft.warehouseName??'');
- const shopId=String(draft.shopId??''),savedShopName=String(draft.shopName??'');
+ const assignedId=String(order?.accessShopId??'');
+ const fixedShop=Boolean(assignedId&&order?.approvalRequestId);
+ const shopId=String(draft.shopId||assignedId),savedShopName=String(draft.shopName??'');
  useEffect(()=>{
   if(disabled)return;
   let active=true;setLoading(true);setError('');setMessage('');setTerms({mode:'UNCONFIGURED',description:''});setReady(false);setLoaded(false);
@@ -35,10 +45,18 @@ export default function OrderWarehousePicker({api,value={},disabled=false,logist
     .finally(()=>{if(active)setLoading(false)});
   return()=>{active=false};
  },[api,disabled,attempt,credit]);
+ // A store may own a CRM draft even when it cannot receive an ERP upload.
+ // An order returning from tax approval must retain its original assignment.
+ const uploadShops=ready?liveShops.filter(row=>!fixedShop||row.id===assignedId):[];
+ const uploadIds=new Set(uploadShops.map(row=>row.id));
+ const draftShops=assignedShops.filter(row=>(!order?.approvalRequestId||row.id===assignedId)
+   &&(row.id==='0'||warehouseIdentifier(row.id))&&!uploadIds.has(row.id));
+ const shops=[...uploadShops,...draftShops];
  const selected=rows.find(row=>row.id===warehouseId);
  const name=selected?.name||savedName;
  const shop=shops.find(row=>row.id===shopId),shopName=shop?.name||savedShopName;
- const suggested=credit&&!shopId&&ready?suggestedCreditShop(shops,owner??order?.owner):null;
+ const draftOnly=Boolean(shop&&!uploadIds.has(shop.id));
+ const suggested=credit&&!shopId&&ready?suggestedCreditShop(uploadShops,owner??order?.owner):null;
  if(disabled)return <section className="order-warehouse-picker" aria-label="订单发货仓库">
   {credit&&<><div className="read-field"><span>聚水潭店铺</span><p>{shopId?(shopName||'店铺')+'（编号 '+shopId+'）':'未选择'}</p></div>
    <input type="hidden" name="shopId" disabled value={shopId}/><input type="hidden" name="shopName" disabled value={savedShopName}/>
@@ -59,9 +77,12 @@ export default function OrderWarehousePicker({api,value={},disabled=false,logist
   if(row)onChange?.({...draft,...policy,warehouseId:row.id,warehouseName:row.name});
  }
  function changeShop(id){
-  if(!id){onChange?.({...draft,creditFulfillment:true,shopId:'',shopName:''});return}
+  if(fixedShop)return;
   const row=shops.find(row=>row.id===id);
-  if(row)onChange?.({...draft,creditFulfillment:true,shopId:row.id,shopName:row.name});
+  if(id&&!row)return;
+  const upload=uploadIds.has(id);
+  onChange?.({...draft,creditFulfillment:true,shopId:upload?id:'',shopName:upload?row.name:''},
+    row&&!upload?id:assignedId?null:undefined);
  }
  return <section className="order-warehouse-picker" aria-label="订单发货仓库">
   {credit&&<><div className="order-credit-policy"><strong>{terms.mode==='ON_ACCOUNT_TENDER'?'账期挂账（非实收） · 提交即推送聚水潭':terms.mode==='NATIVE_CREDIT'?'原生授信账期 · 提交即推送聚水潭':'账期发货 · 待确认推送设置'}</strong>
@@ -70,13 +91,16 @@ export default function OrderWarehousePicker({api,value={},disabled=false,logist
    <p>正式提交即并行发起飞书审批并推送聚水潭，聚水潭销售审核、财务审核与飞书审批分别处理；保存草稿不推送。</p>
    <p>请确认店铺、仓库和收货资料。推送不登记收款，已收金额仍以实际入账为准。</p></div>
    <OrderSelect label="聚水潭店铺" required value={shopId} options={[{value:'',label:'请选择聚水潭店铺'},
-    ...shops.map(row=>({value:row.id,label:row.name,detail:'编号 '+row.id})),
+    ...shops.map(row=>({value:row.id,label:row.name,detail:'编号 '+row.id,badge:uploadIds.has(row.id)?undefined:'仅存草稿'})),
     ...(shopId&&!shop?[{value:shopId,label:savedShopName||'原选店铺',detail:'编号 '+shopId+(shopUnavailable?' · 当前不可用':'')}]:[])]}
-    onChange={changeShop} disabled={loading||!ready} placeholder={loading?'正在加载店铺…':'请选择聚水潭店铺'} searchPlaceholder="搜索店铺名称或编号"/>
+    onChange={changeShop} disabled={loading||fixedShop||!shops.length} placeholder={loading?'正在加载店铺…':'请选择聚水潭店铺'} searchPlaceholder="搜索店铺名称或编号"/>
+   {fixedShop&&<p className="form-hint">已提交过审批，须保留原归属店铺。</p>}
+   {(draftOnly||(!shopId&&draftShops.length>0&&!uploadShops.length))&&<p className="form-hint" role="status">可按授权店铺保存草稿。标有“仅存草稿”的店铺当前不能推送聚水潭，无法正式提交。</p>}
    {suggested&&<p className="order-shop-suggestion">签单人有一个同名店铺：{suggested.name}（{suggested.id}）<button type="button" className="link-btn" onClick={()=>changeShop(suggested.id)}>使用建议店铺</button></p>}
-   <input type="hidden" name="shopId" value={shopId}/><input type="hidden" name="shopName" value={shopId?shopName:''}/>
+   <input type="hidden" name="shopId" value={draftOnly&&assignedId?'':shopId}/><input type="hidden" name="shopName" value={shopId&&!(draftOnly&&assignedId)?shopName:''}/>
+   <input type="hidden" name="draftOnlyShop" value={draftOnly?'true':'false'}/>
    <input type="hidden" name="creditFulfillment" value="true"/><input type="hidden" name="creditShippingReady" value={ready&&!loading&&!error?'true':'false'}/>
-   <input type="hidden" name="creditShippingChoiceValid" value={shopUnavailable||unavailable?'false':'true'}/></>}
+   <input type="hidden" name="creditShippingChoiceValid" value={draftOnly||shopUnavailable||unavailable?'false':'true'}/></>}
   <OrderSelect label="发货仓库" required={credit} value={warehouseId} options={options} onChange={change} disabled={loading||!loaded}
    placeholder={loading?'正在加载仓库…':credit?'请选择发货仓库':'请选择发货仓库（选填）'} searchPlaceholder="搜索仓库名称或编号"/>
   <input type="hidden" name="warehouseId" value={warehouseId}/><input type="hidden" name="warehouseName" value={warehouseId?name:''}/>
@@ -86,9 +110,7 @@ export default function OrderWarehousePicker({api,value={},disabled=false,logist
   {shopUnavailable&&<p className="order-warehouse-error" role="status">原选店铺当前不可用，请重新选择后提交；也可先保存草稿。</p>}
   {unavailable&&<p className="order-warehouse-error" role="status">原选仓库当前不可用，请重新选择或清空后再提交；也可先保存草稿。</p>}
   {loaded&&!rows.length&&<p className="form-hint" role="status">{credit?'暂无可用仓库，请核对连接或先保存草稿。':'暂无可用仓库，可稍后在发货时选择。'}</p>}
-  {credit&&loaded&&ready&&!shops.length&&<p className="order-warehouse-error" role="status">暂无可上传的聚水潭店铺，可先保存草稿。</p>}
-  {isTaxDeclarationOrder(order)
-   ? loaded&&rows.length>0&&<p className="form-hint">仓库选填，实际发货仓库由海外确认。</p>
-   : <p className="form-hint">{credit?'实际发货和物流进度以聚水潭回传为准。':'用于后续手动发货时默认带入，发货前仍需核对仓库。'}</p>}
+  {credit&&loaded&&ready&&!shops.length&&<p className="order-warehouse-error" role="status">暂无可用店铺，请联系管理员核对店铺授权和推送设置。</p>}
+  <p className="form-hint">{credit?'实际发货和物流进度以聚水潭回传为准。':'用于后续手动发货时默认带入，发货前仍需核对仓库。'}</p>
  </section>;
 }

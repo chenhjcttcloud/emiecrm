@@ -158,7 +158,8 @@ class FeishuSalesApprovalServiceTest {
     var source = (ObjectNode) state.path("orders").get(0);
     source.put("taxDeclaration", true).put("status", savedDraft ? "草稿" : "审批中");
     source.withObject("approvalDraft").put("recipientName", "旧收货人").put("recipientPhone", "旧电话")
-        .put("recipientAddress", "旧地址").put("creditFulfillment", false);
+        .put("recipientAddress", "旧地址").put("creditFulfillment", false)
+        .put("warehouseId", "15136229").put("warehouseName", "旧仓库");
     var definition = FeishuApprovalFixtures.definition();
     ((com.fasterxml.jackson.databind.node.ArrayNode) definition.at("/form/5/children")).addObject()
         .put("name", "折扣").put("type", "number").put("id", "discount").put("required", true);
@@ -172,7 +173,8 @@ class FeishuSalesApprovalServiceTest {
       state = ((JsonNode) call.getArgument(0)).path("data").deepCopy(); return state;
     });
     var details = mapper.createObjectNode().put("recipientName", " 新收货人 ").put("recipientPhone", " 13800138000 ")
-        .put("recipientAddress", " 新收货地址 ").put("creditFulfillment", true).put("shopId", "untrusted-shop");
+        .put("recipientAddress", " 新收货地址 ").put("creditFulfillment", true).put("shopId", "untrusted-shop")
+        .put("warehouseId", "5").put("warehouseName", "伪造仓库");
     details.putArray("discounts").add("2.500000");
     details.putObject("shipment").put("status", "已发货");
     doAnswer(call -> {
@@ -187,6 +189,11 @@ class FeishuSalesApprovalServiceTest {
     if (savedDraft) assertEquals("PENDING", service.submit("o1", details, overseasWriter).path("status").asText());
     else assertEquals("QUEUED", service.createAndSubmit("o1", body, overseasWriter).at("/approval/status").asText());
     var order = state.path("orders").get(0);
+    assertEquals("16181624", order.at("/approvalDraft/warehouseId").asText());
+    assertEquals("亿觅国际贸易有限公司", order.at("/approvalDraft/warehouseName").asText());
+    String warehouseNote = "计划发货仓库：亿觅国际贸易有限公司（16181624）";
+    if (savedDraft) verify(client).create(eq("template"), eq("ou_actor"), anyString(), argThat(form -> form.toString().contains(warehouseNote)));
+    else assertTrue(record.path("form").toString().contains(warehouseNote));
     assertEquals("13800138000", order.at("/approvalDraft/recipientPhone").asText());
     assertEquals("新收货地址", order.at("/approvalDraft/recipientAddress").asText());
     assertEquals(2.5, order.at("/approvalDraft/discounts/0").asDouble());

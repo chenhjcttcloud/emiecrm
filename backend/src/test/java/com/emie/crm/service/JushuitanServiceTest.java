@@ -24,9 +24,11 @@ class JushuitanServiceTest {
   when(db.object()).thenAnswer(i->m.createObjectNode());
   when(db.parse(anyString())).thenAnswer(i->m.readTree((String)i.getArgument(0)));
   when(db.encode(any())).thenAnswer(i->m.writeValueAsString(i.getArgument(0)));
-  when(db.state(true)).thenReturn(json("""
+  var state=json("""
    {"products":[{"id":"p1","name":"甲","source":"jushuitan","enabled":true,"jstEnvironment":"sandbox","jstSku":"A"}],"orders":[{"id":"o1","customerId":"c1","customer":"客户甲","type":"销售订单","status":"已批准","paid":10,"total":10,"items":[{"product":"p1","qty":1,"price":10}]}]}
-   """));
+   """);
+  when(db.state(true)).thenReturn(state);
+  when(db.products()).thenAnswer(i->state.path("products").deepCopy());
   when(db.state(false)).thenAnswer(i->db.state(true));
   when(db.rows(anyString(),eq("o1"))).thenAnswer(i->i.getArgument(0,String.class).contains("FROM jst_credit_pushes")
       || persisted==null?List.of():List.of(Map.of("payload",persisted)));
@@ -53,6 +55,20 @@ class JushuitanServiceTest {
   when(client.uploadsEnabled()).thenReturn(false);
   assertThrows(ApiException.class,()->service.submit("o1",input(),admin));
   assertNull(persisted);verify(client,never()).upload(any());
+ }
+ @Test void orderListRecordsKeepStaleApprovalStatusWithoutReadingExecutionDetails() throws Exception {
+  var record=json("""
+    {"orderId":"o1","editVersion":"current","externalDifference":{"id":"diff"},
+     "externalApproval":{"approvalMode":"SHIPMENT_ACTION","applicationStatus":"AUTHORIZED","baselineEditVersion":"old"},
+     "effectiveOrder":{"total":10,"paid":0,"items":[{"product":"p1"}]}}
+    """);
+  when(db.rows("SELECT payload FROM jst_shipments ORDER BY updated_at DESC"))
+      .thenReturn(List.of(Map.of("payload",record.toString())));
+  var row=service.orderListRecords().getFirst();
+  assertEquals("STALE",row.at("/externalApproval/applicationStatus").asText());
+  assertEquals(record.path("effectiveOrder"),row.path("effectiveOrder"));
+  verify(db,never()).state(anyBoolean());
+  verifyNoInteractions(client);
  }
  @Test void inventoryIsScopedToExplicitValidWarehouse() throws Exception {
   assertThrows(ApiException.class,()->service.inventory("A",0));
@@ -227,6 +243,19 @@ class JushuitanServiceTest {
   assertEquals("A",result.path("products").get(0).path("jstSku").asText());
   verify(db).state(any(JsonNode.class));
  }
+ @Test void refreshFindsExistingSkusWithoutLoadingOrdersBeforeTheWrite() throws Exception {
+  when(db.products()).thenReturn(m.createArrayNode().add(catalogSku("A"))
+      .add(catalogSku("X").put("jstEnvironment","production")).add(catalogSku("Y").put("source","legacy")));
+  var result=service.syncProducts(admin,m.createObjectNode());
+  assertEquals("o1",result.at("/orders/0/id").asText());
+  verify(db,never()).state(false);
+  var reads=inOrder(db,client);
+  reads.verify(db).products();
+  reads.verify(client).query(eq("/open/sku/query"),argThat(input->input instanceof Map<?,?> params
+      && "A".equals(params.get("sku_ids"))));
+  reads.verify(db).state(true);
+  reads.verify(db).state(any(JsonNode.class));
+ }
  @Test void persistsBeforeUploadAndPreventsRepeatedSubmission()throws Exception{
   when(client.upload(any())).thenAnswer(i->{
    assertNotNull(persisted);assertTrue(m.readTree(persisted).path("upstreamAttempted").asBoolean());
@@ -361,6 +390,28 @@ class JushuitanServiceTest {
   when(client.query(eq("/open/orders/single/query"),any())).thenReturn(json("{\"code\":0,\"data\":{\"orders\":[]}}"));
   assertEquals("UNKNOWN",service.sync("o1").path("status").asText());
  }
+ @Test void archivedCreditCancellationIsSyncedWithArchivedOutboundEvidence()throws Exception{
+  acceptedOrder();
+  var record=(ObjectNode)m.readTree(persisted);
+  record.put("creditFulfillment",true).put("upstreamAttempted",true);persisted=record.toString();
+  var archived=m.createObjectNode().put("code",0);
+  archived.putObject("data").putArray("orders").addObject()
+      .put("so_id",record.path("soId").asText()).put("o_id",123).put("status","Cancelled");
+  var emptyOrders=json("{\"code\":0,\"data\":{\"orders\":[]}}");
+  var emptyOut=json("{\"code\":0,\"data\":{\"datas\":[]}}");
+  when(client.query(eq("/open/orders/single/query"),any())).thenAnswer(call ->
+      ((JsonNode)call.getArgument(1)).path("archive").asBoolean()?archived:emptyOrders);
+  when(client.query(eq("/open/orders/out/simple/query"),any())).thenReturn(emptyOut);
+  clearInvocations(client);
+  var result=service.sync("o1");
+  assertEquals("CANCELLED",result.path("status").asText());
+  assertEquals("Cancelled",result.path("nativeStatus").asText());
+  assertEquals("INVALID",result.path("externalDifference").path("kind").asText());
+  assertTrue(result.path("externalReadVerified").asBoolean());
+  verify(client).query(eq("/open/orders/out/simple/query"),argThat(value ->
+      value instanceof JsonNode node && node.path("archive").asBoolean()));
+  verify(client,never()).upload(any());
+ }
  @Test void nativeWaitPayIsExposedWithoutInventingShipment()throws Exception{
   acceptedOrder();upstreamOrder("WaitPay",null);
   var result=service.sync("o1");
@@ -382,7 +433,7 @@ class JushuitanServiceTest {
   assertFalse(result.has("externalDifference"));assertFalse(result.has("syncError"));
   assertTrue(result.path("externalReadVerified").asBoolean());
   assertEquals(snapshot.path("orders").get(0),m.readTree(persisted).path("snapshot"));
-  verify(db,times(1)).state(false);verify(db,never()).state(true);
+  verify(db,never()).state(anyBoolean());verify(db,never()).products();
   var writes=inOrder(manager,db,jdbc);
   writes.verify(manager).getTransaction(any());
   writes.verify(db).lockState();
@@ -390,6 +441,25 @@ class JushuitanServiceTest {
   writes.verify(jdbc).update(startsWith("UPDATE jst_shipments SET"),any(Object[].class));
   writes.verify(manager).commit(any());
   verify(client,never()).upload(any());verify(client,never()).mutate(anyString(),anyString(),any());
+ }
+ @Test void changedShipmentMapsMultipleSkusFromOneCatalogReadWithoutLoadingOrders() throws Exception {
+  acceptedOrder();
+  when(db.products()).thenReturn(m.createArrayNode().add(catalogSku("A")).add(catalogSku("B")));
+  upstreamOrder("WaitConfirm",json("""
+   {"pay_amount":20,"items":[{"sku_id":"A","qty":1,"price":10,"amount":10},
+                            {"sku_id":"B","qty":2,"price":5,"amount":10}]}
+   """));
+  clearInvocations(db);
+  var result=service.sync("o1");
+  var diff=result.path("externalDifference");
+  assertFalse(result.has("syncError"));
+  assertTrue(diff.path("coreChanged").asBoolean());
+  assertEquals("10",diff.path("difference").asText());
+  assertEquals("p-A",diff.at("/effectiveOrder/items/0/product").asText());
+  assertEquals("p-B",diff.at("/effectiveOrder/items/1/product").asText());
+  verify(db).products();
+  verify(db,never()).state(anyBoolean());
+  verify(db,never()).state(any(JsonNode.class));
  }
  @Test void explicitCreditRejectionIsNotReclassifiedAsAnUnknownWrite()throws Exception{
   acceptedOrder();var record=(ObjectNode)m.readTree(persisted);
@@ -417,10 +487,106 @@ class JushuitanServiceTest {
   when(client.query(eq("/open/orders/single/query"),any())).thenReturn(m.createObjectNode().put("code",0).set("data",m.createObjectNode().set("orders",m.createArrayNode().add(order))));
  }
  ObjectNode changeInput(String kind) throws Exception {
-  var body=(ObjectNode)input();
+  var body=m.createObjectNode();
+  if("ADDRESS".equals(kind))body.set("recipient",input().path("recipient"));
   body.put("kind",kind).put("reason","客户申请修改").put("version",m.readTree(persisted).path("editVersion").asText(m.readTree(persisted).path("updatedAt").asText()));
-  body.put("remark","新的发货备注");return body;
+  if("REMARK".equals(kind))body.put("remark","新的发货备注");
+  return body;
  }
+ // Seed the verified, frozen decision that the Feishu approval service hands to the execution layer.
+ static ObjectNode approvedExecution(JsonNode order, ObjectNode record, ObjectNode action) {
+  var approval=record.putObject("externalApproval").put("id","approval-fixture").put("orderId",order.path("id").asText())
+      .put("status","APPROVED").put("formVerified",true).put("applicationStatus","AUTHORIZED")
+      .put("instanceCode","approved-change").put("uuid","change-uuid")
+      .put("approvalMode",action==null?"FULL_PAYMENT":"SHIPMENT_ACTION")
+      .put("baselineEditVersion",record.path("editVersion").asText());
+  approval.set("originalOrderSnapshot",order.deepCopy());
+  approval.set("paidSnapshot",order.path("paid").deepCopy());
+  approval.putObject("originalApprovalSnapshot").put("orderId",order.path("id").asText()).put("status","APPROVED")
+      .put("instanceCode","approved-original").put("uuid","original-uuid");
+  if(action!=null)approval.set("action",action.deepCopy());
+  else approval.put("changeId",record.at("/externalDifference/id").asText())
+      .put("fingerprint",record.at("/externalDifference/fingerprint").asText());
+  return approval;
+ }
+ private void persistApproval(ObjectNode action) throws Exception {
+  var record=(ObjectNode)m.readTree(persisted);
+  var approval=approvedExecution(db.state(true).at("/orders/0"),record,action);
+  when(db.rows(contains("FROM feishu_order_approvals"),eq("o1")))
+      .thenReturn(List.of(Map.of("payload",approval.path("originalApprovalSnapshot").toString())));
+  when(db.rows(contains("FROM feishu_order_notes_approvals"),eq("o1"))).thenReturn(List.of());
+  persisted=record.toString();
+ }
+ private ObjectNode approvedAction(ObjectNode action) throws Exception {
+  persistApproval(action);
+  return action;
+ }
+ private ObjectNode approvedDifference(JsonNode record) throws Exception {
+  persistApproval(null);
+  return externalInput(record);
+ }
+
+ @Test void pendingDifferentExpiredOrConsumedApprovalCannotAuthorizeShipmentWrites() throws Exception {
+  acceptedOrder();
+  var body=changeInput("REMARK");
+  assertThrows(ApiException.class,()->service.change("o1",body,admin));
+  approvedAction(body);
+  assertThrows(ApiException.class,()->service.change("o1",body.deepCopy().put("remark","未批准的新备注"),admin));
+  assertThrows(ApiException.class,()->service.change("o1",changeInput("CANCEL"),admin));
+  String frozen=persisted;
+  for(String[] fault:List.of(new String[]{"status","PENDING"},new String[]{"applicationStatus","APPLIED"},
+      new String[]{"applicationStatus","STALE"},new String[]{"baselineEditVersion","prior-version"},
+      new String[]{"approvalMode","REVIEW_ONLY"})){
+   var record=(ObjectNode)m.readTree(frozen);
+   record.withObject("externalApproval").put(fault[0],fault[1]);
+   persisted=record.toString();
+   assertThrows(ApiException.class,()->service.change("o1",body,admin),fault[0]);
+  }
+  var record=(ObjectNode)m.readTree(frozen);
+  record.withObject("externalApproval").put("formVerified",false);
+  persisted=record.toString();
+  assertThrows(ApiException.class,()->service.change("o1",body,admin));
+  persisted=frozen;
+  ((ObjectNode)db.state(true).at("/orders/0")).put("paid",9);
+  assertThrows(ApiException.class,()->service.change("o1",body,admin));
+  verify(client,never()).mutate(anyString(),anyString(),any());
+  verify(db,never()).receipt(any());
+  assertFalse(m.readTree(persisted).has("change"));
+ }
+
+ @Test void onlyTheApprovedReplacementMayCancelAnExistingShipment() throws Exception {
+  amendmentSetup();
+  var body=amendmentInput(20);
+  assertThrows(ApiException.class,()->service.amend("o1",body,admin));
+  approvedAction(body);
+  assertThrows(ApiException.class,()->service.amend("o1",amendmentInput(30),admin));
+  approvedAction(body.put("kind","CANCEL"));
+  assertThrows(ApiException.class,()->service.amend("o1",body,admin));
+  assertFalse(m.readTree(persisted).has("amendment"));
+  verify(client,never()).mutate(anyString(),anyString(),any());
+  verify(client,times(1)).upload(any());
+  verify(db,never()).receipt(any());
+ }
+
+ @Test void unverifiedOrMismatchedExternalChangeCannotCreateReceipt() throws Exception {
+  acceptedOrder();
+  when(db.rows(contains("payment_methods"),eq("银行转账"))).thenReturn(List.of(Map.of("id","bank")));
+  var record=externalPrice(20);
+  var request=externalInput(record);
+  request.setAll(settlement(10));
+  assertThrows(ApiException.class,()->service.confirmExternal("o1",request,finance));
+  for(String[] fault:List.of(new String[]{"fingerprint","prior-fingerprint"},new String[]{"changeId","prior-id"},
+      new String[]{"applicationStatus","APPLIED"},new String[]{"approvalMode","REVIEW_ONLY"})){
+   persistApproval(null);
+   var current=(ObjectNode)m.readTree(persisted);
+   current.withObject("externalApproval").put(fault[0],fault[1]);
+   persisted=current.toString();
+   assertThrows(ApiException.class,()->service.confirmExternal("o1",request,finance),fault[0]);
+  }
+  assertFalse(m.readTree(persisted).has("effectiveOrder"));
+  verify(db,never()).receipt(any());
+ }
+
  @Test void addressOnlyConfirmedAfterReadbackAndPreservesOriginal() throws Exception {
   acceptedOrder(); var before=m.readTree(persisted).path("request").deepCopy();
   var body=changeInput("ADDRESS");((ObjectNode)body.path("recipient")).put("address","新测试地址勿投递");
@@ -430,8 +596,12 @@ class JushuitanServiceTest {
    upstreamOrder("WaitConfirm",target);
    return json("{\"code\":0,\"data\":{\"issuccess\":true,\"data\":true}}");
   });
-  var result=service.change("o1",body,admin);
+  clearInvocations(db);
+  var result=service.change("o1",approvedAction(body),admin);
+  verify(db,never()).products();
+  verify(db,never()).state(false);
   assertEquals("CONFIRMED",result.path("change").path("status").asText());
+  assertEquals("APPLIED",m.readTree(persisted).at("/externalApproval/applicationStatus").asText());
   assertEquals("新测试地址勿投递",result.path("request").path("receiver_address").asText());
   assertEquals(before,result.path("changes").get(0).path("before"));
   assertEquals(before.path("items"),result.path("request").path("items"));
@@ -465,7 +635,7 @@ class JushuitanServiceTest {
   String remark="分两箱包装\n请随箱附清单，外箱标注*易碎*";
   var body=changeInput("REMARK");body.put("remark","  "+remark+"\n ");
   confirmRemarkMutation(remark);
-  var result=service.change("o1",body,admin);
+  var result=service.change("o1",approvedAction(body),admin);
   assertEquals("CONFIRMED",result.path("change").path("status").asText());
   assertEquals(remark,result.path("request").path("remark").asText());
   var expected=((ObjectNode)original).deepCopy();expected.put("remark",remark);
@@ -476,7 +646,7 @@ class JushuitanServiceTest {
  @Test void productionRemarkCanBeClearedWithoutLeavingCrmOrAccountingBoilerplate() throws Exception {
   productionRemarkOrder();confirmRemarkMutation("");
   var body=changeInput("REMARK");body.put("remark","");
-  var result=service.change("o1",body,admin);
+  var result=service.change("o1",approvedAction(body),admin);
   assertEquals("CONFIRMED",result.path("change").path("status").asText());
   assertEquals("",result.path("request").path("remark").asText());
  }
@@ -485,14 +655,14 @@ class JushuitanServiceTest {
   String remark="【CRM沙箱测试，禁止实际发货】请使用测试包装";
   var body=changeInput("REMARK");body.put("remark","请使用测试包装");
   confirmRemarkMutation(remark);
-  var result=service.change("o1",body,admin);
+  var result=service.change("o1",approvedAction(body),admin);
   assertEquals("CONFIRMED",result.path("change").path("status").asText());
   assertEquals(remark,result.path("request").path("remark").asText());
  }
  @Test void clearingSandboxRemarkRetainsSafetyWarning() throws Exception {
   acceptedOrder();confirmRemarkMutation("【CRM沙箱测试，禁止实际发货】");
   var body=changeInput("REMARK");body.putNull("remark");
-  var result=service.change("o1",body,admin);
+  var result=service.change("o1",approvedAction(body),admin);
   assertEquals("CONFIRMED",result.path("change").path("status").asText());
   assertEquals("【CRM沙箱测试，禁止实际发货】",result.path("request").path("remark").asText());
  }
@@ -508,7 +678,7 @@ class JushuitanServiceTest {
  }
  @Test void timeoutBlocksFurtherChangesAndCanReconcileLater() throws Exception {
   acceptedOrder();doThrow(new ApiException("超时")).when(client).mutate(anyString(),anyString(),any());
-  var result=service.change("o1",changeInput("REMARK"),admin);
+  var result=service.change("o1",approvedAction(changeInput("REMARK")),admin);
   assertEquals("UNKNOWN",result.path("change").path("status").asText());
   assertThrows(ApiException.class,()->service.change("o1",changeInput("REMARK"),admin));
   verify(client,times(1)).mutate(anyString(),anyString(),any());
@@ -517,14 +687,14 @@ class JushuitanServiceTest {
  }
  @Test void acknowledgementWithoutMatchingReadbackIsNotSuccess() throws Exception {
   acceptedOrder();when(client.mutate(anyString(),anyString(),any())).thenReturn(json("{\"code\":0,\"issuccess\":true}"));
-  var result=service.change("o1",changeInput("REMARK"),admin);
+  var result=service.change("o1",approvedAction(changeInput("REMARK")),admin);
   assertEquals("PENDING",result.path("change").path("status").asText());
   assertFalse(result.has("changes"));
  }
  @Test void rejectionIsRecordedWithoutChangingSnapshot() throws Exception {
   acceptedOrder();var before=m.readTree(persisted).path("request");
   when(client.mutate(anyString(),anyString(),any())).thenReturn(json("{\"code\":0,\"issuccess\":false,\"msg\":\"无权限\"}"));
-  var result=service.change("o1",changeInput("REMARK"),admin);
+  var result=service.change("o1",approvedAction(changeInput("REMARK")),admin);
   assertEquals("REJECTED",result.path("change").path("status").asText());
   assertEquals(before,result.path("request"));assertEquals(1,result.path("changes").size());
  }
@@ -538,7 +708,7 @@ class JushuitanServiceTest {
  }
  @Test void cancellationRequiresReadbackAndDoesNotModifyCrmMoney() throws Exception {
   acceptedOrder();when(client.mutate(anyString(),anyString(),any())).thenAnswer(i->{upstreamOrder("Cancelled",null);return json("{\"code\":0}");});
-  var result=service.change("o1",changeInput("CANCEL"),admin);
+  var result=service.change("o1",approvedAction(changeInput("CANCEL")),admin);
   assertEquals("CONFIRMED",result.path("change").path("status").asText());
   assertEquals("CANCELLED",result.path("status").asText());
   verify(db,never()).state(any(JsonNode.class));
@@ -576,24 +746,39 @@ class JushuitanServiceTest {
   }).when(client).upload(any());
  }
  ObjectNode amendmentInput(int price) throws Exception {
-  var body=m.createObjectNode().put("version",m.readTree(persisted).path("editVersion").asText(m.readTree(persisted).path("updatedAt").asText())).put("reason","客户调整商品");
+  var body=m.createObjectNode().put("kind","AMEND").put("version",m.readTree(persisted).path("editVersion").asText(m.readTree(persisted).path("updatedAt").asText())).put("reason","客户调整商品");
   body.putArray("items").addObject().put("product","p1").put("qty",1).put("price",price);
   body.putArray("mappings").addObject().put("skuId","A");return body;
  }
  ObjectNode settlement(int amount) {
   return m.createObjectNode().put("amount",amount).put("method","银行转账").put("reference","BANK-123");
  }
+ @Test void fullPaymentAndReplacementBothSendTheOriginalShippingChargeExactlyOnce() throws Exception {
+  ((ObjectNode)db.state(true).at("/orders/0")).put("freight",3.25).put("total",13.25).put("paid",13.25);
+  amendmentSetup();
+  var original=m.readTree(persisted).path("request");
+  assertEquals("3.25",original.path("freight").asText());
+  assertEquals("13.25",original.path("pay_amount").asText());
+  var result=service.amend("o1",approvedAction(amendmentInput(20)),admin);
+  assertEquals(10,result.at("/amendment/difference").asInt());
+  result=service.continueAmendment("o1",settlement(10),finance);
+  assertEquals("COMPLETE",result.at("/amendment/status").asText());
+  assertEquals("3.25",newRequest.path("freight").asText());
+  assertEquals("23.25",newRequest.path("pay_amount").asText());
+  assertEquals(20,newRequest.at("/items/0/amount").asInt());
+  verify(client,times(2)).upload(any());
+ }
  @Test void amendmentRoundsHighPrecisionPricesBeforeRecordingTheCashDifference() throws Exception {
   amendmentSetup();var body=amendmentInput(0);
   ((ObjectNode)body.path("items").get(0)).put("qty",30).put("price","42.8333");
-  var result=service.amend("o1",body,admin);var amendment=result.path("amendment");
+  var result=service.amend("o1",approvedAction(body),admin);var amendment=result.path("amendment");
   assertEquals("AWAITING_FUNDS",amendment.path("status").asText());
   assertEquals(0,new java.math.BigDecimal("1285.00").compareTo(amendment.path("request").path("pay_amount").decimalValue()));
   assertEquals("42.8333",amendment.path("request").path("items").get(0).path("price").asText());
   assertEquals(0,new java.math.BigDecimal("1285.00").compareTo(amendment.path("request").path("items").get(0).path("amount").decimalValue()));
  }
  @Test void amendmentCancelsOldBeforeCollectingDifferenceAndPreservesOriginal() throws Exception {
-  amendmentSetup();var result=service.amend("o1",amendmentInput(20),admin);
+  amendmentSetup();var result=service.amend("o1",approvedAction(amendmentInput(20)),admin);
   assertTrue(oldCancelled);assertEquals("AWAITING_FUNDS",result.path("amendment").path("status").asText());
   verify(client,times(1)).upload(any()); // Only the original submit, no unfunded replacement.
   assertEquals(10,m.readTree(persisted).path("snapshot").path("total").asInt());
@@ -602,6 +787,7 @@ class JushuitanServiceTest {
   verify(db,never()).receipt(any());
   result=service.continueAmendment("o1",settlement(10),finance);
   assertEquals("COMPLETE",result.path("amendment").path("status").asText());
+  assertEquals("APPLIED",m.readTree(persisted).at("/externalApproval/applicationStatus").asText());
   assertEquals(20,result.path("effectiveOrder").path("total").asInt());assertEquals(456,result.path("oId").asInt());
   var captor=org.mockito.ArgumentCaptor.forClass(JsonNode.class);verify(db).receipt(captor.capture());
   assertEquals(10,captor.getValue().path("amount").asInt());assertEquals("订单变更",captor.getValue().path("type").asText());
@@ -611,7 +797,7 @@ class JushuitanServiceTest {
  @Test void replacementOfAnOriginalBusinessNumberStillUsesANewCrmIdentity() throws Exception {
   ((ObjectNode)db.state(true).path("orders").get(0)).put("orderNumber","N2611260001");
   when(client.query(eq("/open/orders/single/query"),any())).thenReturn(json("{\"code\":0,\"data\":{\"orders\":[],\"has_next\":false}}"));
-  amendmentSetup();var result=service.amend("o1",amendmentInput(10),admin);
+  amendmentSetup();var result=service.amend("o1",approvedAction(amendmentInput(10)),admin);
   assertEquals("N2611260001",result.path("amendment").path("oldSoId").asText());
   String replacement=result.path("amendment").path("newSoId").asText();assertTrue(replacement.matches("CRM-[a-f0-9]{32}"));
   assertNotEquals(result.path("amendment").path("oldSoId").asText(),replacement);
@@ -619,7 +805,7 @@ class JushuitanServiceTest {
   assertEquals("N2611260001",m.readTree(persisted).path("snapshot").path("orderNumber").asText());
  }
  @Test void refundIsSignedLedgerEntryAndDoesNotRewriteOriginalReceipt() throws Exception {
-  amendmentSetup();service.amend("o1",amendmentInput(5),admin);
+  amendmentSetup();service.amend("o1",approvedAction(amendmentInput(5)),admin);
   var result=service.continueAmendment("o1",settlement(5),finance);
   assertEquals("COMPLETE",result.path("amendment").path("status").asText());
   var captor=org.mockito.ArgumentCaptor.forClass(JsonNode.class);verify(db).receipt(captor.capture());
@@ -627,7 +813,7 @@ class JushuitanServiceTest {
   assertEquals(10,m.readTree(persisted).path("snapshot").path("paid").asInt());
  }
  @Test void equalAmountReplacementNeedsNoAdditionalCashEntry() throws Exception {
-  amendmentSetup();service.amend("o1",amendmentInput(10),admin);
+  amendmentSetup();service.amend("o1",approvedAction(amendmentInput(10)),admin);
   assertEquals("READY",m.readTree(persisted).path("amendment").path("status").asText());
   assertEquals("COMPLETE",service.continueAmendment("o1",m.createObjectNode(),admin).path("amendment").path("status").asText());
   verify(db,never()).receipt(any());
@@ -642,7 +828,7 @@ class JushuitanServiceTest {
       """));
   var body = amendmentInput(10).put("manualCancellation", true).put("warehouseId", 10048860);
 
-  var prepared = service.amend("o1", body, admin);
+  var prepared = service.amend("o1",approvedAction(body),admin);
   assertEquals("READY", prepared.path("amendment").path("status").asText());
   assertTrue(prepared.path("amendment").hasNonNull("cancellationVerifiedAt"));
   assertEquals("CANCELLED", prepared.path("status").asText());
@@ -664,7 +850,7 @@ class JushuitanServiceTest {
   assertFalse(m.readTree(persisted).has("amendment"));
 
   oldCancelled = true;
-  service.amend("o1", body, admin);
+  service.amend("o1",approvedAction(body),admin);
   when(client.query(eq("/open/orders/out/simple/query"),
       argThat(filters -> filters instanceof JsonNode request && request.path("archive").asBoolean())))
       .thenReturn(json("""
@@ -678,14 +864,14 @@ class JushuitanServiceTest {
 
  @Test void uncertainOldCancellationBlocksNewOrderAndAnotherAmendment() throws Exception {
   amendmentSetup();doThrow(new ApiException("超时")).when(client).mutate(anyString(),anyString(),any());
-  var result=service.amend("o1",amendmentInput(20),admin);
+  var result=service.amend("o1",approvedAction(amendmentInput(20)),admin);
   assertEquals("WAIT_CANCEL",result.path("amendment").path("status").asText());
   service.continueAmendment("o1",settlement(10),finance);
   assertThrows(ApiException.class,()->service.amend("o1",amendmentInput(30),admin));
   verify(client,times(1)).upload(any());verify(db,never()).receipt(any());
  }
  @Test void replacementRetryUsesSameIdentityAndSettlementReceipt() throws Exception {
-  amendmentSetup();service.amend("o1",amendmentInput(20),admin);
+  amendmentSetup();service.amend("o1",approvedAction(amendmentInput(20)),admin);
   doReturn(json("{\"code\":0,\"data\":{\"datas\":[]}}")).when(client).upload(any());
   var result=service.continueAmendment("o1",settlement(10),finance);
   assertEquals("UNKNOWN",result.path("amendment").path("status").asText());
@@ -704,7 +890,7 @@ class JushuitanServiceTest {
   verify(client,never()).mutate(anyString(),anyString(),any());
  }
  @Test void replacementMismatchBlocksUnknownRetryEvenAfterCooldown() throws Exception {
-  amendmentSetup();service.amend("o1",amendmentInput(20),admin);
+  amendmentSetup();service.amend("o1",approvedAction(amendmentInput(20)),admin);
   doAnswer(i->{newRequest=((JsonNode)i.getArgument(0)).get(0).deepCopy();((ObjectNode)newRequest).put("pay_amount",999);return json("{\"code\":0}");}).when(client).upload(any());
   var result=service.continueAmendment("o1",settlement(10),finance);
   assertEquals("UNKNOWN",result.path("amendment").path("status").asText());assertTrue(result.path("amendment").path("conflict").asBoolean());
@@ -719,7 +905,7 @@ class JushuitanServiceTest {
   upstreamOrder("Sent",null);service.sync("o1");assertNotEquals(version,m.readTree(persisted).path("editVersion").asText());
  }
  @Test void confirmedCancellationRecoversDraftAfterCrashAndCannotBeAbandoned() throws Exception {
-  amendmentSetup();service.amend("o1",amendmentInput(20),admin);
+  amendmentSetup();service.amend("o1",approvedAction(amendmentInput(20)),admin);
   var record=(ObjectNode)m.readTree(persisted);((ObjectNode)record.path("amendment")).put("status","DRAFT");persisted=record.toString();
   assertThrows(ApiException.class,()->service.continueAmendment("o1",m.createObjectNode().put("abandon",true),admin));
   var result=service.continueAmendment("o1",settlement(10),finance);
@@ -728,7 +914,7 @@ class JushuitanServiceTest {
  }
  @Test void fullLengthAmendmentReasonDoesNotOverflowCancellationReason() throws Exception {
   amendmentSetup();var input=amendmentInput(20);input.put("reason","改".repeat(160));
-  assertEquals("AWAITING_FUNDS",service.amend("o1",input,admin).path("amendment").path("status").asText());
+  assertEquals("AWAITING_FUNDS",service.amend("o1",approvedAction(input),admin).path("amendment").path("status").asText());
  }
  @Test void pollFiltersEnvironmentBeforeLimit() {
   when(db.rows(contains("WHERE JSON_UNQUOTE"),eq("sandbox"))).thenReturn(List.of());
@@ -748,7 +934,7 @@ class JushuitanServiceTest {
   acceptedOrder();when(client.changesEnabled()).thenReturn(false);when(client.uploadsEnabled()).thenReturn(false);
   upstreamOrder("WaitConfirm",m.createObjectNode().put("receiver_address","聚水潭新地址"));
   var result=service.sync("o1");assertEquals("PENDING",result.path("externalDifference").path("status").asText());
-  var input=externalInput(result);result=service.confirmExternal("o1",input,admin);
+  var input=approvedDifference(result);result=service.confirmExternal("o1",input,admin);
   assertFalse(result.has("externalDifference"));assertEquals("聚水潭新地址",result.path("request").path("receiver_address").asText());
   assertEquals(1,result.path("externalChanges").size());
   service.confirmExternal("o1",input,admin); // stable ID replay must not append another history or receipt
@@ -757,7 +943,7 @@ class JushuitanServiceTest {
  }
  @Test void externalFinancialChangeNeedsApprovalAndSignedCashDifference() throws Exception {
   acceptedOrder();when(db.rows(contains("payment_methods"),eq("银行转账"))).thenReturn(List.of(Map.of("id","bank")));
-  var result=externalPrice(20);var pending=externalInput(result);result=service.confirmExternal("o1",pending,admin);
+  var result=externalPrice(20);var pending=approvedDifference(result);result=service.confirmExternal("o1",pending,admin);
   assertEquals("AWAITING_FUNDS",result.path("externalDifference").path("status").asText());assertFalse(result.has("effectiveOrder"));verify(db,never()).receipt(any());
   var confirm=externalInput(result);confirm.setAll(settlement(10));
   assertThrows(ApiException.class,()->service.confirmExternal("o1",confirm,admin));
@@ -772,9 +958,9 @@ class JushuitanServiceTest {
  }
  @Test void externalRefundIsNegativeReceiptAndNewerEditInvalidatesApproval() throws Exception {
   acceptedOrder();when(db.rows(contains("payment_methods"),eq("银行转账"))).thenReturn(List.of(Map.of("id","bank")));
-  var result=externalPrice(5);var old=externalInput(result);externalPrice(7);
+  var result=externalPrice(5);var old=approvedDifference(result);externalPrice(7);
   assertThrows(ApiException.class,()->service.confirmExternal("o1",old,finance));verify(db,never()).receipt(any());
-  result=service.sync("o1");var input=externalInput(result);input.setAll(settlement(3));
+  result=service.sync("o1");var input=approvedDifference(result);input.setAll(settlement(3));
   service.confirmExternal("o1",input,finance);var receipt=org.mockito.ArgumentCaptor.forClass(JsonNode.class);verify(db).receipt(receipt.capture());assertEquals(-3,receipt.getValue().path("amount").asInt());
  }
  @Test void outboundCoreDifferenceAndReadFailuresCannotBeAccepted() throws Exception {
@@ -798,13 +984,13 @@ class JushuitanServiceTest {
   acceptedOrder();var target=((ObjectNode)m.readTree(persisted).path("request")).deepCopy();
   ((ObjectNode)target.path("items").get(0)).put("qty",2).put("price",5);
   upstreamOrder("WaitConfirm",target);var result=service.sync("o1");
-  result=service.confirmExternal("o1",externalInput(result),admin);
+  result=service.confirmExternal("o1",approvedDifference(result),admin);
   assertEquals(2,result.path("effectiveOrder").path("items").get(0).path("qty").asInt());
   assertEquals(1,m.readTree(persisted).path("snapshot").path("items").get(0).path("qty").asInt());
   verify(db,never()).receipt(any());verify(db,never()).state(any(JsonNode.class));
  }
  @Test void furtherExternalEditWhileWaitingForFundsRequiresFreshApproval() throws Exception {
-  acceptedOrder();var result=externalPrice(20);result=service.confirmExternal("o1",externalInput(result),admin);
+  acceptedOrder();var result=externalPrice(20);result=service.confirmExternal("o1",approvedDifference(result),admin);
   var old=externalInput(result);old.setAll(settlement(10));var fresh=externalPrice(30);
   assertEquals("PENDING",fresh.path("externalDifference").path("status").asText());assertFalse(fresh.path("externalDifference").has("approvedAt"));
   assertThrows(ApiException.class,()->service.confirmExternal("o1",old,finance));verify(db,never()).receipt(any());
@@ -824,7 +1010,7 @@ class JushuitanServiceTest {
  }
  @Test void externalJournalPreservesApprovalConfirmationAndSignedSettlementWithActorsAndTimes() throws Exception {
   acceptedOrder();when(db.rows(contains("payment_methods"),eq("银行转账"))).thenReturn(List.of(Map.of("id","bank")));
-  var result=externalPrice(5);result=service.confirmExternal("o1",externalInput(result),admin);
+  var result=externalPrice(5);result=service.confirmExternal("o1",approvedDifference(result),admin);
   var input=externalInput(result);input.setAll(settlement(5));result=service.confirmExternal("o1",input,finance);
   var timeline=result.path("externalTimeline");assertEquals(4,timeline.size());
   assertEquals("APPROVED",timeline.get(1).path("type").asText());assertEquals("admin",timeline.get(1).path("operator").asText());

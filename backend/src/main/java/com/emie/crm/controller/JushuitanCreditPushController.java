@@ -27,13 +27,14 @@ public class JushuitanCreditPushController {
 
   @GetMapping("/credit-shipping-options")
   public Object options(HttpServletRequest request) {
-    auth.actor(request).require("business.read");
+    var actor = auth.actor(request);
+    actor.require("business.read");
     boolean enabled = "ON_ACCOUNT_TENDER".equals(accountingMode) && transport.ready();
     var result = new LinkedHashMap<String, Object>();
     result.put("enabled", enabled); result.put("mode", "CREDIT");
     result.put("accountingMode", "ON_ACCOUNT_TENDER".equals(accountingMode) ? accountingMode : "UNCONFIGURED");
     result.put("creditTermDescription", "ERP以全额账期挂账（非实收）放行，付款状态显示已付；CRM实收和应收按实际收款核算。");
-    result.put("shops", enabled ? jst.shops() : java.util.List.of());
+    result.put("shops", enabled ? jst.shops(true, actor) : java.util.List.of());
     result.put("warehouses", enabled ? jst.warehouses() : java.util.List.of());
     if (!enabled) result.put("message", transport.unavailableMessage());
     return result;

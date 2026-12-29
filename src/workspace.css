@@ -1,2 +1,109 @@
-.workspace-module{margin-bottom:26px}
-@media(max-width:650px){.workspace-module{margin-bottom:18px}.workspace-module .nav-sub button{min-height:42px;line-height:1.6;white-space:normal}}
+/* The navigation and the workspace scroll independently within the available screen height. */
+.app {
+  display: grid;
+  grid-template-rows: 56px minmax(0, 1fr);
+  height: 100dvh;
+  min-height: 0;
+}
+.app > .topbar { height: auto; padding-inline: 22px; }
+.app .brand-mark { width: 34px; height: 34px; border-radius: 10px; }
+.app > .shell { min-height: 0; min-width: 0; }
+.shell > .sidebar, .shell > .main { max-height: none; }
+.shell > .sidebar { padding-block: 20px; }
+.sidebar .nav-section-label { margin-bottom: 10px; }
+.sidebar .system-section-label { margin-top: 20px; }
+.workspace-module { margin-bottom: 18px; }
+.shell > .main { padding: 16px clamp(14px, 2vw, 32px) 20px; }
+
+.main .page-heading { gap: 10px; margin-bottom: 12px; }
+.page-heading > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.page-heading :is(.breadcrumb, .page-heading-symbol) { display: none; }
+.page-heading h1 { font-size: 22px; }
+.main .page-heading p { margin: 0; font-size: 12px; color: #718198; line-height: 1.6; }
+
+.main .summary-grid { gap: 12px; margin-bottom: 12px; }
+.summary-grid .summary-card { padding: 10px 16px; gap: 12px; border-radius: 10px; }
+.summary-grid .summary-icon { flex: none; width: 32px; height: 32px; border-radius: 9px; }
+.summary-card > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 12px; min-width: 0; }
+.summary-card .summary-label { margin: 0; font-size: 13px; color: #65748d; }
+.summary-grid .summary-card strong { font-size: 19px; overflow-wrap: anywhere; }
+.panel > :is(.filters, .filter-panel, .order-filter-panel) { margin: 0 16px 12px; }
+.panel > .order-filter-panel { background: #f8fafd; padding: 14px; }
+.panel > .filter-panel { flex-wrap: wrap; }
+.panel > .filter-panel select { max-width: 100%; }
+.main .table-toolbar { padding: 10px 16px; min-height: 56px; flex-wrap: wrap; }
+.business-table-toolbar > .toolbar-actions { flex: 1 1 408px; justify-content: flex-end; }
+.business-table-toolbar .search { flex: 1 1 100px; min-width: 0; max-width: 235px; }
+.business-table-toolbar .filter-toggle { padding-inline: 10px; font-size: 12px; }
+.filter-toggle[aria-expanded="true"] { color: var(--blue); background: #edf1ff; border-color: #cbd5f5; }
+.main .customer-list-results { padding: 0 16px 10px; }
+.main .panel > .table-scroll > .data-table th { height: 38px; color: #62738b; }
+.main .panel > .table-scroll > .data-table td { height: 49px; }
+.main .sales-toolbar { margin-bottom: 12px; }
+.main .sales-items-overview { padding-block: 0 12px; }
+.main .sales-items-overview span { margin-bottom: 3px; }
+.main .sales-items-overview strong { font-size: 20px; }
+.main .sales-list-heading, .main .legacy-history-toolbar { padding: 10px 16px; min-height: 52px; }
+.main .catalog-controls, .main .receipt-approval-panel { margin-bottom: 12px; }
+.main .catalog-controls, .main .receipt-approval-panel-heading { padding: 14px 16px; }
+.main .catalog-source-row { margin-bottom: 12px; }
+.main :is(.catalog-filter-row, .catalog-bulk-sync) { margin-top: 12px; padding-top: 12px; }
+
+/* Clip the panel corners without making the panel the sticky footer's scroll container. */
+.main .panel:has(> .pagination) { overflow: clip; }
+.main:has(:is(.panel, .catalog-page) > .pagination) { padding-bottom: 0; }
+/* Leave clearance for focused rows without pushing the pager itself out of view. */
+.main :is(.panel, .catalog-page):has(> .pagination) > :is(.table-scroll, .catalog-grid) :is(button, a) {
+  scroll-margin-bottom: var(--pager-clearance, 56px);
+}
+.main :is(.panel, .catalog-page) > .pagination {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding: 9px 16px;
+  background: white;
+  border-top: 1px solid #e2e8f0;
+  box-shadow: 0 -3px 10px #24396008;
+  font-variant-numeric: tabular-nums;
+}
+.main .catalog-page > .pagination { margin-top: 12px; border-radius: 10px; }
+.pagination-controls { display: flex; gap: inherit; align-items: center; white-space: nowrap; }
+.main :is(.panel, .catalog-page) > .pagination > span { margin-right: auto; }
+
+@media (max-width: 950px) {
+  .summary-grid .summary-card { padding: 10px 12px; }
+  .summary-grid .summary-card strong { font-size: 17px; }
+}
+@media (max-width: 650px) {
+  .app { grid-template-rows: 52px minmax(0, 1fr); }
+  .app > .topbar { padding-inline: 12px; }
+  .workspace-module .nav-sub button { min-height: 42px; line-height: 1.6; white-space: normal; }
+  .shell > .main { padding: 10px; }
+  .main .page-heading { flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .page-heading h1 { font-size: 19px; }
+  .main .summary-grid { grid-template-columns: 1fr 1fr 1.65fr; gap: 6px; margin-bottom: 10px; padding: 0; }
+  .summary-grid .summary-card { padding: 8px; min-width: 0; }
+  .summary-card > div { flex-direction: column; }
+  .summary-card .summary-label { font-size: 11px; }
+  .summary-grid .summary-card strong { font-size: 15px; max-width: 100%; }
+  .panel > :is(.filters, .filter-panel, .order-filter-panel) { margin: 0 9px 10px; gap: 5px; }
+  .panel > .order-filter-panel { padding: 9px; }
+  .order-filter-chip > button:first-child { min-width: 0; white-space: nowrap; }
+  .panel > .order-filter-panel .order-filter-dates { flex-wrap: wrap; gap: 5px; }
+  .main .table-toolbar { padding: 9px; gap: 6px; }
+  .business-table-toolbar .toolbar-primary-actions > button { padding-inline: 8px; }
+  .main :is(.panel, .catalog-page) > .pagination { padding: 7px 9px; gap: 6px; font-size: 12px; }
+}
+@media (max-width: 490px) {
+  .business-table-toolbar .search { max-width: none; }
+  .business-table-toolbar .search:not(:first-child) { flex-basis: calc(100% - 120px); }
+  .business-table-toolbar .filter-toggle { margin-right: auto; }
+  .main .panel > .pagination select + .pagination-controls { width: 100%; justify-content: space-between; }
+  .main { --pager-clearance: 88px; }
+}
+@media (max-width: 360px) {
+  .business-table-toolbar .toolbar-primary-actions > button { padding-inline: 5px; gap: 3px; font-size: 12px; }
+  .business-table-toolbar .search:first-child { flex-basis: 100%; }
+  .data-table.sales-orders-table :is(th,td):first-child { padding-inline: 9px; }
+  .main .pagination .secondary { padding-inline: 7px; }
+}

@@ -170,6 +170,83 @@ class LegacyHistoryServiceTest {
     assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireApprovalReady(db, order));
   }
 
+  private ObjectNode restoredReceivable() throws Exception {
+    importedOrder(input());
+    var order = (ObjectNode)state.at("/orders/0");
+    order.put("status", "已批准");
+    var source = (ObjectNode)order.path("legacySource");
+    source.put("originalAppApprovalStatus", "已批准").put("originalCollectionStatus", "待回款")
+        .put("workflowCompleted", false).putArray("issues").add("productUnverified");
+    policy.put("approvalReady", false).put("independentOrderConfirmed", false);
+    policy.set("issues", source.path("issues").deepCopy());
+    policy.set("baseline", order.deepCopy());
+    return order;
+  }
+
+  @Test void restoredReceivableAllowsOnlyNewMoneyAndKeepsSalesShipmentAndRestoreGates() throws Exception {
+    var order = restoredReceivable();
+    assertDoesNotThrow(() -> LegacyHistoryPolicy.requireReceiptReady(db, order));
+    assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireApprovalReady(db, order));
+    assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireShipmentReady(db, order));
+    var next = state.deepCopy();
+    var changed = (ObjectNode)next.at("/orders/0");
+    changed.put("paid", 75).put("method", "转账");
+    assertThrows(ApiException.class, () -> LegacyHistoryPolicy.protectStateSave(db, state, next));
+    var business = new BusinessService(db, mock(AssetService.class));
+    when(db.rows("SELECT id FROM payment_methods WHERE name=? AND status='启用'", "转账"))
+        .thenReturn(List.of(Map.of("id", "transfer")));
+    var body = mapper.createObjectNode().put("revision", 7);
+    body.set("data", next);
+    ReflectionTestUtils.setField(business, "feishuReceiptApprovalCode", "configured");
+    assertThrows(ApiException.class, () -> business.save(body, operator));
+    verify(db, never()).receipt(any());
+    ReflectionTestUtils.setField(business, "feishuReceiptApprovalCode", "");
+    business.save(body, operator);
+    verify(db).receipt(argThat(r -> r.path("amount").asInt() == 25));
+    assertEquals(50, policy.path("baselinePaid").asInt());
+    assertEquals(75, state.at("/orders/0/paid").asInt());
+    assertDoesNotThrow(() -> LegacyHistoryPolicy.requireReceiptReady(db, state.at("/orders/0")));
+    body.put("revision", 8);
+    for (int paid : List.of(70, 101)) {
+      changed.put("paid", paid);
+      assertThrows(ApiException.class, () -> business.save(body, operator));
+    }
+    verify(db, times(1)).receipt(any());
+  }
+
+  @Test void productMappingExceptionDoesNotClearOtherIssuesOrChangeTheApprovedContract() throws Exception {
+    var order = restoredReceivable();
+    var issues = (ArrayNode)policy.path("issues");
+    for (String code : List.of("possibleDuplicate", "customerUnverified", "invalidLines", "precision",
+        "receiptAmountUnresolved", "unknownIssue")) {
+      issues.addObject().put("code", code);
+      assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireReceiptReady(db, order), code);
+      issues.remove(1);
+    }
+    assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireReceiptReady(db, order.deepCopy().put("paid", 49)));
+    assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireReceiptReady(db, order.deepCopy().put("customerId", "c2")));
+    assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireReceiptReady(db, order.deepCopy().put("status", "草稿")));
+    ((ObjectNode)order.at("/items/0")).put("price", 99);
+    policy.set("baseline", order.deepCopy());
+    assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireReceiptReady(db, order));
+  }
+
+  @Test void archivedProductRequiresAnExplicitApprovedAndOpenSourceWithConsistentPaidBaseline() throws Exception {
+    var order = restoredReceivable();
+    for (var patch : List.of(
+        db.object().put("originalAppApprovalStatus", "已驳回"), db.object().put("originalCollectionStatus", "待批准"),
+        db.object().put("originalCollectionStatus", "已回款"), db.object().put("workflowCompleted", "false"),
+        db.object().put("workflowCompleted", true), db.object().put("reportingExcluded", true),
+        db.object().put("paidBaseline", 0))) {
+      var changed = order.deepCopy();
+      ((ObjectNode)changed.path("legacySource")).setAll(patch);
+      policy.set("baseline", changed.deepCopy());
+      assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireReceiptReady(db, changed), patch.toString());
+    }
+    policy.set("baseline", order.deepCopy().put("status", "草稿"));
+    assertThrows(ApiException.class, () -> LegacyHistoryPolicy.requireReceiptReady(db, order));
+  }
+
   @Test void completionRequiresBooleanTrueOnAnImportedOrder() throws Exception {
     assertFalse(LegacyHistoryPolicy.completed(null));
     var order = (ObjectNode)input().at("/projections/orders/0");

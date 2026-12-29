@@ -3,11 +3,13 @@ import PaymentMethodPicker from './PaymentMethodPicker';
 import {receiptMethodChoices} from './paymentMethodModel';
 import {receiptPaymentDetailTotals,receiptToday} from './receiptPaymentDetailsModel';
 import {prepaymentDetailsForDraft,prepaymentPaymentDetailsForDisplay} from './prepaymentPaymentDetailsModel';
+import {missingLegacyPaymentLines} from './legacyPrepaymentModel';
 import './PrepaymentPaymentDetails.css';
 
 const money=value=>'¥ '+Number(value||0).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 
 export function PrepaymentPaymentSummary({order}) {
+  if(missingLegacyPaymentLines(order))return order.method?<p>收款方式　{order.method}</p>:null;
   const rows=prepaymentPaymentDetailsForDisplay(order);
   return <section className="prepayment-payment-summary" aria-label="预收款明细">
     <h3>预收款明细</h3><div className="order-detail-table-scroll"><table className="order-detail-table">

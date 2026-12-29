@@ -7,6 +7,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /** A planning choice only. It never submits a warehouse order or books a receipt. */
 final class OrderWarehouse {
+  static final Selection OVERSEAS_TAX = new Selection("16181624", "亿觅国际贸易有限公司");
+
   record Selection(String id, String name) {
     boolean selected() { return !id.isEmpty(); }
   }
@@ -42,6 +44,8 @@ final class OrderWarehouse {
   static boolean same(JsonNode left, JsonNode right) { return planned(left).equals(planned(right)); }
 
   static Selection resolve(JsonNode order, JsonNode input, JushuitanService directory) {
+    // Overseas CRM verifies this warehouse at fulfillment. Domestic approval stays independent of its ERP connection.
+    if (BusinessService.isTaxDeclaration(order)) return OVERSEAS_TAX;
     validateDraft(order);
     var choice = planned(order);
     var supplied = selection(input);
@@ -60,6 +64,7 @@ final class OrderWarehouse {
 
   static void apply(ObjectNode order, Selection choice) {
     if (!choice.selected()) return;
+    require(!order.hasNonNull("approvalDraft") || order.path("approvalDraft").isObject(), "订单审批草稿格式无效");
     order.withObject("approvalDraft").put("warehouseId", choice.id()).put("warehouseName", choice.name());
   }
 

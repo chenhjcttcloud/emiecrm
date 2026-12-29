@@ -60,7 +60,7 @@ final class PrepaymentPaymentDetails {
     var details = read(order);
     String method = ReceiptPaymentDetails.method(details), date = ReceiptPaymentDetails.receiptDate(details);
     require(method.equals(order.path("method").asText()), "预收款收款方式汇总与明细不一致");
-    require(input.has("paymentDetails") && same(details, input.path("paymentDetails")), "审批与订单中的预收款明细不一致");
+    require(input.has("paymentDetails") && sameRows(details, input.path("paymentDetails")), "审批与订单中的预收款明细不一致");
     requireCanonical(details, input.path("paymentDetails"));
     require(date.equals(input.path("receiptDate").asText()), "预收款汇总日期须为明细最晚日期");
     result.set("paymentDetails", order.path("paymentDetails").deepCopy());
@@ -79,12 +79,12 @@ final class PrepaymentPaymentDetails {
     return text.toString();
   }
 
-  private static boolean same(JsonNode left, JsonNode right) {
+  static boolean sameRows(JsonNode left, JsonNode right) {
     return left.equals((a, b) -> a.isNumber() && b.isNumber() ? a.decimalValue().compareTo(b.decimalValue()) : a.equals(b) ? 0 : 1, right);
   }
 
   private static void requireCanonical(JsonNode expected, JsonNode actual) {
-    require(actual.isArray() && same(expected, actual), "预收款明细快照格式无效");
+    require(actual.isArray() && sameRows(expected, actual), "预收款明细快照格式无效");
     for (int i = 0; i < actual.size(); i++) {
       var lineNo = actual.get(i).path("lineNo");
       require(lineNo.isIntegralNumber() && lineNo.canConvertToInt() && lineNo.asInt() == i + 1, "预收款明细序号已变化");

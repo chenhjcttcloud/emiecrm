@@ -78,6 +78,7 @@ public class OverseasTaxTransferService {
   public List<ObjectNode> list(Actor actor) {
     actor.require("business.read");
     if (!actor.canDeclareOverseasTax()) return List.of();
+    var allowed = actor.shopRestricted() ? TaxOrderAccess.visibleIds(db.state(false), actor) : java.util.Set.<String>of();
     // Never load queued attachment bodies merely to display the public status list.
     return db.rows("""
         SELECT JSON_EXTRACT(payload,'$.orderId') AS orderId,
@@ -99,7 +100,7 @@ public class OverseasTaxTransferService {
           for (String field : PUBLIC_FIELDS)
             if (row.get(field) != null) result.set(field, db.parse(row.get(field).toString()));
           return result;
-        }).toList();
+        }).filter(record -> !actor.shopRestricted() || allowed.contains(record.path("orderId").asText())).toList();
   }
 
   /** Old clients may read a completed handoff, but cannot bypass domestic approval. */
@@ -110,13 +111,14 @@ public class OverseasTaxTransferService {
     TaxOrderAccess.requireDeclaration(actor);
     return tx.execute(transaction -> {
       var state = db.state(true);
+      if (actor.shopRestricted()) TaxOrderAccess.requireVisible(findOrder(state, orderId), actor);
       var prior = load(orderId, true);
       if (prior != null && actor.name().equals(prior.path("actor").asText())
           && body.path("requestId").asText().equals(prior.path("requestId").asText())) {
         var incoming = findOrder(body.path("data"), orderId);
         require(incoming.equals(prior.path("proposalSnapshot")) || incoming.equals(prior.path("orderSnapshot")),
             "订单已转交海外，不能覆盖原同步内容");
-        return response(state, prior);
+        return TaxOrderAccess.visibleResult(response(state, prior), actor);
       }
       throw new ApiException(409, "海外退税订单已改为先走国内飞书审批，请刷新页面后从国内审批入口提交");
     });
@@ -220,10 +222,12 @@ public class OverseasTaxTransferService {
     if (!configured()) throw new ApiException(503, "海外退税订单同步未配置，请联系管理员");
     return tx.execute(transaction -> {
       var state = db.state(true);
+      if (actor.shopRestricted()) TaxOrderAccess.requireVisible(findOrder(state, orderId), actor);
       var transfer = load(orderId, true); require(transfer != null, "找不到海外退税订单同步记录");
       if (!WORKFLOW.equals(transfer.path("workflow").asText())) {
         if (!"SYNCED".equals(transfer.path("status").asText())) transfer.put("status", "REVIEW_REQUIRED");
         transfer.put("nextAttemptAt", 0).put("message", "旧版转交记录将只核对海外接收情况，不会重复送审；请联系管理员核对");
+        db.jdbc().update("UPDATE overseas_tax_polls SET next_attempt_at=0 WHERE order_id=? AND claim_id IS NULL", orderId);
         store(transfer); return publicRecord(transfer);
       }
       require(domesticApproved(state, transfer), "国内审批尚未通过或原审批已变化，不能重试海外同步");
@@ -236,7 +240,9 @@ public class OverseasTaxTransferService {
     });
   }
 
-  private record Work(String orderId, String claimId, boolean poll, ObjectNode transfer) {}
+  private record Work(String orderId, String claimId, JsonNode envelope) {
+    boolean poll() { return envelope == null; }
+  }
 
   private boolean domesticApproved(JsonNode state, JsonNode transfer) {
     JsonNode order;
@@ -251,28 +257,49 @@ public class OverseasTaxTransferService {
         && transfer.path("requestId").asText().equals(approval.path("uuid").asText());
   }
 
-  private Work claim(String orderId) {
+  // The transfer row is already locked. While claimed, next_attempt_at is the lease expiry.
+  // The first GET honors the previous version's schedule without rewriting the attachment snapshot.
+  private Work claimPoll(String orderId, long now, long firstDue) {
+    var rows = db.rows("SELECT next_attempt_at FROM overseas_tax_polls WHERE order_id=? FOR UPDATE", orderId);
+    long due = rows.isEmpty() ? firstDue : ((Number) rows.getFirst().get("next_attempt_at")).longValue();
+    if (due > now) return null;
+    String token = UUID.randomUUID().toString();
+    db.jdbc().update("""
+        INSERT INTO overseas_tax_polls(order_id,claim_id,next_attempt_at) VALUES(?,?,?) AS incoming
+        ON DUPLICATE KEY UPDATE claim_id=incoming.claim_id,next_attempt_at=incoming.next_attempt_at
+        """, orderId, token, now + LEASE_MS);
+    return new Work(orderId, token, null);
+  }
+
+  private Work claim(String orderId, boolean synced) {
     return tx.execute(transaction -> {
+      if (synced) {
+        var rows = db.rows("""
+            SELECT GREATEST(COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.nextAttemptAt')) AS SIGNED),0),
+                            COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.leaseUntil')) AS SIGNED),0)) AS due
+            FROM overseas_tax_transfers WHERE order_id=? AND status='SYNCED' FOR UPDATE
+            """, orderId);
+        if (rows.isEmpty()) return null;
+        return claimPoll(orderId, System.currentTimeMillis(), ((Number) rows.getFirst().get("due")).longValue());
+      }
       var state = db.state(true);
       var transfer = load(orderId, true);
       if (transfer == null) return null;
-      long now = System.currentTimeMillis(); String status = transfer.path("status").asText();
-      if (transfer.path("nextAttemptAt").asLong() > now || transfer.path("leaseUntil").asLong() > now) return null;
-      boolean legacy = !WORKFLOW.equals(transfer.path("workflow").asText());
-      boolean poll = "SYNCED".equals(status) || legacy;
-      if (!poll && !domesticApproved(state, transfer)) {
+      long now = System.currentTimeMillis();
+      if (transfer.path("leaseUntil").asLong() > now) return null;
+      if ("SYNCED".equals(transfer.path("status").asText()) || !WORKFLOW.equals(transfer.path("workflow").asText()))
+        return claimPoll(orderId, now, transfer.path("nextAttemptAt").asLong());
+      if (transfer.path("nextAttemptAt").asLong() > now) return null;
+      if (!domesticApproved(state, transfer)) {
         transfer.put("status", "BLOCKED").put("message", "国内原审批或订单状态已变化，已暂停海外同步，请联系管理员核对")
             .put("nextAttemptAt", now + 60_000);
         store(transfer); return null;
       }
-      if (legacy && !"SYNCED".equals(status)) {
-        transfer.put("status", "REVIEW_REQUIRED").put("message", "旧版转交记录仅核对海外接收情况，待人工核对国内审批");
-      }
       String claimId = UUID.randomUUID().toString();
       transfer.put("claimId", claimId).put("leaseUntil", now + LEASE_MS);
-      if (!poll) transfer.put("status", "SENDING").put("attempts", transfer.path("attempts").asInt() + 1);
+      transfer.put("status", "SENDING").put("attempts", transfer.path("attempts").asInt() + 1);
       store(transfer);
-      return new Work(orderId, claimId, poll, transfer.deepCopy());
+      return new Work(orderId, claimId, transfer.path("envelope"));
     });
   }
 
@@ -288,8 +315,14 @@ public class OverseasTaxTransferService {
   // HTTP waits run on a dedicated worker, away from the existing Feishu and ERP schedulers.
   public void dispatch() {
     if (!configured()) return;
-    for (var row : db.rows("SELECT order_id FROM overseas_tax_transfers WHERE COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.nextAttemptAt')) AS UNSIGNED),0)<=? ORDER BY updated_at LIMIT 20", System.currentTimeMillis())) {
-      Work work = claim(row.get("order_id").toString());
+    for (var row : db.rows("""
+        SELECT t.order_id,t.status,COALESCE(p.next_attempt_at,
+          GREATEST(COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.nextAttemptAt')) AS SIGNED),0),
+                   COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.leaseUntil')) AS SIGNED),0))) AS due
+        FROM overseas_tax_transfers t LEFT JOIN overseas_tax_polls p ON p.order_id=t.order_id
+        HAVING due<=? ORDER BY due,t.updated_at,t.order_id LIMIT 20
+        """, System.currentTimeMillis())) {
+      Work work = claim(row.get("order_id").toString(), "SYNCED".equals(row.get("status")));
       if (work != null) deliver(work);
     }
   }
@@ -301,7 +334,7 @@ public class OverseasTaxTransferService {
       var builder = HttpRequest.newBuilder(endpoint(suffix)).timeout(Duration.ofMillis(timeout))
           .header("X-CRM-Sync-Key", syncKey).header("Accept", "application/json");
       HttpRequest request = work.poll() ? builder.GET().build() : builder.header("Content-Type", "application/json")
-          .POST(HttpRequest.BodyPublishers.ofString(db.encode(work.transfer().path("envelope")), StandardCharsets.UTF_8)).build();
+          .POST(HttpRequest.BodyPublishers.ofString(db.encode(work.envelope()), StandardCharsets.UTF_8)).build();
       var pending = http.sendAsync(request, ignored -> new LimitedResponseBody());
       HttpResponse<byte[]> response;
       try { response = pending.get(timeout, TimeUnit.MILLISECONDS); }
@@ -347,7 +380,15 @@ public class OverseasTaxTransferService {
   private void finish(Work work, JsonNode response, String error) {
     tx.executeWithoutResult(transaction -> {
       var current = load(work.orderId(), true);
-      if (current == null || !work.claimId().equals(current.path("claimId").asText())) return;
+      if (current == null) return;
+      long next = System.currentTimeMillis() + (error != null && !work.poll() ? 30_000 : 60_000);
+      if (work.poll()) {
+        int released = db.jdbc().update("""
+            UPDATE overseas_tax_polls SET claim_id=NULL,next_attempt_at=? WHERE order_id=? AND claim_id=?
+            """, next, work.orderId(), work.claimId());
+        if (released != 1) return; // A later worker reclaimed the expired lease.
+      } else if (!work.claimId().equals(current.path("claimId").asText())) return;
+      var previous = publicRecord(current);
       current.remove(List.of("leaseUntil", "claimId"));
       if (error == null) {
         String priorTarget = current.path("targetOrderId").asText();
@@ -355,14 +396,16 @@ public class OverseasTaxTransferService {
           throw new ApiException("海外来源单关联发生冲突，请联系管理员核对");
         current.put("status", "SYNCED").put("targetOrderId", response.path("orderId").asText())
             .put("targetStatus", response.path("status").asText()).put("approvalStatus", response.path("approvalStatus").asText())
-            .put("message", response.path("message").asText("已同步海外 CRM，沿用国内审批结果，无需海外再次订单审批"))
-            .put("nextAttemptAt", System.currentTimeMillis() + 60_000);
+            .put("message", response.path("message").asText("已同步海外 CRM，沿用国内审批结果，无需海外再次订单审批"));
         if (response.has("domesticApprovalStatus"))
           current.put("domesticApprovalStatus", response.path("domesticApprovalStatus").asText());
       } else {
         if (!work.poll()) current.put("status", "FAILED");
-        current.put("message", error).put("nextAttemptAt", System.currentTimeMillis() + (work.poll() ? 60_000 : 30_000));
+        else if (!"SYNCED".equals(current.path("status").asText())) current.put("status", "REVIEW_REQUIRED");
+        current.put("message", error);
       }
+      if (work.poll() && previous.equals(publicRecord(current))) return;
+      current.put("nextAttemptAt", next);
       store(current);
     });
   }

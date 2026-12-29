@@ -26,12 +26,14 @@ public class SalesService {
   private final CrmRepository db;
   private final DashboardService dashboard;
   private final SalesTargetScopeService scopes;
+  private final RetailReportService retailReports;
   @Value("${CRM_JST_ENV:sandbox}") private String environment = "sandbox";
 
-  public SalesService(CrmRepository db, DashboardService dashboard, SalesTargetScopeService scopes) {
+  public SalesService(CrmRepository db, DashboardService dashboard, SalesTargetScopeService scopes, RetailReportService retailReports) {
     this.db = db;
     this.dashboard = dashboard;
     this.scopes = scopes;
+    this.retailReports = retailReports;
   }
 
   private static YearMonth month(String value) {
@@ -82,6 +84,9 @@ public class SalesService {
   private Snapshot snapshot(Actor actor) {
     var state = db.state(false);
     var hiddenIds = TaxOrderAccess.hiddenIds(state, actor);
+    if (actor.canViewOverseasTax() && !actor.canDeclareOverseasTax())
+      for (var order : state.path("orders"))
+        if (TaxOrderAccess.readOnlyTaxOrder(order, actor)) hiddenIds.remove(order.path("id").asText());
     var customers = index(state.path("customers"));
     var names = new HashMap<String, String>();
     var ambiguous = new HashSet<String>();
@@ -92,6 +97,7 @@ public class SalesService {
     ambiguous.forEach(names::remove);
     var orders = index(state.path("orders"));
     orders.keySet().removeAll(hiddenIds);
+    SalesReportAccess.limitCustomers(actor, orders.values(), customers, names);
     var effective = new HashMap<String, JsonNode>();
     var shipments = new HashMap<String, JsonNode>();
     for (var row : db.rows("SELECT order_id,payload FROM jst_shipments")) {
@@ -117,8 +123,7 @@ public class SalesService {
   }
 
   private static String customerId(JsonNode record, Snapshot snapshot) {
-    String id = record.path("customerId").asText();
-    return id.isBlank() ? snapshot.names().getOrDefault(record.path("customer").asText(), "") : id;
+    return SalesReportAccess.customerId(record, snapshot.names());
   }
 
   private static String customerName(JsonNode record, String id, Snapshot snapshot) {
@@ -169,7 +174,7 @@ public class SalesService {
     catch (IllegalArgumentException ignored) { return null; }
   }
 
-  private static LocalDate orderDate(JsonNode order, Set<String> warnings) {
+  static LocalDate orderDate(JsonNode order, Set<String> warnings) {
     if (!"jushuitan-settlement".equals(order.path("source").asText())) return date(order.path("created").asText());
     var start = date(order.path("settlement").path("periodStart").asText());
     var end = date(order.path("settlement").path("periodEnd").asText());
@@ -182,11 +187,53 @@ public class SalesService {
 
   @Transactional(readOnly = true)
   public Map<String, Object> items(int page, int pageSize, String q, String selectedMonth, String owner, String selectedCustomer, Actor actor) {
-    actor.require("business.read");
     validate(page, pageSize, q, owner, selectedCustomer);
+    var report = itemReport(q, selectedMonth, owner, selectedCustomer, actor);
+    var matched = report.rows();
+    var warnings = report.warnings();
+    var snapshot = report.snapshot();
+    boolean showCosts = actor.permissions().contains("business.read");
+    BigDecimal quantity = BigDecimal.ZERO, amount = ZERO, cost = ZERO, profit = ZERO;
+    boolean completeCosts = true;
+    int unpriced = 0;
+    for (var row : matched) {
+      quantity = quantity.add(new BigDecimal(row.get("qty").toString()));
+      if (row.get("amount") == null) unpriced++;
+      else amount = amount.add(new BigDecimal(row.get("amount").toString()));
+      if (row.get("cost") == null) completeCosts = false;
+      else { cost = cost.add(new BigDecimal(row.get("cost").toString())); profit = profit.add(new BigDecimal(row.get("profit").toString())); }
+    }
+    if (showCosts && !completeCosts && unpriced == 0) warnings.add("部分成交明细未记录成交时单位成本，成本与利润汇总暂不展示；不使用当前商品成本倒推历史利润。");
+    var summary = new LinkedHashMap<String, Object>();
+    summary.put("quantity", quantity.stripTrailingZeros().toPlainString());
+    summary.put("amount", unpriced > 0 && unpriced == matched.size() ? null : money(amount));
+    if (unpriced > 0) summary.put("unpricedCount", unpriced);
+    if (showCosts) {
+      summary.put("cost", completeCosts ? money(cost) : null);
+      summary.put("profit", completeCosts ? money(profit) : null);
+    }
+    var result = page(matched, page, pageSize); result.put("summary", summary); result.put("options", options(snapshot)); result.put("warnings", new ArrayList<>(warnings));
+    return result;
+  }
+
+  @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+  public byte[] exportItems(String q, String month, String owner, String customer, boolean costs, Actor actor) {
+    validate(1, 100, q, owner, customer);
+    var report = itemReport(q, month, owner, customer, actor);
+    var snapshot = report.snapshot();
+    return OrderWorkbook.items(report.rows(), snapshot.orders(), snapshot.shipments(),
+        actor.canReadOrders(), costs && actor.permissions().contains("business.read"));
+  }
+
+  private record ItemReport(List<Map<String, Object>> rows, Snapshot snapshot, Set<String> warnings) {}
+
+  private ItemReport itemReport(String q, String selectedMonth, String owner, String selectedCustomer, Actor actor) {
+    boolean showCosts = actor.permissions().contains("business.read");
+    if (!showCosts) actor.require("order.items.read");
     var period = selectedMonth.isEmpty() ? null : month(selectedMonth);
     String query = q.trim().toLowerCase(Locale.ROOT);
     var snapshot = snapshot(actor);
+    var settlementItems = SettlementItems.load(db, environment, actor, snapshot.orders().values());
     var warnings = new LinkedHashSet<String>();
     var matched = new ArrayList<Map<String, Object>>();
     for (var order : snapshot.orders().values()) {
@@ -202,56 +249,85 @@ public class SalesService {
       String fulfillmentWarning = CreditFulfillmentView.message(order, shipment, approval);
       if (!fulfillmentWarning.isEmpty()) warnings.add("订单 " + orderNumber + "：" + fulfillmentWarning);
       var effective = snapshot.effective().getOrDefault(id, order);
-      var lines = effective.has("items") ? effective.path("items") : order.path("items");
-      if (!lines.isArray() || lines.isEmpty()) {
-        warnings.add("订单 " + orderNumber + " 未记录逐商品成交明细，未虚构商品数量及单价。");
-        continue;
+      var rows = productRows(order, shipment, effective, settlementItems.get(id), snapshot.products(), showCosts, warnings);
+      int position = 0;
+      for (var row : rows) {
+        row.put("id", id + ":" + position++); row.put("orderId", id); row.put("customerId", cid);
+        row.put("orderNumber", orderNumber);
+        row.put("customer", customerName(order, cid, snapshot)); row.put("owner", signer);
+        row.put("status", order.path("status").asText()); row.put("date", day == null ? null : day.toString());
+        row.putAll(CreditFulfillmentView.fields(order, shipment, approval));
+        if (matches(query, OrderNumbers.searchText(order), row.get("orderId"), row.get("orderNumber"), row.get("customer"), row.get("owner"), row.get("product"), row.get("productId"), row.get("code"), row.get("sku"), row.get("model"), row.get("barcode"), row.get("soId"), row.get("status"))) matched.add(row);
       }
-      var rows = new ArrayList<Map<String, Object>>();
-      BigDecimal sum = ZERO, total;
-      try {
-        total = decimal(effective.hasNonNull("total") ? effective.path("total") : order.path("total"), 2, false).setScale(2);
-        int position = 0;
-        for (var line : lines) {
-          var qty = decimal(line.path("qty"), 6, false);
-          if (qty.signum() <= 0) throw new IllegalArgumentException();
-          var price = decimal(line.path("price"), LegacyHistoryViews.historical(order) ? 30 : 6, false);
-          if (!LegacyHistoryViews.historical(order) && price.compareTo(new BigDecimal("999999999999.99")) > 0)
-            throw new IllegalArgumentException();
-          var lineAmount = qty.multiply(price).setScale(2, RoundingMode.HALF_UP);
-          String productId = line.path("product").asText();
-          if (productId.isBlank()) throw new IllegalArgumentException();
-          var product = snapshot.products().get(productId);
-          var row = new LinkedHashMap<String, Object>();
-          row.put("id", id + ":" + position++); row.put("orderId", id); row.put("customerId", cid);
-          row.put("orderNumber", orderNumber);
-          row.put("customer", customerName(order, cid, snapshot)); row.put("owner", signer);
-          row.put("status", order.path("status").asText()); row.put("date", day == null ? null : day.toString());
-          row.putAll(CreditFulfillmentView.fields(order, shipment, approval));
-          row.put("productId", productId);
-          row.put("product", product == null ? Optional.ofNullable(text(line, "name")).orElse(productId) : product.path("name").asText(productId));
-          row.put("code", product == null ? null : text(product, "code"));
-          row.put("model", product == null ? null : text(product, "model"));
-          if (LegacyHistoryViews.historical(order)) {
-            if (text(line, "name") != null) row.put("product", text(line, "name"));
-            if (text(line, "model") != null) row.put("model", text(line, "model"));
-            if (text(line, "sku") != null) row.put("code", text(line, "sku"));
-            if (LegacyHistoryViews.reportingExcluded(order)) warnings.add("部分历史单据与现有订单可能重复，明细保留供核对，业绩看板暂不重复计入。");
-          }
-          row.put("barcode", text(line, "barcode") != null ? text(line, "barcode") : product == null ? null : text(product, "barcode"));
-          row.put("listedOn", product == null ? null : text(product, "listedOn"));
-          row.put("qty", qty.stripTrailingZeros().toPlainString());
-          row.put("price", LegacyHistoryViews.historical(order) ? price.toPlainString()
-              : price.setScale(Math.max(2, price.scale())).toPlainString());
-          row.put("amount", lineAmount);
+    }
+    matched.sort(Comparator.<Map<String, Object>, String>comparing(row -> Objects.toString(row.get("date"), "")).reversed()
+        .thenComparing(row -> row.get("id").toString()));
+    return new ItemReport(matched, snapshot, warnings);
+  }
+
+  // The paged report and both Excel views share ERP lines, freight exclusion and discount allocation.
+  static List<Map<String, Object>> productRows(JsonNode order, JsonNode shipment, JsonNode effective, JsonNode linked,
+                                               Map<String, JsonNode> products, boolean showCosts, Set<String> warnings) {
+    String orderNumber = OrderNumbers.display(order);
+    var lines = effective.has("items") ? effective.path("items") : order.path("items");
+    boolean settlement = (!lines.isArray() || lines.isEmpty()) && linked != null;
+    if (settlement) lines = linked;
+    if (!lines.isArray() || lines.isEmpty()) {
+      warnings.add("订单 " + orderNumber + " 未记录逐商品成交明细，未虚构商品数量及单价。");
+      return List.of();
+    }
+    var rows = new ArrayList<Map<String, Object>>();
+    BigDecimal sum = ZERO, total;
+    try {
+      total = settlement ? ZERO : decimal(effective.hasNonNull("total") ? effective.path("total") : order.path("total"), 2, false).setScale(2);
+      for (var line : lines) {
+        var qty = decimal(line.path("qty"), 6, false);
+        if (qty.signum() <= 0) throw new IllegalArgumentException();
+        var row = new LinkedHashMap<String, Object>();
+        row.put("qty", qty.stripTrailingZeros().toPlainString());
+        if (settlement) {
+          row.put("source", "jushuitan-settlement");
+          row.put("product", text(line, "name")); row.put("code", text(line, "sku"));
+          row.put("soId", text(line, "soId")); row.put("shippedOn", text(line, "shippedOn"));
+          row.put("price", null); row.put("amount", null);
+          rows.add(row);
+          continue;
+        }
+        var price = decimal(line.path("price"), LegacyHistoryViews.historical(order) ? 30 : 6, false);
+        if (!LegacyHistoryViews.historical(order) && price.compareTo(new BigDecimal("999999999999.99")) > 0)
+          throw new IllegalArgumentException();
+        var lineAmount = qty.multiply(price).setScale(2, RoundingMode.HALF_UP);
+        String productId = line.path("product").asText();
+        if (productId.isBlank() && text(line, "name") == null && text(line, "sku") == null) throw new IllegalArgumentException();
+        var product = products.get(productId);
+        row.put("productId", productId);
+        row.put("product", product == null ? Optional.ofNullable(text(line, "name")).orElse(productId.isBlank() ? text(line, "sku") : productId) : product.path("name").asText(productId));
+        row.put("code", product == null ? null : text(product, "code"));
+        row.put("model", product == null ? null : text(product, "model"));
+        String sku = LegacyHistoryViews.historical(order) ? text(line, "sku") : null;
+        if (sku == null && product != null) sku = text(product, "jstSku");
+        if (sku == null) sku = text(line, "sku");
+        if (sku != null) row.put("sku", sku);
+        if (LegacyHistoryViews.historical(order)) {
+          if (text(line, "name") != null) row.put("product", text(line, "name"));
+          if (text(line, "model") != null) row.put("model", text(line, "model"));
+          if (text(line, "sku") != null) row.put("code", text(line, "sku"));
+          if (LegacyHistoryViews.reportingExcluded(order)) warnings.add("部分历史单据与现有订单可能重复，明细保留供核对，业绩看板暂不重复计入。");
+        }
+        row.put("barcode", text(line, "barcode") != null ? text(line, "barcode") : product == null ? null : text(product, "barcode"));
+        row.put("listedOn", product == null ? null : text(product, "listedOn"));
+        row.put("price", LegacyHistoryViews.historical(order) ? price.toPlainString()
+            : price.setScale(Math.max(2, price.scale())).toPlainString());
+        row.put("amount", lineAmount);
+        if (showCosts) {
           var cost = unitCost(line);
           row.put("unitCost", money(cost)); row.put("cost", cost == null ? null : money(qty.multiply(cost)));
-          sum = sum.add(lineAmount); rows.add(row);
         }
-        // Native credit-change approvals preserve freight separately from the goods contract.
-        // Freight contributes to receivables, but must not become revenue on the last product row.
-        if (ApprovedCreditExecution.trusted(shipment, order))
-          total = total.subtract(effective.hasNonNull("freight") ? decimal(effective.path("freight"), 2, false) : ZERO);
+        sum = sum.add(lineAmount); rows.add(row);
+      }
+      if (!settlement && "销售订单".equals(order.path("type").asText())) {
+        // Exclude freight before allocating line rounding and order discounts.
+        total = total.subtract(DashboardService.salesFreight(order, shipment));
         var difference = total.subtract(sum);
         if (difference.abs().compareTo(new BigDecimal(rows.size()).movePointLeft(2)) > 0)
           warnings.add("订单 " + orderNumber + " 的商品计算合计与执行总额存在差额，已从末行起分配，请核对折扣或费用。");
@@ -262,35 +338,20 @@ public class SalesService {
           row.put("amount", current.add(applied)); difference = difference.subtract(applied);
         }
         if (difference.signum() != 0) throw new IllegalArgumentException();
-      } catch (IllegalArgumentException error) { warnings.add("订单 " + orderNumber + " 商品数量、单价或执行金额异常，暂未展开。"); continue; }
-      for (var row : rows) {
-        var lineAmount = (BigDecimal) row.get("amount");
-        row.put("amount", money(lineAmount));
-        row.put("profit", row.get("cost") == null ? null : money(lineAmount.subtract(new BigDecimal(row.get("cost").toString()))));
-        if (matches(query, OrderNumbers.searchText(order), row.get("orderId"), row.get("orderNumber"), row.get("customer"), row.get("owner"), row.get("product"), row.get("productId"), row.get("code"), row.get("model"), row.get("barcode"), row.get("status"))) matched.add(row);
       }
+    } catch (IllegalArgumentException error) { warnings.add("订单 " + orderNumber + " 商品数量、单价或执行金额异常，暂未展开。"); return List.of(); }
+    for (var row : rows) {
+      var lineAmount = (BigDecimal) row.get("amount");
+      row.put("amount", money(lineAmount));
+      if (showCosts) row.put("profit", row.get("cost") == null ? null : money(lineAmount.subtract(new BigDecimal(row.get("cost").toString()))));
     }
-    matched.sort(Comparator.<Map<String, Object>, String>comparing(row -> Objects.toString(row.get("date"), "")).reversed()
-        .thenComparing(row -> row.get("id").toString()));
-    BigDecimal quantity = BigDecimal.ZERO, amount = ZERO, cost = ZERO, profit = ZERO;
-    boolean completeCosts = true;
-    for (var row : matched) {
-      quantity = quantity.add(new BigDecimal(row.get("qty").toString())); amount = amount.add(new BigDecimal(row.get("amount").toString()));
-      if (row.get("cost") == null) completeCosts = false;
-      else { cost = cost.add(new BigDecimal(row.get("cost").toString())); profit = profit.add(new BigDecimal(row.get("profit").toString())); }
-    }
-    if (!completeCosts) warnings.add("部分成交明细未记录成交时单位成本，成本与利润汇总暂不展示；不使用当前商品成本倒推历史利润。");
-    var summary = new LinkedHashMap<String, Object>();
-    summary.put("quantity", quantity.stripTrailingZeros().toPlainString()); summary.put("amount", money(amount));
-    summary.put("cost", completeCosts ? money(cost) : null); summary.put("profit", completeCosts ? money(profit) : null);
-    var result = page(matched, page, pageSize); result.put("summary", summary); result.put("options", options(snapshot)); result.put("warnings", new ArrayList<>(warnings));
-    return result;
+    return rows;
   }
 
   @Transactional(readOnly = true)
   public Map<String, Object> receipts(int page, int pageSize, String q, String selectedMonth, String owner,
                                       String selectedCustomer, String method, Actor actor) {
-    actor.require("business.read");
+    if (!actor.permissions().contains("business.read")) actor.require("payment.read");
     validate(page, pageSize, q, owner, selectedCustomer);
     return receiptReport(page, pageSize, q, selectedMonth, owner, selectedCustomer, method, true, actor);
   }
@@ -298,7 +359,7 @@ public class SalesService {
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
   public Map<String, Object> exportReceipts(String q, String selectedMonth, String owner,
                                            String selectedCustomer, String method, Actor actor) {
-    actor.require("business.read");
+    if (!actor.permissions().contains("business.read")) actor.require("payment.read");
     validate(1, 100, q, owner, selectedCustomer);
     return receiptReport(1, 100, q, selectedMonth, owner, selectedCustomer, method, false, actor);
   }
@@ -309,13 +370,14 @@ public class SalesService {
     var period = selectedMonth.isEmpty() ? null : month(selectedMonth);
     String query = q.trim().toLowerCase(Locale.ROOT);
     var snapshot = snapshot(actor);
+    var settlementItems = SettlementItems.load(db, environment, actor, snapshot.orders().values());
     var warnings = new LinkedHashSet<String>();
     var matched = new ArrayList<Map<String, Object>>();
     var customerOptions = new LinkedHashMap<String, String>();
-    snapshot.customers().forEach((id, customer) -> customerOptions.put(id, customer.path("name").asText()));
+    if (actor.permissions().contains("business.read")) snapshot.customers().forEach((id, customer) -> customerOptions.put(id, customer.path("name").asText()));
     var receipts = LegacyHistoryViews.receipts(db);
-    // Keep genuinely unlinked history, but never expose hidden orders via the orphan fallback.
-    receipts.removeIf(receipt -> snapshot.hiddenIds().contains(receipt.path("order").asText()));
+    var access = new ReceiptVisibility(db, actor, snapshot.orders().keySet());
+    receipts.removeIf(receipt -> !SalesReportAccess.receiptVisible(actor, receipt, snapshot.hiddenIds(), snapshot.orders()));
     for (var receipt : receipts) {
       String id = receipt.path("customerId").asText();
       if (!id.isBlank()) customerOptions.putIfAbsent(id, customerName(receipt, id, snapshot));
@@ -407,10 +469,16 @@ public class SalesService {
         warnings.add("历史流水已包含在截至2026-12-09的期初余额中，仅展示原收款记录，不再次增加或扣减当前余额。");
       }
       row.put("operator", receipt.path("operator").asText());
-      row.put("approvalId", text(receipt, "approvalId"));
-      row.put("paymentLineNo", receipt.path("paymentLineNo").isIntegralNumber() ? receipt.path("paymentLineNo").asInt() : null);
-      row.put("note", receipt.path("note").asText());
+      if (access.batchVisible(receipt)) {
+        row.put("approvalId", text(receipt, "approvalId"));
+        row.put("paymentLineNo", receipt.path("paymentLineNo").isIntegralNumber() ? receipt.path("paymentLineNo").asInt() : null);
+        row.put("note", receipt.path("note").asText());
+      }
       var products = BusinessService.receiptItems(receipt, origin, snapshot.products());
+      if (products.path("items").isEmpty() && settlementItems.containsKey(orderId)) {
+        products.set("items", settlementItems.get(orderId));
+        products.put("itemsSource", "settlement");
+      }
       row.put("recordedOrderNumber", text(products, "recordedOrderNumber"));
       row.put("items", products.path("items")); row.put("itemsSource", products.path("itemsSource").asText());
       var orderDay = origin == null ? null : orderDate(origin, warnings);
@@ -437,17 +505,13 @@ public class SalesService {
     return result;
   }
 
-  private TreeSet<String> owners(Actor actor, List<Map<String, Object>> targets) {
-    return owners(actor, targets, null);
-  }
-
-  private TreeSet<String> owners(Actor actor, List<Map<String, Object>> targets, JsonNode preloadedState) {
+  private TreeSet<String> managedOwners(Actor actor, List<Map<String, Object>> targets, JsonNode state) {
     var owners = new TreeSet<String>();
-    for (var row : db.rows(OWNERS)) if (row.get("owner") != null && !row.get("owner").toString().isBlank()) owners.add(row.get("owner").toString());
-    JsonNode state = preloadedState == null ? db.state(false) : preloadedState;
     for (var order : state.path("orders"))
       if (TaxOrderAccess.visible(order, actor) && activeOrder(order) && !order.path("owner").asText().isBlank())
         owners.add(order.path("owner").asText());
+    // Target administrators still need to maintain goals for people with no orders yet.
+    for (var row : db.rows(OWNERS)) if (row.get("owner") != null && !row.get("owner").toString().isBlank()) owners.add(row.get("owner").toString());
     for (var row : db.rows("SELECT DISTINCT owner FROM sales_targets ORDER BY owner"))
       if (row.get("owner") != null && !row.get("owner").toString().isBlank()) owners.add(row.get("owner").toString());
     for (var target : targets)
@@ -455,52 +519,82 @@ public class SalesService {
     return owners;
   }
 
-  private static Map<String, Object> target(String month, String owner, Map<String, Object> stored) {
+  private static Map<String, Object> target(String month, String owner, Map<String, Object> stored, boolean includeAudit) {
     var row = new LinkedHashMap<String, Object>();
     row.put("month", month); row.put("owner", owner);
     row.put("amount", stored == null || stored.get("amount") == null ? null : money(new BigDecimal(stored.get("amount").toString())));
+    if (!includeAudit) return row;
     row.put("revision", stored == null ? 0L : ((Number) stored.get("revision")).longValue());
     row.put("updatedAt", stored == null ? null : stored.get("updated_at")); row.put("updatedBy", stored == null ? null : stored.get("updated_by"));
     return row;
   }
 
+  private record RankedTarget(Map<String, Object> row, BigDecimal achieved, BigDecimal goal) {
+    int compareCompletion(RankedTarget other) {
+      if (goal == null || other.goal == null) return Boolean.compare(goal == null, other.goal == null);
+      if (goal.signum() == 0 || other.goal.signum() == 0) return Integer.compare(other.goal.signum(), goal.signum());
+      // Compare the exact ratios before rounding for display. Stable ties retain the roster's name order.
+      return other.achieved.multiply(goal).compareTo(achieved.multiply(other.goal));
+    }
+  }
+
   @Transactional(readOnly = true)
-  @SuppressWarnings("unchecked")
   public Map<String, Object> targets(String selectedMonth, Actor actor) {
     actor.require("business.read");
     String key = month(selectedMonth).toString();
     var scope = scopes.snapshot();
+    boolean departmentOnly = !actor.permissions().contains("dashboard.targets.manage");
+    var roster = departmentOnly ? scope.rosterFor(actor) : Optional.<SalesTargetScopeService.DepartmentRoster>empty();
+    var departments = departmentOnly
+        ? roster.stream().map(team -> Map.of("id", team.id(), "name", team.name())).toList()
+        : scope.selectableDepartments();
+    var owners = new TreeSet<String>();
+    var rows = new ArrayList<Map<String, Object>>();
+    var result = new LinkedHashMap<String, Object>();
+    result.put("month", key); result.put("rows", rows);
+    result.put("options", Map.of("owners", owners, "departments", departments));
+    var warnings = new LinkedHashSet<String>();
+    result.put("warnings", warnings);
+    if (departmentOnly) {
+      result.put("departmentOnly", true);
+      result.put("scope", Map.of("mode", "department", "departmentIds", departments.stream().map(d -> d.get("id")).toList()));
+      if (roster.isEmpty()) {
+        result.put("departmentStatus", actor.departmentId() == null || actor.departmentId().isBlank() ? "unassigned" : "excluded");
+        return result;
+      }
+      owners.addAll(roster.get().owners());
+      if (owners.isEmpty()) return result;
+    } else {
+      result.put("scope", scope.metadata());
+    }
     var stored = db.rows(TARGETS, key);
     var state = db.state(false);
-    var owners = owners(actor, stored, state);
+    if (!departmentOnly) owners.addAll(managedOwners(actor, stored, state));
     var configured = new HashMap<String, Map<String, Object>>();
     stored.forEach(row -> configured.put(row.get("owner").toString(), row));
-    var report = dashboard.salesReport(key, "", "", scope, actor, state);
-    var warnings = new LinkedHashSet<String>((Collection<String>) report.get("warnings"));
-    var achieved = new HashMap<String, BigDecimal>(); var settled = new HashMap<String, BigDecimal>();
-    for (var order : (List<Map<String, Object>>) report.get("orders")) {
-      String owner = Objects.toString(order.get("owner"), "");
-      if (owner.isBlank()) {
-        warnings.add("部分已批准订单缺少签单人，仍计入公司业绩，未分配到个人目标。");
-        continue;
-      }
-      owners.add(owner);
-      achieved.merge(owner, new BigDecimal(order.get("total").toString()), BigDecimal::add);
-      settled.merge(owner, new BigDecimal(order.get("paid").toString()), BigDecimal::add);
-    }
-    var rows = new ArrayList<Map<String, Object>>();
     owners.removeIf(owner -> !scope.includes(owner));
+    var actuals = dashboard.personnelPerformance(key, state, owners, warnings);
+    var flagshipSales = owners.contains(RetailReportService.FLAGSHIP_SALES_OWNER)
+        ? retailReports.flagshipSales(YearMonth.parse(key)) : ZERO;
+    var ranked = new ArrayList<RankedTarget>(owners.size());
     for (String owner : owners) {
-      var row = target(key, owner, configured.get(owner));
+      var row = target(key, owner, configured.get(owner), !departmentOnly);
       row.putAll(scope.department(owner));
-      var orderAmount = achieved.getOrDefault(owner, ZERO); var settledAmount = settled.getOrDefault(owner, ZERO);
+      var actual = actuals.getOrDefault(owner, new DashboardService.PersonnelActuals(ZERO, ZERO));
+      var orderAmount = actual.goods(); var settledAmount = actual.paid();
+      if (RetailReportService.FLAGSHIP_SALES_OWNER.equals(owner) && flagshipSales.signum() != 0) {
+        orderAmount = orderAmount.add(flagshipSales);
+        row.put("flagshipSales", money(flagshipSales));
+      }
       var goal = row.get("amount") == null ? null : new BigDecimal(row.get("amount").toString());
       row.put("orderAmount", money(orderAmount)); row.put("settledAmount", money(settledAmount));
       row.put("remaining", goal == null ? null : money(goal.subtract(orderAmount).max(ZERO)));
       row.put("progress", goal == null || goal.signum() == 0 ? null : orderAmount.multiply(new BigDecimal("100")).divide(goal, 2, RoundingMode.HALF_UP));
-      rows.add(row);
+      ranked.add(new RankedTarget(row, orderAmount, goal));
     }
-    return Map.of("month", key, "rows", rows, "options", Map.of("owners", owners, "departments", scope.selectableDepartments()), "scope", scope.metadata(), "warnings", new ArrayList<>(warnings));
+    ranked.sort(RankedTarget::compareCompletion);
+    ranked.forEach(target -> rows.add(target.row()));
+    return result;
   }
 
   @Transactional(isolation = Isolation.REPEATABLE_READ)
@@ -508,7 +602,7 @@ public class SalesService {
     actor.require("dashboard.targets.manage");
     String key = month(body.path("month").asText()).toString(), owner = body.path("owner").asText();
     require(!owner.isBlank() && owner.length() <= 191, "请选择有效签单人");
-    require(owners(actor, db.rows(TARGETS, key)).contains(owner), "签单人不存在，请刷新后从已有签单人中选择");
+    require(managedOwners(actor, db.rows(TARGETS, key), db.state(false)).contains(owner), "签单人不存在，请刷新后从已有签单人中选择");
     String raw = body.path("amount").asText();
     require(raw.matches("[0-9]{1,12}(?:\\.[0-9]{1,2})?"), "目标金额须为非负数，最多12位整数和两位小数");
     var amount = new BigDecimal(raw).setScale(2);
@@ -520,13 +614,13 @@ public class SalesService {
     if (!scope.includes(owner)) throw new ApiException(409, "该人员不在当前目标统计范围，请联系管理员调整部门范围");
     db.jdbc().update("INSERT IGNORE INTO sales_targets(month_key,owner,amount,revision,updated_at,updated_by) VALUES(?,?,NULL,0,NULL,NULL)", key, owner);
     var locked = db.rows(TARGETS + " AND owner=? FOR UPDATE", key, owner);
-    var before = target(key, owner, locked.isEmpty() ? null : locked.getFirst());
+    var before = target(key, owner, locked.isEmpty() ? null : locked.getFirst(), true);
     if (((Number) before.get("revision")).longValue() != revision) throw new ApiException(409, "销售业绩目标已被其他人更新，请刷新后重试");
     int changed = db.jdbc().update("UPDATE sales_targets SET amount=?,revision=revision+1,updated_at=?,updated_by=? WHERE month_key=? AND owner=? AND revision=?",
         amount, CrmRepository.now(), actor.name(), key, owner, revision);
     if (changed != 1) throw new ApiException(409, "销售业绩目标已被其他人更新，请刷新后重试");
     var saved = db.rows(TARGETS + " AND owner=?", key, owner);
-    var after = target(key, owner, saved.getFirst());
+    var after = target(key, owner, saved.getFirst(), true);
     var detail = db.object().put("type", "SALES_TARGET_CHANGED").put("month", key).put("owner", owner);
     detail.set("before", db.tree(before)); detail.set("after", db.tree(after));
     db.audit(actor.name(), "设置销售业绩目标 " + key + " / " + owner, detail);

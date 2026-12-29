@@ -94,6 +94,30 @@ class FeishuSalesApprovalDatabaseTest {
     verify(client).create(eq("fixture-template"), eq("ou_sales"), eq(savedUuid), any(ArrayNode.class));
   }
 
+  @Test void customerFreightIsFrozenInBothSubmissionsAndCannotChangeOnReplay() throws Exception {
+    var input = request();
+    var order = order(input.path("data")).put("freight", 6.18).put("total", 30.18);
+    order.putObject("approvalDraft").put("creditFulfillment", true).put("shopId", "15").put("shopName", "店铺")
+        .put("recipientName", "隔离收件人").put("recipientPhone", "00000000000")
+        .put("recipientAddress", "广东省深圳市龙岗区隔离测试路10号");
+    service.createAndSubmit("o1", input, writer);
+    var task = creditTask();
+    var approval = record();
+    assertEquals("6.18", currentOrder().path("freight").asText());
+    assertEquals("6.18", task.at("/orderSnapshot/freight").asText());
+    assertEquals("6.18", approval.at("/orderSnapshot/freight").asText());
+    assertTrue(approval.path("form").toString().contains("运费：6.18 元"));
+    assertEquals("30.18", task.at("/orderSnapshot/total").asText());
+    assertEquals(0, currentOrder().path("paid").asInt());
+    service.createAndSubmit("o1", input.deepCopy(), writer);
+    var changed = input.deepCopy();
+    order(changed.path("data")).put("freight", 7).put("total", 31);
+    assertEquals(409, assertThrows(ApiException.class, () -> service.createAndSubmit("o1", changed, writer)).status());
+    assertEquals(task, creditTask());
+    assertEquals(approval, record());
+    verify(client, never()).create(any(), any(), any(), any());
+  }
+
   @ParameterizedTest @ValueSource(strings={"unified", "legacy"})
   void numberedOrderOutboxAndFrozenShipmentKeepTheirIdentityThroughRetryAndRestore(String mode) throws Exception {
     var catalogState = (ObjectNode) db.state(false);
@@ -310,7 +334,7 @@ class FeishuSalesApprovalDatabaseTest {
     var revisions = new OrderRevisionService(db, business, directory, manager);
     var opened = revisions.reopen(number, mapper.createObjectNode().put("revision", db.state(false).path("revision").asLong()), writer);
     String reservedSo = opened.path("revision").path("newSoId").asText();
-    assertTrue(reservedSo.matches("CRM-[a-f0-9]{32}"));
+    assertEquals(number + "-R1", reservedSo);
     assertNotEquals(originalTask.path("soId").asText(), reservedSo);
     assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM jst_credit_pushes", Integer.class));
     assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM jst_shipments", Integer.class));
@@ -606,6 +630,88 @@ class FeishuSalesApprovalDatabaseTest {
     assertThrows(ApiException.class, () -> service.sync("o1", writer));
     assertEquals(before, db.state(false));
     assertEquals("PENDING", record().path("status").asText());
+  }
+
+  @Test void concurrentSyncOfNativeModificationOnCancelledErpOrderRecordsOneReviewAndNoReceivableChange() throws Exception {
+    long started = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2);
+    String created = java.time.Instant.ofEpochMilli(started).toString();
+    var snapshot = FeishuApprovalFixtures.order().put("total", 1000).put("created", created).put("updated", created);
+    ((ObjectNode) snapshot.at("/items/0")).put("qty", 10).put("price", 100);
+    snapshot.putObject("approvalDraft").put("creditFulfillment", true);
+    var state = (ObjectNode) db.state(false);
+    state.withArray("orders").add(snapshot.deepCopy().put("status", "已批准"));
+    db.state(state);
+    var original = db.object().put("orderId", "o1").put("orderType", "销售订单").put("status", "APPROVED")
+        .put("createdAt", created).put("approvalCode", "fixture-template").put("openId", "ou_sales")
+        .put("uuid", "fixture-uuid").put("instanceCode", "fixture-instance");
+    original.set("orderSnapshot", snapshot);
+    jdbc.update("INSERT INTO feishu_order_approvals(order_id,status,instance_code,payload) VALUES('o1','APPROVED','fixture-instance',?)",
+        db.encode(original));
+    String shipment = """
+        {"orderId":"o1","environment":"sandbox","creditFulfillment":true,"externalReadVerified":true,
+         "status":"CANCELLED","nativeStatus":"Cancelled","oId":123,"soId":"o1","shipments":[],
+         "externalDifference":{"id":"change-1","fingerprint":"fp-1","kind":"CONTENT","status":"BLOCKED","coreChanged":true,
+           "before":{"pay_amount":"1000","freight":"0"},"after":{"pay_amount":"1020","freight":"20"}},
+         "lastExternalObservation":{"outbounds":[{"status":"Delete"}]}}
+        """;
+    jdbc.update("INSERT INTO jst_shipments(order_id,payload) VALUES('o1',?)", shipment);
+    String form = """
+        [{"id":"total","name":"订单总金额","type":"amount","ext":{"currency":"CNY"},"value":%d},
+         {"id":"due","name":"应付金额","type":"amount","ext":{"currency":"CNY"},"value":%d},
+         {"id":"note","name":"备注","type":"textarea","value":"CRM 订单：o1"},
+         {"id":"goods","name":"商品清单","type":"fieldList","value":[[
+           {"id":"sku","name":"SKU","type":"input","value":"FIXTURE-SKU"},
+           {"id":"qty","name":"数量","type":"number","value":10},
+           {"id":"price","name":"单价","type":"number","value":%d},
+           {"id":"subtotal","name":"小计","type":"number","value":1000}]]}]
+        """;
+    String serial = "202601010001";
+    var first = instance(original, "APPROVED").put("serial_number", serial).put("reverted", false)
+        .put("start_time", Long.toString(started)).put("end_time", Long.toString(started + 60_000))
+        .put("form", form.formatted(1000, 1000, 100));
+    var modified = first.deepCopy().put("instance_code", "fixture-modification").put("uuid", "")
+        .put("modified_instance_code", "fixture-instance").put("start_time", Long.toString(started + 120_000))
+        .put("end_time", Long.toString(started + 180_000)).put("form", form.formatted(1020, 1020, 102));
+    when(client.instance("fixture-instance")).thenReturn(first);
+    when(client.instance("fixture-modification")).thenReturn(modified);
+    when(client.searchInstances(eq("fixture-template"), eq("ou_sales"), anyLong(), anyLong())).thenReturn(List.of(
+        db.object().put("serial_id", serial).put("code", "fixture-modification").put("status", "approved")
+            .put("start_time", modified.path("start_time").asText()),
+        db.object().put("serial_id", serial).put("code", "fixture-instance").put("status", "modified")
+            .put("start_time", first.path("start_time").asText())));
+    var gateway = mock(JushuitanClient.class);
+    var jst = new JushuitanService(db, gateway, mapper, manager, "sandbox");
+    service = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, jst);
+    var start = new CountDownLatch(1);
+    try (var threads = Executors.newFixedThreadPool(2)) {
+      var one = threads.submit(() -> { start.await(); return service.sync("o1", writer); });
+      var two = threads.submit(() -> { start.await(); return service.sync("o1", writer); });
+      start.countDown();
+      for (var result : List.of(one.get(15, TimeUnit.SECONDS), two.get(15, TimeUnit.SECONDS))) {
+        assertEquals("fixture-instance", result.path("instanceCode").asText());
+        var review = result.path("nativeModification");
+        assertEquals("fixture-modification", review.path("instanceCode").asText());
+        assertEquals("APPROVED", review.path("status").asText());
+        assertEquals("REVIEW", review.path("applicationStatus").asText());
+        assertEquals(1020, review.path("total").asInt());
+        assertTrue(review.path("message").asText().contains("取消"));
+      }
+    }
+    // The scheduled discrepancy scan should find the same record and leave the audit unchanged.
+    service.pollModifications();
+    verify(client, times(3)).instance("fixture-modification");
+    var persisted = record();
+    assertEquals("REVIEW", persisted.at("/nativeModification/applicationStatus").asText());
+    assertTrue(persisted.at("/nativeModification/message").asText().contains("小计"));
+    for (String key : List.of("instanceCode", "uuid", "orderSnapshot", "status"))
+      assertEquals(original.path(key), persisted.path(key));
+    assertEquals(state, db.state(false));
+    assertEquals(shipment, jdbc.queryForObject("SELECT payload FROM jst_shipments WHERE order_id='o1'", String.class));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM audit", Integer.class));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM receipts", Integer.class));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM jst_credit_pushes", Integer.class));
+    verify(client, never()).create(any(), any(), any(), any());
+    verifyNoInteractions(gateway);
   }
 
   @Test void rejectedOrderCanBeEditedAndResubmittedWithVisibleHistory() throws Exception {

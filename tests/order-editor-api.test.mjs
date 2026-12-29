@@ -141,7 +141,7 @@ test('订单编辑HTTP合同：局部并发、幂等恢复及部分数据防误�
       }
       const state=await readState();await zeroWrite(()=>request('state',{revision:state.revision-1,data:state},409));
     });
-    await t.test('历史缺客户及SKU仅补备注时保留全部核心及服务端扩展字段',async()=>{
+    await t.test('已批准的历史单无法直接补备注，缺少原审批时保留全部核心及服务端扩展字段',async()=>{
       const id='editor-http-history';
       const state=await readState();state.revision++;
       const historical={id,type:'销售订单',status:'已批准',customer:'历史未关联客户',owner:'已离职签单人',total:9,paid:0,
@@ -151,11 +151,13 @@ test('订单编辑HTTP合同：局部并发、幂等恢复及部分数据防误�
       const context=(await request('orders/editor-context?orderId='+id)).data;
       const requestId=randomUUID();requestKeys.push(requestId);
       const command={requestId,order:{id,note:'补充的历史备注',attachments:[]},baseOrderEtag:context.orderEtag,references:{customer:null,products:[]}};
-      const saved=(await request('orders/'+id+'/editor-draft',command)).data;compact(saved);
+      await zeroWrite(()=>request('orders/'+id+'/editor-draft',command,400));
+      const approval=(await request('orders/'+id+'/notes-approval')).data;
+      assert.equal(approval.canSubmit,false);assert.equal(approval.status,'NONE');
       const actual=(await readState()).orders.find(order=>order.id===id);
-      assert.equal(actual.note,'补充的历史备注');assert.equal(actual.status,'已批准');assert.deepEqual(actual.items,historical.items);
+      assert.equal(actual.note,'旧备注');assert.equal(actual.status,'已批准');assert.deepEqual(actual.items,historical.items);
       assert.deepEqual(actual.approvalDraft,historical.approvalDraft);assert.equal(actual.customer,historical.customer);assert.equal(actual.total,9);assert.equal(actual.paid,0);
-      const invalid={...command,requestId:randomUUID(),baseOrderEtag:saved.orderEtag,order:{...command.order,items:[]}};requestKeys.push(invalid.requestId);
+      const invalid={...command,requestId:randomUUID(),baseOrderEtag:context.orderEtag,order:{...command.order,items:[]}};requestKeys.push(invalid.requestId);
       await zeroWrite(()=>request('orders/'+id+'/editor-draft',invalid,400));
     });
   }finally{

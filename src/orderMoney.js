@@ -1,5 +1,7 @@
+const maxCents=99999999999999n;
+
 // Sum decimal products exactly, then round the total to cents once (same as the backend).
-export function orderTotal(items){
+function goodsCents(items){
  let units=0n;
  for(const item of items){
   const qty=String(item.qty??''),price=String(item.price??'');
@@ -10,7 +12,22 @@ export function orderTotal(items){
   units+=quantity*unitPrice;
  }
  const cents=(units+5000000000n)/10000000000n;
- return cents>99999999999999n?null:Number(cents)/100;
+ return cents>maxCents?null:Number(cents);
+}
+
+export function orderTotal(items){
+ const cents=goodsCents(items);
+ return cents===null?null:cents/100;
+}
+
+// An empty freight input clears a draft's previous charge. Keep it separate from SKU prices.
+export function orderAmounts(items,freight=0){
+ const goods=goodsCents(items),charge=moneyCents(freight===''?0:freight);
+ return {
+  goods:goods===null?null:goods/100,
+  freight:charge===null?null:charge/100,
+  total:goods===null||charge===null||goods+charge>maxCents?null:(goods+charge)/100
+ };
 }
 
 const unitPriceFormat=new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY',minimumFractionDigits:2,maximumFractionDigits:6});
@@ -20,5 +37,5 @@ export function moneyCents(value){
  const text=String(value??'');
  if(!/^\d+(?:\.\d{1,2})?$/.test(text)||text.length>20)return null;
  const[whole,fraction='']=text.split('.');const cents=BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0'));
- return cents>99999999999999n?null:Number(cents);
+ return cents>maxCents?null:Number(cents);
 }

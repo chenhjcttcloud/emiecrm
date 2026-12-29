@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import OrderSelect from './OrderSelect';
-import {legacyMappingProducts,legacyOwnerAccounts,legacyReviewBody} from './legacyHistoryModel';
+import {hasLegacyApproval,legacyMappingProducts,legacyOwnerAccounts,legacyReviewBody} from './legacyHistoryModel';
 
 export default function LegacyOrderReview({order,api,customers,products,revision,canReview,onState}){
  const[policy,setPolicy]=useState(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[saved,setSaved]=useState('');
@@ -25,7 +25,9 @@ export default function LegacyOrderReview({order,api,customers,products,revision
   finally{submitting.current=false;setBusy(false)}
  }
  return <section className="legacy-order-review" aria-label="历史单据核对续办"><h3>核对续办</h3>
-  <p className="form-hint">{loading?'正在读取核对状态…':policy?.approvalReady===true?'来源核对已完成，可按订单当前状态办理真实审批。':'客户、商品、金额及独立来源须核实后才能补审。'}{policy?.shipmentVerified===true?'未发货及ERP依据已记录。':'发货前还须核实既有ERP单据及是否已经发货。'}</p>
+  <p className="form-hint">{loading?'正在读取核对状态…':hasLegacyApproval(order)
+   ?policy?.approvalReady===true?'历史审批已保留，来源核对已完成。':'已保留历史审批。续办前请核实客户、商品、金额和来源。'
+   :policy?.approvalReady===true?'来源核对已完成，可按订单当前状态办理真实审批。':'客户、商品、金额及独立来源须核实后才能补审。'}{policy?.shipmentVerified===true?'未发货及ERP依据已记录。':'发货前还须核实既有ERP单据及是否已经发货。'}</p>
   {policy?.ownerAccount&&<p className="form-hint">当前续办负责人：{policy.continuationOwnerDisplayName||policy.ownerAccount}。历史签单人保持原记录，不改变历史业绩归属。</p>}
   {error&&<p className="system-error" role="alert">{error}</p>}{saved&&<p className="legacy-review-success" role="status">{saved}</p>}
   {canReview?<details><summary>填写核实依据与映射</summary><form onSubmit={submit}>

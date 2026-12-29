@@ -16,7 +16,7 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
   const snapshots=new Map(),tables=['receipts','jst_shipments','jst_document_sales','dashboard_targets','sales_targets','sales_target_scope'];
   const suffix=Date.now().toString(36),users=['sales-read-'+suffix,'sales-target-'+suffix],roles=['销售只读测试'+suffix,'销售目标测试'+suffix];
   const departmentIds=['sales-dept-a-'+suffix,'sales-dept-b-'+suffix],departmentNames=['销售测试一部'+suffix,'销售测试二部'+suffix];
-  const departmentUsers=['sales-person-one-'+suffix,'sales-person-two-'+suffix];
+  const departmentUsers=['sales-person-one-'+suffix,'sales-person-two-'+suffix],departmentRole='部门看板测试'+suffix;
   const scopeUser='sales-scope-'+suffix,scopeRole='范围管理测试'+suffix;
   async function request(path,body,expected=200,auth=token){
     const response=await fetch(base+'/api/'+path,{method:body===undefined?'GET':'POST',
@@ -118,6 +118,7 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
 
     await request('system/roles',{action:'create',name:roles[0],permissions:['business.read']});
     await request('system/roles',{action:'create',name:roles[1],permissions:['dashboard.targets.manage']});
+    await request('system/roles',{action:'create',name:departmentRole,permissions:['business.read','dashboard.read']});
     for(let index=0;index<users.length;index++)await request('system/users',{action:'create',name:users[index],displayName:roles[index],
       role:roles[index],status:'启用',password:'sales-test-password'});
     const viewer=(await request('login',{name:users[0],password:'sales-test-password'})).token;
@@ -126,7 +127,20 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
     await request('sales/receipts?month=2026-11',undefined,200,viewer);
     await request('sales/receipts/export?month=2026-11',undefined,200,viewer);
     await request('dashboard/sales?month=2026-11',undefined,403,viewer);
-    const targets=await request('sales/targets?month=2026-11',undefined,200,viewer);
+    async function assertDepartmentRoster(auth,index,owners){
+      const result=await request('sales/targets?month=2026-11',undefined,200,auth);
+      const departments=index==null?[]:[{id:departmentIds[index],name:departmentNames[index]}];
+      assert.equal(result.departmentOnly,true);
+      assert.deepEqual(result.rows.map(row=>row.owner).sort(),[...owners].sort());
+      assert.deepEqual([...result.options.owners].sort(),[...owners].sort());
+      assert.deepEqual(result.options.departments,departments);
+      assert.ok(result.rows.every(row=>row.departmentId===departmentIds[index]));
+      assert.ok((result.scope.departmentIds||[]).every(id=>departments.some(department=>department.id===id)));
+      return result;
+    }
+    assert.equal((await request('me',undefined,200,viewer)).departmentId,'');
+    await assertDepartmentRoster(viewer,null,[]);
+    const targets=await request('sales/targets?month=2026-11');
     assert.ok(targets.rows.every(row=>row.amount===null));
     const ownerNames=targets.rows.map(row=>row.owner); assert.deepEqual(ownerNames,[...ownerNames].sort());
     await request('sales/targets',{month:'2026-11',owner:'销售王',amount:'100',revision:0},403,viewer);
@@ -136,7 +150,10 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
     await request('sales/receipts/export?month=2026-11',undefined,403,manager);
     await request('sales/targets',{month:'2026-11',owner:'销售王',amount:'100',revision:0},200,manager);
     await request('sales/targets',{month:'2026-11',owner:'销售李',amount:'10',revision:0},200,manager);
-    const progress=await request('sales/targets?month=2026-11',undefined,200,viewer);
+    const progress=await request('sales/targets?month=2026-11');
+    assert.deepEqual(progress.rows.slice(0,2).map(row=>row.owner),['销售李','销售王'],'按完成率降序排列');
+    assert.ok(progress.rows.slice(2).every(row=>row.amount===null),'未设置目标的人员排在最后');
+    assert.deepEqual(progress.options.owners,ownerNames,'筛选名单保留原姓名顺序');
     const wang=progress.rows.find(row=>row.owner==='销售王'),li=progress.rows.find(row=>row.owner==='销售李');
     assert.equal(wang.orderAmount,'21.00'); assert.equal(wang.settledAmount,'6.00'); assert.equal(wang.remaining,'79.00'); assert.equal(Number(wang.progress),21);
     assert.equal(li.orderAmount,'20.00'); assert.equal(li.settledAmount,'20.00'); assert.equal(li.remaining,'0.00'); assert.equal(Number(li.progress),200);
@@ -157,7 +174,7 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
     for(let index=0;index<departmentIds.length;index++)await pool.query('INSERT INTO departments(id,name,manager,status) VALUES(?,?,?,?)',
       [departmentIds[index],departmentNames[index],'','启用']);
     async function readDepartmentTarget(){
-      const result=await request('sales/targets?month=2026-11',undefined,200,viewer);
+      const result=await request('sales/targets?month=2026-11');
       assert.deepEqual(['销售王','销售李'].map(owner=>finances(result.rows.find(row=>row.owner===owner))),financialBaseline,
         '部门归属变更不得改变个人目标、业绩、回款和完成率');
       for(let index=0;index<departmentIds.length;index++)assert.ok(result.options.departments.some(department=>
@@ -167,8 +184,23 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
         '部门归属不得改变公司目标汇总');
       return result.rows.find(row=>row.owner==='销售王');
     }
-    await request('system/users',{action:'create',name:departmentUsers[0],displayName:'销售王',role:roles[0],
-      departmentId:departmentIds[0],status:'启用',password:'sales-test-password'});
+    const secondPerson='部门二成员'+suffix;
+    const member={name:departmentUsers[0],displayName:'销售王',role:departmentRole,status:'启用'};
+    await request('system/users',{action:'create',...member,password:'sales-test-password'});
+    const colleague=(await request('login',{name:member.name,password:'sales-test-password'})).token;
+    const memberDashboard=(month='2026-11')=>request('dashboard/sales?month='+month,undefined,200,colleague);
+    async function assertDepartmentGoal(index,amount,rows,month){
+      const goal=(await memberDashboard(month)).departmentTarget;
+      assert.equal(goal.departmentId,departmentIds[index]); assert.equal(goal.department,departmentNames[index]);
+      assert.equal(goal.amount,amount);
+      assert.equal(goal.personCount,rows.filter(row=>row.amount!==null).length);
+      assert.deepEqual(goal.rows.map(row=>row.owner).sort(),rows.map(row=>row.owner).sort());
+      for(const row of rows)assert.deepEqual(goal.rows.find(item=>item.owner===row.owner),row);
+    }
+    await assertDepartmentRoster(colleague,null,[]);
+    assert.equal((await memberDashboard()).departmentTarget,undefined);
+    await request('system/users',{action:'update',...member,departmentId:departmentIds[0]});
+    assert.equal((await request('me',undefined,200,colleague)).departmentId,departmentIds[0]);
     const assigned=await readDepartmentTarget();
     assert.equal(assigned.departmentStatus,'assigned'); assert.equal(assigned.departmentId,departmentIds[0]); assert.equal(assigned.department,departmentNames[0]);
     await request('system/users',undefined,403,viewer);
@@ -176,19 +208,43 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
       departmentId:departmentIds[1],status:'启用',password:'sales-test-password'});
     const ambiguous=await readDepartmentTarget();
     assert.equal(ambiguous.departmentStatus,'ambiguous'); assert.equal(ambiguous.departmentId,null); assert.equal(ambiguous.department,null);
-    await request('system/users',{action:'update',name:departmentUsers[1],displayName:'部门二成员'+suffix,role:roles[0],
+    await assertDepartmentRoster(colleague,0,[]);
+    await request('system/users',{action:'update',name:departmentUsers[1],displayName:'销售李',role:roles[0],
       departmentId:departmentIds[1],status:'启用'});
     const resolved=await readDepartmentTarget();
     assert.equal(resolved.departmentStatus,'assigned'); assert.equal(resolved.departmentId,departmentIds[0]); assert.equal(resolved.department,departmentNames[0]);
-    await request('system/users',{action:'update',name:departmentUsers[0],displayName:'销售王',role:roles[0],
-      departmentId:departmentIds[1],status:'启用'});
+    const teammate=(await request('login',{name:departmentUsers[1],password:'sales-test-password'})).token;
+    await assertDepartmentRoster(colleague,0,['销售王']);
+    await assertDepartmentRoster(teammate,1,['销售李']);
+    await assertDepartmentGoal(0,'100.00',[{owner:'销售王',amount:'100.00'}]);
+    await request('sales/targets',{month:'2026-11',owner:'销售王',amount:'500',revision:1},403,colleague);
+    await request('dashboard/targets?year=2026',undefined,403,colleague);
+    await request('system/users',{action:'update',...member,departmentId:departmentIds[1]});
     const moved=await readDepartmentTarget();
     assert.equal(moved.departmentStatus,'assigned'); assert.equal(moved.departmentId,departmentIds[1]); assert.equal(moved.department,departmentNames[1]);
+    assert.equal((await request('me',undefined,200,colleague)).departmentId,departmentIds[1]);
+    await assertDepartmentRoster(colleague,1,['销售王','销售李']);
+    await assertDepartmentGoal(1,'110.00',[{owner:'销售王',amount:'100.00'},{owner:'销售李',amount:'10.00'}]);
+    await request('system/users',{action:'update',name:departmentUsers[1],displayName:secondPerson,role:roles[0],
+      departmentId:departmentIds[1],status:'启用'});
+    const noOrders=await assertDepartmentRoster(colleague,1,['销售王',secondPerson]);
+    assert.deepEqual(noOrders.rows.map(row=>row.owner),['销售王',secondPerson]);
+    const unset=noOrders.rows.find(row=>row.owner===secondPerson);
+    assert.equal(unset.amount,null); assert.equal(unset.orderAmount,'0.00');
+    await assertDepartmentGoal(1,'100.00',[{owner:'销售王',amount:'100.00'},{owner:secondPerson,amount:null}]);
+    await pool.query("UPDATE departments SET status='停用' WHERE id=?",[departmentIds[1]]);
+    assert.equal((await request('me',undefined,200,colleague)).departmentId,'');
+    await assertDepartmentRoster(colleague,null,[]);
+    assert.equal((await memberDashboard()).departmentTarget,undefined);
+    await pool.query("UPDATE departments SET status='启用' WHERE id=?",[departmentIds[1]]);
     assert.deepEqual((await request('me',undefined,200,viewer)).permissions.sort(),viewerPermissions);
 
     await request('sales/targets',{month:'2026-11',owner:'销售王',amount:'0',revision:1},200,manager);
-    const zero=(await request('sales/targets?month=2026-11')).rows.find(row=>row.owner==='销售王');
+    const zeroReport=await request('sales/targets?month=2026-11');
+    assert.deepEqual(zeroReport.rows.slice(0,2).map(row=>row.owner),['销售李','销售王'],'零目标排在未设置之前');
+    const zero=zeroReport.rows[1];
     assert.equal(zero.amount,'0.00'); assert.equal(zero.progress,null);
+    await assertDepartmentGoal(1,'0.00',[{owner:'销售王',amount:'0.00'},{owner:secondPerson,amount:null}]);
     const effectiveCompany=(await request('dashboard/sales?month=2026-11')).target;
     assert.equal(effectiveCompany.amount,'10.00','公司有效目标应随人员目标修改立即汇总');
     assert.equal(effectiveCompany.source,'personnel'); assert.equal(effectiveCompany.manualAmount,'777.00');
@@ -206,11 +262,15 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
     const december=(await request('dashboard/sales?month=2026-12')).target;
     assert.equal(december.source,'personnel'); assert.equal(december.personCount,1);
     assert.ok(['0.01','0.02'].includes(december.amount));
+    await request('sales/targets',{month:'2026-12',owner:secondPerson,amount:'0.09',revision:0},200,manager);
+    await assertDepartmentGoal(1,december.amount==='0.01'?'0.10':'0.11',
+      [{owner:'销售王',amount:december.amount},{owner:secondPerson,amount:'0.09'}],'2026-12');
 
-    // Global department scope controls target participants and denominators, while preserving source records.
+    // Department scope controls both target totals and qualifying achievements, preserving source records.
     await request('sales/targets',{month:'2026-11',owner:'销售王',amount:'100',revision:2},200,manager);
     const actualBaseline=await request('dashboard/sales?month=2026-11');
     assert.equal(actualBaseline.target.amount,'110.00');
+    assert.equal(actualBaseline.target.achievedAmount,'41.00');
     const [personalTargetsBaseline]=await pool.query('SELECT * FROM sales_targets ORDER BY month_key,owner');
     const [companyTargetsBaseline]=await pool.query('SELECT * FROM dashboard_targets ORDER BY month_key');
     await request('system/roles',{action:'create',name:scopeRole,permissions:['system.manage']});
@@ -246,12 +306,13 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
       assert.equal(shared.mode,mode); assert.deepEqual(shared.departmentIds,departmentIds); assert.equal(shared.revision,scope.revision);
     }
     async function assertScopedTargets(amount,personCount,expectedOwners){
-      const result=await request('sales/targets?month=2026-11',undefined,200,viewer);
+      const result=await request('sales/targets?month=2026-11');
       assert.equal(result.scope.mode,scope.mode); assert.deepEqual(result.scope.departmentIds,scope.departmentIds); assert.equal(result.scope.revision,scope.revision);
       assert.deepEqual(result.rows.map(row=>row.owner).sort(),[...expectedOwners].sort());
       assert.deepEqual([...result.options.owners].sort(),[...expectedOwners].sort());
       const dashboard=await request('dashboard/sales?month=2026-11');
       assert.equal(dashboard.target.amount,amount); assert.equal(dashboard.target.source,'personnel');
+      assert.equal(dashboard.target.achievedAmount,expectedOwners.includes('销售王')?'21.00':'0.00','仅汇总参与范围内已设目标人员的业绩');
       assert.equal(dashboard.target.personCount,personCount); assert.equal(dashboard.target.manualAmount,'777.00');
       assert.equal(dashboard.target.scope.mode,scope.mode); assert.deepEqual(dashboard.target.scope.departmentIds,scope.departmentIds);
       assert.deepEqual(dashboard.summary,actualBaseline.summary,'目标范围不得改变实际销售与回款业绩');
@@ -260,7 +321,8 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
       assert.equal(annual.amount,amount); assert.equal(annual.source,'personnel'); assert.equal(annual.personCount,personCount);
       return result;
     }
-    const secondPerson='部门二成员'+suffix;
+    await configureScope('selected',departmentIds);
+    await assertDepartmentRoster(colleague,1,['销售王',secondPerson]);
     await configureScope('selected',[departmentIds[1]]);
     const visible=await assertScopedTargets('100.00',1,['销售王',secondPerson]);
     assert.deepEqual(visible.options.departments,[{id:departmentIds[1],name:departmentNames[1]}]);
@@ -268,10 +330,9 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
     assert.equal(storedScope[0].mode,'selected');
     assert.deepEqual(typeof storedScope[0].department_ids==='string'?JSON.parse(storedScope[0].department_ids):storedScope[0].department_ids,[departmentIds[1]]);
     assert.equal(storedScope[0].revision,scope.revision);
-    const colleague=(await request('login',{name:departmentUsers[0],password:'sales-test-password'})).token;
-    const colleagueTargets=await request('sales/targets?month=2026-11',undefined,200,colleague);
-    assert.deepEqual(colleagueTargets.rows,visible.rows,'范围配置应被所有业务查看账号共享');
-    assert.deepEqual(colleagueTargets.scope,visible.scope);
+    await assertDepartmentRoster(viewer,null,[]);
+    await assertDepartmentRoster(colleague,1,['销售王',secondPerson]);
+    await assertDepartmentGoal(1,'100.00',[{owner:'销售王',amount:'100.00'},{owner:secondPerson,amount:null}]);
     await request('sales/targets',{month:'2026-11',owner:'销售李',amount:'99',revision:1},409,manager);
 
     await request('system/users',{action:'update',name:departmentUsers[1],displayName:'销售王',role:roles[0],departmentId:departmentIds[1],status:'启用'});
@@ -279,9 +340,11 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
     await request('sales/targets',{month:'2026-11',owner:'销售王',amount:'99',revision:3},409,manager);
     await request('system/users',{action:'update',name:departmentUsers[1],displayName:secondPerson,role:roles[0],departmentId:departmentIds[1],status:'启用'});
     await assertScopedTargets('100.00',1,['销售王',secondPerson]);
-    await request('system/users',{action:'update',name:departmentUsers[0],displayName:'销售王',role:roles[0],departmentId:departmentIds[0],status:'启用'});
+    await request('system/users',{action:'update',...member,departmentId:departmentIds[0]});
     await assertScopedTargets('0.00',0,[secondPerson]);
-    await request('system/users',{action:'update',name:departmentUsers[0],displayName:'销售王',role:roles[0],departmentId:departmentIds[1],status:'启用'});
+    await assertDepartmentRoster(colleague,null,[]);
+    assert.equal((await memberDashboard()).departmentTarget,undefined);
+    await request('system/users',{action:'update',...member,departmentId:departmentIds[1]});
     await assertScopedTargets('100.00',1,['销售王',secondPerson]);
 
     await configureScope('selected',[departmentIds[0]]);
@@ -299,11 +362,12 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
     const receiptsAfterScope=await request('sales/receipts?month=2026-11&pageSize=100',undefined,200,viewer);
     assert.equal(receiptsAfterScope.total,fullLedger.total); assert.deepEqual(receiptsAfterScope.summary,fullLedger.summary);
     await configureScope('all',[]);
-    const restoredTargets=await request('sales/targets?month=2026-11',undefined,200,viewer);
+    const restoredTargets=await request('sales/targets?month=2026-11');
     assert.ok(restoredTargets.rows.some(row=>row.owner==='销售李'&&row.amount==='10.00'));
     assert.ok(restoredTargets.rows.some(row=>row.owner==='销售王'&&row.amount==='100.00'));
     const restoredCompany=(await request('dashboard/sales?month=2026-11')).target;
     assert.equal(restoredCompany.amount,'110.00'); assert.equal(restoredCompany.personCount,2);
+    assert.equal(restoredCompany.achievedAmount,actualBaseline.target.achievedAmount);
     const [personalTargetsAfter]=await pool.query('SELECT * FROM sales_targets ORDER BY month_key,owner');
     const [companyTargetsAfter]=await pool.query('SELECT * FROM dashboard_targets ORDER BY month_key');
     assert.deepEqual(personalTargetsAfter,personalTargetsBaseline,'隐藏及恢复部门不得删改原始人员目标');
@@ -323,9 +387,11 @@ test('销售模块：商品明细、收款明细、人员目标与权限',async(
         await connection.beginTransaction();
         for(const table of tables)if(snapshots.has(table))await restoreTable(connection,table,snapshots.get(table));
         if(originalState!==undefined)await connection.query('UPDATE state SET payload=? WHERE id=1',[originalState]);
-        for(const user of [...users,...departmentUsers,scopeUser]){await connection.query('DELETE FROM feishu_identities WHERE user_name=?',[user]);
+        const temporaryUsers=[...users,...departmentUsers,scopeUser];
+        await connection.query('DELETE FROM auth_sessions WHERE user_name IN (?)',[temporaryUsers]);
+        for(const user of temporaryUsers){await connection.query('DELETE FROM feishu_identities WHERE user_name=?',[user]);
           await connection.query('DELETE FROM user_profiles WHERE name=?',[user]);await connection.query('DELETE FROM users WHERE name=?',[user])}
-        for(const role of [...roles,scopeRole])await connection.query('DELETE FROM roles WHERE name=?',[role]);
+        for(const role of [...roles,scopeRole,departmentRole])await connection.query('DELETE FROM roles WHERE name=?',[role]);
         for(const departmentId of departmentIds)await connection.query('DELETE FROM departments WHERE id=?',[departmentId]);
         await connection.commit();
       }catch(error){await connection.rollback();throw error}finally{connection.release()}

@@ -15,7 +15,11 @@ public class FeishuReceiptApprovalController {
     this.auth = auth; this.approvals = approvals;
   }
   @GetMapping("/config") public Object config(HttpServletRequest request) { return approvals.config(auth.actor(request)); }
-  @GetMapping public Object list(HttpServletRequest request) { return approvals.list(auth.actor(request)); }
+  @GetMapping public Object list(HttpServletRequest request,
+      @RequestParam(defaultValue = "false") boolean includeReservations) {
+    var actor = auth.actor(request);
+    return includeReservations ? approvals.listWithReservations(actor) : approvals.list(actor);
+  }
   @PostMapping public Object create(@RequestBody JsonNode body, HttpServletRequest request) { return approvals.create(body, auth.actor(request)); }
   @PostMapping("/{id}/sync") public Object sync(@PathVariable String id, HttpServletRequest request) { return approvals.sync(id, auth.actor(request)); }
   @PostMapping("/{id}/retry") public Object retry(@PathVariable String id, HttpServletRequest request) { return approvals.retry(id, auth.actor(request)); }

@@ -12,8 +12,18 @@ export const receiptApprovalActive = record => ['QUEUED','SUBMITTING','PENDING',
   || (record?.status === 'APPROVED' && record.booked !== true);
 export const receiptApprovalCompleted = record => ['APPROVED','REJECTED','CANCELED','DELETED'].includes(record?.status);
 export const receiptApprovalCompletionKey = record => `${record.id}:${record.status}:${record.booked === true}`;
-export const reservedReceiptOrderIds = rows => new Set((rows || []).filter(receiptApprovalActive)
-  .flatMap(record => (record.allocations || []).map(line => line.orderId)));
+export function receiptApprovalList(value) {
+  const {rows,blockedOrderIds} = Array.isArray(value) ? {rows:value,blockedOrderIds:[]} : value || {};
+  if (!Array.isArray(rows) || !Array.isArray(blockedOrderIds) ||
+      blockedOrderIds.some(id => typeof id !== 'string' || !id.trim())) throw Error('收款审批列表返回无效，请重新加载');
+  return {rows,blockedOrderIds:new Set(blockedOrderIds)};
+}
+export function reservedReceiptOrderIds(rows, blockedOrderIds) {
+  const reserved = new Set(blockedOrderIds);
+  for (const record of rows || []) if (receiptApprovalActive(record))
+    for (const line of record.allocations || []) reserved.add(line.orderId);
+  return reserved;
+}
 export const canWriteOffReceipt = orders => Boolean(orders?.length) && orders.every(order =>
   !isTaxDeclarationOrder(order) && ['销售订单','海外提货单'].includes(order.type) && order.source !== 'jushuitan-settlement');
 export const receiptPaymentMethods = (methods, orders) => [...new Set([
@@ -39,7 +49,7 @@ export function buildReceiptApprovalRequest(input) {
   if (selected.some(isTaxDeclarationOrder)) throw Error('海外退税订单的收款和核销在海外 CRM 处理');
   if (!selected.length || selected.some(order => order.customerId !== customerId || order.status !== '已批准' || order.deletedAt))
     throw Error('请选择该客户已批准且未结清的订单');
-  const reserved = reservedReceiptOrderIds(records);
+  const reserved = reservedReceiptOrderIds(records, input.blockedOrderIds);
   if (selected.some(order => reserved.has(order.id))) throw Error('所选订单已有未完成的收款审批，请先核对原申请');
   const details = canonicalReceiptPaymentDetails(Object.hasOwn(input,'paymentDetails') ? paymentDetails : [{method,amount,receiptDate}]);
   const allowedMethods = receiptPaymentMethods(methods,selected);

@@ -8,6 +8,17 @@ import java.time.YearMonth;
 import org.junit.jupiter.api.Test;
 
 class SettlementOrderNumbersTest {
+  @Test void revisedDisplayNumberKeepsOriginalInternalIdAndDoesNotCollideWithTheNextNumber() throws Exception {
+    var revised = state("""
+        [{"id":"N2612210017","type":"销售订单","orderNumber":"N2612210017-R1","previousOrderNumbers":["N2612210017"]},
+         {"id":"N2612210018","type":"销售订单"}]
+        """);
+    assertEquals(0, SettlementOrderNumbers.assignMissing(revised, fallback));
+    assertEquals("N2612210017-R1", order(revised, "N2612210017").path("orderNumber").asText());
+    order(revised, "N2612210017").put("orderNumber", "N2612210018-R1");
+    assertThrows(ApiException.class, () -> SettlementOrderNumbers.assignMissing(revised, fallback));
+  }
+
   private final com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
   private final YearMonth fallback = YearMonth.of(2026, 11);
 

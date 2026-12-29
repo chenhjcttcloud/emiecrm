@@ -27,6 +27,7 @@ test('独立经营看板：统计口径、目标并发和模块权限',async()=>
   const suffix=Date.now().toString(36);
   const users=['dash-view-'+suffix,'dash-target-'+suffix];
   const roles=['看板查看测试'+suffix,'目标管理测试'+suffix];
+  const insertedDepartments=[];
   let originalState;
   async function restoreTable(connection,table,rows){
     await connection.query('DELETE FROM `'+table+'`');
@@ -53,13 +54,14 @@ test('独立经营看板：统计口径、目标并发和模块权限',async()=>
     const order=(id,total,paid,created='2026-11-02 09:00:00',extra={})=>({id,type:'销售订单',status:'已批准',
       customerId:'dash-c1',customer:'看板客户甲',owner:'看板签单人',total,paid,created,items:[],...extra});
     const period=(start,end)=>({periodStart:start,periodEnd:end,cycle:'month'});
+    const renamed={customerId:'dash-c2',customer:'旧店名'};
     const fixture={revision:999,customers:[{id:'dash-c1',name:'看板客户甲',owner:'看板签单人',balance:40},
-      {id:'dash-c2',name:'看板客户乙',owner:'其他人',balance:25}],products:[],orders:[
-      order('dash-paid',100,100),order('dash-partial',200.02,50.01,'2026-11-03'),
+      {id:'dash-c2',name:'看板客户乙 Sam’s Club',owner:'其他人',balance:25}],products:[],orders:[
+      order('dash-paid',100,100,undefined,{...renamed,owner:roles[0]}),order('dash-partial',200.02,50.01,'2026-11-03',{customer:'看板客户甲,线上'}),
       order('dash-changed',100,100,'2026-11-04'),order('dash-draft',999,0,'2026-11-05',{status:'草稿'}),
-      order('dash-pre',100,100,'2026-10-01',{type:'预收款订单'}),order('dash-pre2',50,40,'2026-11-01',{type:'预收款订单'}),
-      order('dash-boundary',10,0,'2026-10-31T16:00:00Z'),
-      order('dash-month',120,20,'2026-12-01',{source:'jushuitan-settlement',settlement:period('2026-11-01','2026-11-30')}),
+      order('dash-pre',100,100,'2026-10-01',{type:'预收款订单'}),order('dash-pre2',50,40,'2026-11-01',{type:'预收款订单',...renamed}),
+      order('dash-boundary',10,0,'2026-10-31T16:00:00Z',{owner:'',customer:'山姆会员店'}),
+      order('dash-month',120,20,'2026-12-01',{owner:'仅上月有目标',customer:'看板客户甲,线下',source:'jushuitan-settlement',settlement:period('2026-11-01','2026-11-30')}),
       order('dash-history',900,0,'2026-11-19',{source:'jushuitan-settlement',settlement:period('2026-10-01','2026-10-31')}),
       order('dash-duplicate',300,0,'2026-11-19',{source:'jushuitan-settlement',settlement:period('2026-11-01','2026-11-30')})]};
     await pool.query('UPDATE state SET payload=? WHERE id=1',[JSON.stringify(fixture)]);
@@ -68,8 +70,10 @@ test('独立经营看板：统计口径、目标并发和模块权限',async()=>
     for(const [id,payload] of shipments)await pool.query('INSERT INTO jst_shipments(order_id,payload) VALUES(?,?)',[id,JSON.stringify(payload)]);
     await pool.query('INSERT INTO jst_document_sales(environment,order_id,shop_id,o_id,so_id) VALUES(?,?,?,?,?)',
       [environment,'dash-duplicate','1','987654','CRM-dashboard-paid']);
-    const receipt=(id,order,amount,type='预收款订单',method='银行转账')=>({id,order,customerId:'dash-c1',customer:'看板客户甲',
-      amount,type,method,time:'2026-11-02T01:00:00Z',operator:'admin'});
+    const receipt=(id,order,amount,type='预收款订单',method='银行转账')=>{
+      const {customerId,customer}=fixture.orders.find(row=>row.id===order);
+      return {id,order,customerId,customer,amount,type,method,time:'2026-11-02T01:00:00Z',operator:'admin'};
+    };
     for(const entry of [receipt('dash-r1','dash-pre',100),receipt('dash-r2','dash-pre2',50),receipt('dash-r3','dash-pre2',-10),
       receipt('dash-r4','dash-paid',100,'销售订单','预收款核销'),receipt('dash-r5','dash-changed',-40,'订单变更')])
       await pool.query('INSERT INTO receipts(id,payload) VALUES(?,?)',[entry.id,JSON.stringify(entry)]);
@@ -112,6 +116,12 @@ test('独立经营看板：统计口径、目标并发和模块权限',async()=>
     await request('dashboard/targets',{month:'2026-11',amount:'1',revision:0},403,viewer);
     await request('dashboard/sales?month=2026-11',undefined,403,manager);
     await request('state',undefined,403,manager);
+    await request('dashboard/divisions?month=2026-11',undefined,401,'');
+    await request('dashboard/divisions?month=2026-13',undefined,400,manager);
+    const shared=await request('dashboard/divisions?month=2026-11&owner=任意&excludeSam=true',undefined,200,manager);
+    assert.deepEqual(Object.keys(shared).sort(),['divisions','generatedAt','month']);
+    assert.deepEqual(shared.divisions.map(row=>row.department),['国内事业部','海外事业部']);
+    assert.deepEqual(shared.divisions,report.divisions);
     const targets=await request('dashboard/targets?year=2026',undefined,200,manager);
     assert.equal(targets.targets.length,12);
     assert.ok(targets.targets.every(target=>target.amount===null));
@@ -152,11 +162,67 @@ test('独立经营看板：统计口径、目标并发和模块权限',async()=>
       }
       return dashboard.target;
     }
-    await assertEffectiveTarget('2026-11','1000.00','manual',0,'1000.00');
+    await request('sales/targets',{month:'2026-10',owner:'仅上月有目标',amount:'100',revision:0},200,manager);
+    const independent=await assertEffectiveTarget('2026-11','1000.00','manual',0,'1000.00');
+    assert.equal(independent.achievedAmount,'490.02','独立公司目标保留全公司有效订单业绩');
     await request('sales/targets',{month:'2026-11',owner:'看板签单人',amount:'0.10',revision:0},200,manager);
     await request('sales/targets',{month:'2026-11',owner:roles[0],amount:'0.20',revision:0},200,manager);
     const aggregate=await assertEffectiveTarget('2026-11','0.30','personnel',2,'1000.00');
     assert.equal(aggregate.revision,2,'人员目标汇总不应改写旧公司目标版本');
+    assert.equal(aggregate.achievedAmount,'360.02','完成额不含本月未设目标的 120 元和无签单人的 10 元');
+
+    for(const [index,name] of ['国内事业部','海外事业部'].entries()){
+      const [active]=await pool.query("SELECT id FROM departments WHERE name=? AND status='启用'",[name]);
+      const id=active[0]?.id||'dash-dept-'+index+'-'+suffix;
+      if(!active.length){
+        await pool.query('INSERT INTO departments(id,name) VALUES(?,?)',[id,name]);
+        insertedDepartments.push(id);
+      }
+      await pool.query('UPDATE user_profiles SET department_id=? WHERE name=?',[id,users[index]]);
+    }
+    const totals=await request('dashboard/divisions?month=2026-11',undefined,200,manager);
+    assert.deepEqual(totals.divisions.map(row=>[row.amount,row.achievedAmount]),[['0.20','100.00'],[null,'0.00']]);
+    assert.ok(!JSON.stringify(totals).includes(roles[0]));
+    assert.ok(!JSON.stringify(totals).includes('dash-paid'));
+
+    // Exclusions apply to this dashboard request only, after ERP deduplication.
+    const exclusions=(...names)=>'dashboard/sales?'+new URLSearchParams([
+      ['month','2026-11'],...names.map(name=>['excludeCustomerName',name])]);
+    const excludedPath=exclusions('线上','线下')+'&excludeSam=true';
+    await request(excludedPath,undefined,401,'');
+    await request(excludedPath,undefined,403,manager);
+    const withoutSam=await request('dashboard/sales?month=2026-11&excludeSam=true',undefined,200,viewer);
+    assert.deepEqual(withoutSam.divisions,totals.divisions);
+    assert.equal(withoutSam.summary.orderAmount,'380.02','山姆同时匹配客户档案名称和订单上的客户原名');
+    assert.equal(withoutSam.target.achievedAmount,'260.02','客户排除和当月目标人员范围须同时生效');
+    const excluded=await request(excludedPath,undefined,200,viewer);
+    assert.deepEqual(excluded.summary,{orderCount:1,settledCount:1,pendingCount:0,orderAmount:'60.00',
+      settledAmount:'60.00',outstandingAmount:'0.00',advanceReceived:'100.00',advanceBalance:'40.00',fulfillmentExceptionCount:0});
+    assert.deepEqual(excluded.orders.map(row=>row.id),['dash-changed']);
+    assert.deepEqual(excluded.excludedOrders,{count:4,amount:'430.02'});
+    assert.deepEqual(excluded.advanceReceipts.map(row=>row.id),['dash-r1']);
+    assert.deepEqual(excluded.daily.filter(day=>day.count),[{date:'2026-11-04',amount:'60.00',count:1}]);
+    assert.equal(excluded.targetApplicable,true);
+    assert.equal(excluded.target.amount,aggregate.amount);
+    assert.equal(excluded.target.performanceBasis,'filtered-orders');
+    assert.equal(excluded.target.achievedAmount,excluded.summary.orderAmount);
+    assert.equal((await request(excludedPath+'&customerId=dash-c1')).targetApplicable,false);
+    const comma=await request(exclusions('看板客户甲,线上'));
+    assert.equal(comma.summary.orderAmount,'290.00','单条关键词中的逗号不能被拆成多个排除条件');
+    const maxNames=['甲'.repeat(48),...Array.from({length:11},(_,i)=>'客户'+i)];
+    await request(exclusions(...maxNames),undefined,200,viewer);
+    for(const names of [['   '],['甲'.repeat(49)],[...maxNames,'超出上限']])
+      await request(exclusions(...names),undefined,400,viewer);
+    const restored=await request('dashboard/sales?month=2026-11',undefined,200,viewer);
+    assert.equal(restored.excludedOrders,undefined);
+    assert.deepEqual(restored.summary,report.summary);
+    assert.deepEqual(restored.daily,report.daily);
+    assert.deepEqual(restored.orders,report.orders);
+    assert.deepEqual(restored.target,aggregate);
+    const personnel=await request('sales/targets?month=2026-11');
+    assert.equal(personnel.rows.find(row=>row.owner==='看板签单人').orderAmount,'260.02');
+    assert.equal(personnel.rows.find(row=>row.owner==='仅上月有目标').orderAmount,'120.00','未设目标人员仍应显示个人业绩');
+
     await request('dashboard/targets',{month:'2026-11',amount:'999',revision:2},409,manager);
     await request('sales/targets',{month:'2026-11',owner:'看板签单人',amount:'0.11',revision:1},200,manager);
     await assertEffectiveTarget('2026-11','0.31','personnel',2,'1000.00');
@@ -167,9 +233,11 @@ test('独立经营看板：统计口径、目标并发和模块权限',async()=>
 
     await request('sales/targets',{month:'2026-11',owner:'看板签单人',amount:'0',revision:2},200,manager);
     await request('sales/targets',{month:'2026-11',owner:roles[0],amount:'0',revision:1},200,manager);
-    await assertEffectiveTarget('2026-11','0.00','personnel',2,'1000.00');
+    const zeroTargets=await assertEffectiveTarget('2026-11','0.00','personnel',2,'1000.00');
+    assert.equal(zeroTargets.achievedAmount,'360.02','明确设置零目标的人员仍计入完成额');
     await pool.query('UPDATE sales_targets SET amount=NULL WHERE month_key=?',['2026-11']);
-    await assertEffectiveTarget('2026-11','1000.00','manual',0,'1000.00');
+    const fallback=await assertEffectiveTarget('2026-11','1000.00','manual',0,'1000.00');
+    assert.equal(fallback.achievedAmount,independent.achievedAmount);
     await pool.query('INSERT INTO sales_targets(month_key,owner,amount,revision) VALUES(?,?,NULL,0)',['2027-01','看板签单人']);
     await assertEffectiveTarget('2027-01',null,'unset',0,null);
 
@@ -203,6 +271,7 @@ test('独立经营看板：统计口径、目标并发和模块权限',async()=>
           await connection.query('DELETE FROM user_profiles WHERE name=?',[user]);
           await connection.query('DELETE FROM users WHERE name=?',[user]);
         }
+        for(const id of insertedDepartments)await connection.query('DELETE FROM departments WHERE id=?',[id]);
         for(const role of roles)await connection.query('DELETE FROM roles WHERE name=?',[role]);
         await connection.commit();
       }catch(error){await connection.rollback();throw error}finally{connection.release()}

@@ -2,11 +2,13 @@ import React, {useEffect, useRef, useState} from 'react';
 import recipientRegions from './chinaAdministrativeRegions.json';
 import RecipientRegionPicker from './RecipientRegionPicker';
 import {recipientRegionOptions,changeRegion} from './recipientRegionModel';
-import {isCompletedLegacyOrder} from './legacyHistoryModel';
-import {approvalInstanceUrl, approvalLabels, approvalStatus, approvalTime, canSubmitApproval,
-  completedApproval, isApprovalOrder, isCreditSalesOrder, isLegacyApprovedSettlement, isSalesApprovalOrder, submissionProblem} from './feishuApprovalModel';
+import {hasLegacyApproval,isCompletedLegacyOrder} from './legacyHistoryModel';
+import {approvalInstanceUrl, approvalLabels, approvalResultMessage, approvalStatus, approvalTime, approvedNativeModification, canSubmitApproval,
+  completedApproval, isApprovalOrder, isCreditSalesOrder, isLegacyApprovedSettlement, isSalesApprovalOrder, orderListApprovalStatus,
+  pendingNativeModification, submissionProblem} from './feishuApprovalModel';
 import './feishuApproval.css';
 import {createBusinessStateSync} from './businessStateSync';
+import {orderNumber} from './orderNumber';
 
 const pollingDelay = rows => rows.some(row => ['QUEUED', 'SUBMITTING'].includes(row.status)) ? 5000 : 30000;
 
@@ -48,7 +50,11 @@ export function useFeishuApprovals(api, active, onStateUpdate, refreshData) {
         setConfig(settings);
         setRecords(Object.fromEntries(rows.map(row => [row.orderId, row])));
         setError('');
-        const finished = new Set(rows.filter(completedApproval).map(row => `${row.orderId}:${row.instanceCode}:${row.status}`));
+        const finished = new Set(rows.filter(completedApproval).map(row => {
+          // A native edit can change the execution data while the original approval stays approved.
+          const change = approvedNativeModification(row);
+          return `${row.orderId}:${row.instanceCode}:${row.status}:${change?.instanceCode || ''}:${change?.applicationStatus || ''}:${pendingNativeModification(row)?.instanceCode || ''}`;
+        }));
         if (stateSync.current.needsRefresh() || [...finished].some(key => !completed.current.has(key))) {
           await stateSync.current.refresh();
           if (!current || requestedVersion !== version.current) return;
@@ -107,11 +113,23 @@ export function useFeishuApprovals(api, active, onStateUpdate, refreshData) {
   return {config, records, error, busy, request, remember, retry: () => setReload(count => count + 1)};
 }
 
+export function OrderListApprovalStatus({shipment, onReview, disabled, ...props}) {
+  const {order, record, Badge} = props;
+  const status = orderListApprovalStatus(order, record, shipment);
+  if (!status) return <ApprovalStatus {...props}/>;
+  const badge = <Badge tone={status.tone}>{status.label}</Badge>;
+  if (!['变更待核对', '超收待财务核对'].includes(status.label) || !onReview) return badge;
+  // Keep focus on the trigger while loading so the drawer can restore it on close.
+  return <button type="button" className="order-review-trigger" aria-disabled={disabled} onClick={disabled ? undefined : onReview}
+    aria-haspopup="dialog" aria-label={status.label + '，查看订单 ' + orderNumber(order) + ' 的变更详情'}
+    title="查看变更详情">{badge}</button>;
+}
+
 export function ApprovalStatus({order, record, config, error, Badge}) {
   if (order.status === '已取消' || record?.cancelPending) return <Badge tone="warning">{order.status === '已取消' ? '已取消' : '取消待确认'}</Badge>;
   const pending = ['QUEUED', 'SUBMITTING', 'PENDING'].includes(record?.status);
   const warning = ['FAILED', 'UNKNOWN', 'REJECTED', 'CANCELED', 'DELETED'].includes(record?.status) ||
-    (!record && isApprovalOrder(order) && order.status === '审批中');
+    (!record && isApprovalOrder(order) && ['审批中','已驳回'].includes(order.status));
   return <Badge tone={pending ? 'green' : warning ? 'warning' : 'cyan'}>{approvalStatus(order, record, config, error)}</Badge>;
 }
 
@@ -122,7 +140,7 @@ export function ApprovalActions({order, approvals, onSubmit, onMessage, canWrite
   async function synchronize(body = {}) {
     try {
       const result = await approvals.request(order.id, body.retryOriginal ? 'submit' : 'sync', body);
-      if (result) onMessage(approvalLabels[result.status] || '审批状态已更新');
+      if (result) onMessage(approvalResultMessage(result));
     } catch (failure) { onMessage(failure.message); }
   }
   return <span className="feishu-row-actions">
@@ -188,7 +206,7 @@ export function ApprovalFormFields({order, config, disabled, customer, products 
             value={item.approvalDiscount ?? '0'} onChange={event => onDiscountChange?.(index, event.target.value)}/>
         </label>;
       })}</div>
-      <p className="form-hint">折扣仅填写到飞书审批，不影响CRM订单总额；订单总额仍按数量和销售价计算。</p>
+      <p className="form-hint">商品折扣仅用于飞书审批，不影响订单总额。{isCreditSalesOrder(order) && '订单总额为商品合计加上客户承担的运费。'}</p>
     </>}
   </section>;
   if (order.type !== '预收款订单' || !config?.prepaymentReceiptForm || prepaymentDetails || Object.hasOwn(order,'paymentDetails')) return null;
@@ -242,7 +260,7 @@ export function ApprovalFlow({order, approvals, api, Badge}) {
     return () => { current = false; clearTimeout(timer); };
   }, [api, supported, flowKey, reload]);
 
-  if (!supported || (isCompletedLegacyOrder(order) && !record)) return null;
+  if (!supported || (!record && (isCompletedLegacyOrder(order) || hasLegacyApproval(order)))) return null;
   const nodes = flow?.nodes ?? [], timeline = flow?.timeline ?? [];
   const legacyApproved = isLegacyApprovedSettlement(order, record);
   const completedHistory = isCompletedLegacyOrder(order);
@@ -253,7 +271,7 @@ export function ApprovalFlow({order, approvals, api, Badge}) {
     </div>
     {order.status === '已取消' && <p className="feishu-flow-hint">订单已取消，不再发起审批。已有审批记录保留供查阅。</p>}
     {legacyApproved && <p className="feishu-flow-hint" role="status">历史已批准的结算补录，保留原确认结果；无飞书审批记录。</p>}
-    {completedHistory && <p className="feishu-flow-hint" role="status">历史流程已完成（用户确认），保留已有飞书审批记录供查阅。</p>}
+    {completedHistory && <p className="feishu-flow-hint" role="status">历史流程已结束，保留已有飞书审批记录供查阅。</p>}
     {!completedHistory && !legacyApproved && order.status !== '已取消' && (!record || (!record.instanceCode && problem)) && <p className="feishu-flow-hint" role="status">{problem || (order.id ? '尚未发起飞书审批。提交后会按飞书模板流转，并同步审批结果。' : '保存草稿不会发起审批；提交后会在此显示审批人和流程。')}</p>}
     {record?.message && <p className="feishu-flow-error" role="alert">{record.message}</p>}
     {!completedHistory && record && !record.instanceCode && <p className="feishu-flow-hint" role="status">

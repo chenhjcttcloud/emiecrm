@@ -1,5 +1,33 @@
+import {moneyCents} from './orderMoney.js';
+
 export const isLegacyOrder=order=>order?.legacySource?.system==='legacy-feishu-crm';
 export const isCompletedLegacyOrder=order=>isLegacyOrder(order)&&order.legacySource.workflowCompleted===true;
+// An explicit source verdict distinguishes restored approvals from the
+// earlier manually confirmed orders, including in paged list projections.
+export const hasLegacyApproval=order=>isLegacyOrder(order)&&order.status==='已批准'&&
+ order.legacySource.originalAppApprovalStatus==='已批准'&&typeof order.legacySource.workflowCompleted==='boolean';
+export const isRejectedLegacyOrder=order=>isCompletedLegacyOrder(order)&&order.status==='已驳回';
+
+// Only apply the archived collection status to the original figures. Subsequent
+// receipts and ERP adjustments must use the current execution amounts.
+export function legacyCollectionView(order,total=order.total,paid=order.paid){
+ if(!hasLegacyApproval(order))return null;
+ const {originalCollectionStatus:status,paidBaseline}=order.legacySource;
+ if(!['已回款','待回款','待批准'].includes(status))return null;
+ const amount=moneyCents(total),received=moneyCents(paid);
+ if(amount!==moneyCents(order.total)||received!==moneyCents(paidBaseline)||received!==moneyCents(order.paid))return null;
+ const difference=amount===null||received===null?null:(amount-received)/100;
+ const conflict=difference===null||(status==='已回款'?difference!==0:difference<=0);
+ return {status,conflict,difference};
+}
+
+export function legacyWorkflowLabel(order){
+ if(isRejectedLegacyOrder(order))return '历史已驳回';
+ const source=legacyCollectionView(order);
+ if(source?.conflict)return '历史回款待核';
+ if(hasLegacyApproval(order)&&!source)return '历史单据';
+ return isCompletedLegacyOrder(order)?'历史已结清':'历史单据';
+}
 
 export function legacyOrderView(order){
  if(!isLegacyOrder(order))return null;

@@ -26,6 +26,10 @@ async function count(kind,table){assert.match(table,/^[a-z_]+$/);const [[row]]=a
 async function rawState(kind){const [[row]]=await pools[kind].query('SELECT payload FROM state WHERE id=1');return row?.payload?JSON.parse(row.payload):null;}
 async function writeState(kind,state){await pools[kind].query('UPDATE state SET payload=? WHERE id=1',[JSON.stringify(state)]);}
 async function transfer(id){return (await api('domestic','tax-transfers')).find(row=>row.orderId===id);}
+function assertTaxWarehouse(draft){
+  assert.equal(draft.warehouseId,'16181624');
+  assert.equal(draft.warehouseName,'亿觅国际贸易有限公司');
+}
 async function freshProposal({tax=true,product='domestic-product',discount='0',initialDiscount=true}={}){
   const state=await api('domestic','state');
   const reservation=await api('domestic','orders/number-reservations',{requestId:randomUUID()});
@@ -72,10 +76,14 @@ async function execute(){
   async function submitDomestic(proposal){
     const result=await api('domestic',`feishu/approvals/orders/${proposal.id}/create-and-submit`,proposal.body);
     assert.ok(['QUEUED','SUBMITTING','PENDING'].includes(result.approval.status));
+    const returned=result.state.orders.find(row=>row.id===proposal.id);
     if(proposal.order.taxDeclaration){
-      const returned=result.state.orders.find(row=>row.id===proposal.id);
+      assertTaxWarehouse(returned.approvalDraft);
       assert.equal(Number(returned.items[0].approvalDiscount),Number(proposal.body.approval.discounts[0]),'Native API response must contain the normalized approved discount');
       assert.equal(Number(returned.approvalDraft.discounts[0]),Number(proposal.body.approval.discounts[0]));
+    }else{
+      assert.equal(returned.approvalDraft.warehouseId,proposal.order.approvalDraft.warehouseId);
+      assert.equal(returned.approvalDraft.warehouseName,proposal.order.approvalDraft.warehouseName);
     }
     const rows=await waitFor('domestic native approval reaches PENDING',()=>api('domestic','feishu/approvals'),list=>list.some(row=>row.orderId===proposal.id&&row.status==='PENDING'));
     return rows.find(row=>row.orderId===proposal.id);
@@ -86,6 +94,10 @@ async function execute(){
     assert.equal(result.status,status);return result;
   }
   const proposal=await freshProposal({discount:'2.5',initialDiscount:false});
+  // An older client can still send the domestic warehouse in both copies of the plan.
+  const oldWarehouse={warehouseId:'15136229',warehouseName:'亿觅科技'};
+  Object.assign(proposal.order.approvalDraft,oldWarehouse);
+  Object.assign(proposal.body.approval,oldWarehouse);
   Object.assign(proposal.body.approval,{recipientName:'E2E国内批准收件人',recipientPhone:'13900000000',recipientAddress:'E2E国内批准收货地址，仅隔离测试不发货'});
   function assertApprovedRecipient(order){
     for(const field of ['recipientName','recipientPhone','recipientAddress'])
@@ -97,11 +109,17 @@ async function execute(){
   assert.equal(await count('overseas','domestic_tax_imports'),0);
   const pendingSource=(await api('domestic','state')).orders.find(row=>row.id===proposal.id);
   assert.equal(pendingSource.status,'审批中');
+  assertTaxWarehouse(pendingSource.approvalDraft);
   assert.equal(Number(pendingSource.items[0].approvalDiscount),2.5);
   assert.equal(Number(pendingSource.approvalDraft.discounts[0]),2.5);
   assertApprovedRecipient(pendingSource);
   const [[domesticStored]]=await pools.domestic.query('SELECT payload FROM feishu_order_approvals WHERE order_id=?',[proposal.id]);
   const domesticSnapshot=JSON.parse(domesticStored.payload).orderSnapshot;
+  assertTaxWarehouse(domesticSnapshot.approvalDraft);
+  const sourceInstance=(await fixture()).instances.find(row=>row.instance_code===domesticApproval.instanceCode);
+  const note=sourceInstance.form.find(row=>row.id==='note').value;
+  assert.match(note,/亿觅国际贸易有限公司（16181624）/);
+  assert.doesNotMatch(note,/亿觅科技|15136229/);
   assert.equal(Number(domesticSnapshot.items[0].approvalDiscount),2.5);
   assert.equal(Number(domesticSnapshot.approvalDraft.discounts[0]),2.5);
   assertApprovedRecipient(domesticSnapshot);
@@ -135,6 +153,11 @@ async function execute(){
   const [[stored]]=await pools.domestic.query('SELECT payload FROM overseas_tax_transfers WHERE order_id=?',[proposal.id]);
   const storedTransfer=JSON.parse(stored.payload);
   const envelope=storedTransfer.envelope;
+  assertTaxWarehouse(storedTransfer.orderSnapshot.approvalDraft);
+  assertTaxWarehouse(envelope.order.approvalDraft);
+  assertTaxWarehouse(target.approvalDraft);
+  assert.deepEqual(target.rawApprovalDraft,domesticSnapshot.approvalDraft);
+  pass('Domestic approval, transfer and original approval preserved overseas all carry the international warehouse despite stale domestic input');
   assert.equal(Number(storedTransfer.orderSnapshot.items[0].approvalDiscount),2.5);
   assert.equal(Number(envelope.order.items[0].approvalDiscount),2.5);
   assertApprovedRecipient(storedTransfer.orderSnapshot);assertApprovedRecipient(envelope.order);
@@ -196,7 +219,6 @@ async function execute(){
   }
   const localSale=await createLocalOverseas('销售订单'),localDeposit=await createLocalOverseas('预收款订单');
   assert.equal(await count('overseas','feishu_order_approvals'),2);
-  const sourceInstance=(await fixture()).instances.find(row=>row.instance_code===domesticApproval.instanceCode);
   assert.deepEqual(discountValues(sourceInstance.form).map(Number),[2.5]);
   assert.equal((await api('overseas','feishu/approvals')).some(row=>row.orderId===targetId),false);
   const firstSyncUpdatedAt=accepted.updatedAt;
@@ -216,6 +238,8 @@ async function execute(){
   pass('Original initiator withdrawal through the real domestic cancellation API never transfers the order');
 
   const retryProposal=await freshProposal({product:'domestic-missing-product'});
+  assert.equal(retryProposal.order.approvalDraft.warehouseId,undefined);
+  assert.equal(retryProposal.body.approval.warehouseId,undefined);
   const retryApproval=await submitDomestic(retryProposal);
   assert.equal(await transfer(retryProposal.id),undefined);
   await decideDomestic(retryProposal,retryApproval,'APPROVED');
@@ -225,7 +249,9 @@ async function execute(){
   await api('domestic',`tax-transfers/orders/${retryProposal.id}/retry`,{});
   const retried=await waitFor('failed approved transfer is retried by sender',()=>transfer(retryProposal.id),row=>row?.status==='SYNCED');
   assert.match(retried.targetOrderId,/^DT-/);assert.notEqual(retried.targetOrderId,targetId);assert.equal(await count('overseas','domestic_tax_imports'),2);
-  assert.equal((await api('overseas','state')).orders.find(row=>row.id===retried.targetOrderId).status,'已批准');
+  const retriedOrder=(await api('overseas','state')).orders.find(row=>row.id===retried.targetOrderId);
+  assert.equal(retriedOrder.status,'已批准');
+  assertTaxWarehouse(retriedOrder.rawApprovalDraft);
   assert.equal(retried.domesticApprovalStatus,'APPROVED');
   assert.equal(await count('overseas','feishu_order_approvals'),2);
   await api('domestic',`tax-transfers/orders/${retryProposal.id}/retry`,{});

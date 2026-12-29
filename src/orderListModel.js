@@ -19,7 +19,17 @@ export function orderCreatedTime(value){
  return beijingClock.format(instant).slice(0,time.length===5?16:19);
 }
 
-export function orderListQuery({page=1,pageSize=20,query='',type='销售订单',filters={},sort=true}={},exportAll=false){
+export const defaultOrderPageSize=15;
+export const orderPageSizes=[defaultOrderPageSize,20,50,100];
+
+export function savedOrderPageSize(saved){
+ // The old UI wrote 20 even without a selection. An explicit new 20 is stored as {pageSize:20}.
+ if(saved===20)return defaultOrderPageSize;
+ const size=saved?.pageSize??saved;
+ return orderPageSizes.includes(size)?size:defaultOrderPageSize;
+}
+
+export function orderListQuery({page=1,pageSize=defaultOrderPageSize,query='',type='销售订单',filters={},sort=true}={},exportAll=false){
  const params=new URLSearchParams();
  if(!exportAll){params.set('page',String(page));params.set('pageSize',String(pageSize))}
  params.set('type',type);
@@ -40,15 +50,18 @@ export function mergeOrderListShipments(full={},page={}){
   if(Number.isFinite(fullTime)&&Number.isFinite(pageTime)&&fullTime>pageTime)continue;
   records[id]={...detail,...summary};
   if(detail.effectiveOrder&&summary.effectiveOrder)records[id].effectiveOrder={...detail.effectiveOrder,...summary.effectiveOrder};
+  const sameVersion=Number.isFinite(fullTime)&&fullTime===pageTime&&detail.editVersion===summary.editVersion;
   if(!Object.hasOwn(summary,'externalDifference'))delete records[id].externalDifference;
-  if(summary.externalDifference===true&&detail.externalDifference)records[id].externalDifference=detail.externalDifference;
+  if((summary.externalDifference===true||(sameVersion&&summary.externalDifference?.present))&&detail.externalDifference)records[id].externalDifference=detail.externalDifference;
+  if(!summary.externalApproval)delete records[id].externalApproval;
+  else if(sameVersion&&detail.externalApproval)records[id].externalApproval={...detail.externalApproval,...summary.externalApproval};
  }
  return records;
 }
 
 export function createOrderListStore(api,onChange=()=>{}){
  let snapshot={data:null,loading:true,refreshing:false,error:''};
- let active=false,generation=0,key='',inflight=null,queued=null;
+ let active=false,generation=0,lifecycle=0,settledGeneration=-1,key='',inflight=null,queued=null;
  const publish=patch=>{snapshot={...snapshot,...patch};if(active)onChange(snapshot)};
  const current=version=>active&&version===generation;
  function configure(params){
@@ -56,20 +69,31 @@ export function createOrderListStore(api,onChange=()=>{}){
   key=next;generation++;inflight=null;queued=null;
   if(active)publish({loading:!snapshot.data,refreshing:Boolean(snapshot.data),error:''});
  }
+ // A query started after a page/filter change is also a fresh confirmation.
+ // Follow that query instead of treating the obsolete response as an error.
+ function confirmCurrent(data,version,session){
+  if(!active||session!==lifecycle)return null;
+  if(version===generation)return data;
+  const latest=generation;
+  if(inflight)return inflight.then(result=>confirmCurrent(result,latest,session));
+  if(settledGeneration===latest)return snapshot.error?null:snapshot.data;
+  return refresh().then(result=>confirmCurrent(result,latest,session));
+ }
  function refresh(options={}){
   if(!active)return Promise.resolve(null);
   if(inflight){
    if(!options.afterInflight)return inflight;
    if(queued)return queued;
-   const version=generation;
+   const version=generation,session=lifecycle;
    const follow=inflight.then(()=>{
-    if(!current(version))return null;
+    if(!active||session!==lifecycle)return null;
     if(queued===follow)queued=null;
-    return refresh();
+    if(version!==generation)return confirmCurrent(null,version,session);
+    return refresh({afterInflight:true});
    }).finally(()=>{if(queued===follow)queued=null});
    queued=follow;return follow;
   }
-  const version=generation,requestedKey=key;
+  const version=generation,session=lifecycle,requestedKey=key;
   publish({loading:!snapshot.data,refreshing:Boolean(snapshot.data),error:''});
   const request=Promise.resolve().then(async()=>{
    try{
@@ -79,15 +103,16 @@ export function createOrderListStore(api,onChange=()=>{}){
      throw Error('订单列表返回无效，请重试。');
     publish({data,error:''});return data;
    }catch(error){if(current(version))publish({error:error.message||'订单列表加载失败'});return null}
-   finally{if(current(version)){if(inflight===request)inflight=null;publish({loading:false,refreshing:false})}}
+   finally{if(current(version)){settledGeneration=version;if(inflight===request)inflight=null;publish({loading:false,refreshing:false})}}
   });
-  inflight=request;return request;
+  inflight=request;
+  return options.afterInflight?request.then(data=>confirmCurrent(data,version,session)):request;
  }
  return {
   getSnapshot:()=>snapshot,
   start(params){active=true;configure(params);return refresh()},
   configure,
   refresh,
-  dispose(){active=false;generation++;inflight=null;queued=null},
+  dispose(){active=false;generation++;lifecycle++;inflight=null;queued=null},
  };
 }

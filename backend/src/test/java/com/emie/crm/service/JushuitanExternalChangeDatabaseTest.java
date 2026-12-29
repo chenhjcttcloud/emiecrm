@@ -24,14 +24,19 @@ class JushuitanExternalChangeDatabaseTest {
   var source=new DriverManagerDataSource("jdbc:mysql://emiecrm-external-fixture:3306/emiecrm_external_diff_test?allowPublicKeyRetrieval=true&useSSL=false&characterEncoding=UTF-8","root","fixture-only");
   jdbc=new JdbcTemplate(source);manager=new DataSourceTransactionManager(source);
   assertEquals("emiecrm_external_diff_test",jdbc.queryForObject("SELECT DATABASE()",String.class));
-  for(String table:List.of("state","receipts","audit","audit_archives","jst_shipments","jst_credit_pushes","payment_methods","feishu_order_approvals","feishu_receipt_approvals","legacy_history_order_policy","overseas_tax_transfers","order_revisions"))jdbc.execute("DROP TABLE IF EXISTS "+table);
+  jdbc.execute("DROP TABLE IF EXISTS order_number_reservations");
+  jdbc.execute("CREATE TABLE order_number_reservations(order_id VARCHAR(191) PRIMARY KEY,actor_name VARCHAR(191),consumed BOOLEAN,scope VARCHAR(16))");
+  for(String table:List.of("user_profiles","feishu_identities","state","receipts","audit","audit_archives","jst_shipments","jst_credit_pushes","payment_methods","feishu_order_approvals","feishu_order_notes_approvals","feishu_receipt_approvals","legacy_history_order_policy","overseas_tax_transfers","order_revisions"))jdbc.execute("DROP TABLE IF EXISTS "+table);
+  jdbc.execute("CREATE TABLE user_profiles(name VARCHAR(191) PRIMARY KEY,display_name VARCHAR(100),status VARCHAR(16))");
+  jdbc.execute("CREATE TABLE feishu_identities(app_id VARCHAR(128),open_id VARCHAR(128),user_name VARCHAR(191))");
   jdbc.execute("CREATE TABLE state(id INT PRIMARY KEY,payload LONGTEXT)");
   jdbc.execute("CREATE TABLE receipts(seq BIGINT AUTO_INCREMENT PRIMARY KEY,id VARCHAR(191) UNIQUE,payload LONGTEXT)");
   jdbc.execute("CREATE TABLE audit(seq BIGINT AUTO_INCREMENT PRIMARY KEY,id VARCHAR(191) UNIQUE,payload LONGTEXT)");
   jdbc.execute("CREATE TABLE jst_shipments(order_id VARCHAR(191) PRIMARY KEY,payload LONGTEXT,updated_at TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3))");
   jdbc.execute("CREATE TABLE jst_credit_pushes(order_id VARCHAR(191) PRIMARY KEY,payload LONGTEXT,updated_at TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3))");
   jdbc.execute("CREATE TABLE payment_methods(id VARCHAR(191) PRIMARY KEY,name VARCHAR(191),status VARCHAR(20))");
-  // BusinessService.save checks both approval locks even when this fixture has no approval history.
+  // Check original approval identity and pending note/receipt approvals under the same lock as settlement.
+  jdbc.execute("CREATE TABLE feishu_order_notes_approvals(seq BIGINT AUTO_INCREMENT PRIMARY KEY,order_id VARCHAR(191),payload LONGTEXT)");
   jdbc.execute("CREATE TABLE feishu_order_approvals(order_id VARCHAR(191) PRIMARY KEY,status VARCHAR(16) NOT NULL,payload LONGTEXT NOT NULL)");
   jdbc.execute("CREATE TABLE feishu_receipt_approvals(id VARCHAR(64) PRIMARY KEY,status VARCHAR(16) NOT NULL,payload LONGTEXT NOT NULL)");
   jdbc.execute("CREATE TABLE order_revisions(id VARCHAR(64) PRIMARY KEY,order_id VARCHAR(191) NOT NULL,status VARCHAR(16) NOT NULL,payload LONGTEXT NOT NULL)");
@@ -55,27 +60,57 @@ class JushuitanExternalChangeDatabaseTest {
   when(client.query(eq("/open/orders/out/simple/query"),any())).thenAnswer(i->m.createObjectNode().put("code",0).set("data",m.createObjectNode().set("datas",m.createArrayNode())));
   service=new JushuitanService(db,client,m,manager,"sandbox");
  }
- ObjectNode input(){
+ ObjectNode approvedInput(){
   var record=service.sync("o1");var diff=record.path("externalDifference");
+  var saved=(ObjectNode)record();
+  var approval=JushuitanServiceTest.approvedExecution(original.at("/orders/0"),saved,null);
+  jdbc.update("INSERT INTO feishu_order_approvals(order_id,status,payload) VALUES('o1','APPROVED',?)",db.encode(approval.path("originalApprovalSnapshot")));
+  jdbc.update("UPDATE jst_shipments SET payload=? WHERE order_id='o1'",db.encode(saved));
   return m.createObjectNode().put("id",diff.path("id").asText()).put("fingerprint",diff.path("fingerprint").asText())
    .put("version",record.path("editVersion").asText()).put("reason","隔离数据库核对").put("amount",10).put("method","银行转账").put("reference","FIXTURE-BANK");
  }
  JsonNode record(){return db.parse(jdbc.queryForObject("SELECT payload FROM jst_shipments WHERE order_id='o1'",String.class));}
+ @Test void recheckSupersedesOldInvalidDifferenceAndResolvesAfterWarehouseCorrection(){
+  var prior=(ObjectNode)record();
+  prior.putObject("externalDifference").put("id","previous").put("kind","INVALID").put("status","BLOCKED").put("fingerprint","old");
+  jdbc.update("UPDATE jst_shipments SET payload=? WHERE order_id='o1'",db.encode(prior));
+  original.withArray("products").addObject().put("id","p2").put("source","jushuitan").put("jstEnvironment","sandbox").put("jstSku","B").put("enabled",true);
+  db.state(original);
+  actual.put("pay_amount",20);
+  ((ObjectNode)actual.at("/items/0")).put("item_status","Replaced").put("qty",0).put("amount",0);
+  var active=actual.withArray("items").addObject().put("sku_id","B").put("qty",2).put("price",10).put("amount",20);
+  var sales=new Actor("sales","销售",Set.of("business.read","business.write"));
+  var checked=service.sync("o1",sales);
+  assertEquals("SUPERSEDED",checked.at("/externalChanges/0/status").asText());
+  assertEquals("previous",checked.at("/externalChanges/0/id").asText());
+  assertEquals("CONTENT",checked.at("/externalDifference/kind").asText());
+  assertEquals("B",checked.at("/externalDifference/after/items/0/sku_id").asText());
+  active.put("sku_id","A");
+  var corrected=service.sync("o1",sales);
+  assertFalse(corrected.has("externalDifference"));
+  assertEquals("RESOLVED",corrected.at("/externalChanges/1/status").asText());
+  assertEquals(prior.path("request"),record().path("request"));
+  assertEquals(original,db.state(false));
+  assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM receipts",Integer.class));
+  verify(client,never()).upload(any());verify(client,never()).mutate(anyString(),anyString(),any());
+ }
  @Test void receiptAndConfirmationRollbackTogetherAndRetryRecordsOnce(){
-  var input=input();failAudit=true;
+  var input=approvedInput();failAudit=true;
   assertThrows(IllegalStateException.class,()->service.confirmExternal("o1",input,finance));
   assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM receipts",Integer.class));
   assertTrue(record().has("externalDifference"));assertFalse(record().has("effectiveOrder"));
+  assertEquals("AUTHORIZED",record().at("/externalApproval/applicationStatus").asText());
   assertEquals("ATTEMPT_FAILED",record().path("externalTimeline").get(1).path("type").asText());
   assertEquals(2,record().path("externalTimeline").size());
   failAudit=false;service.confirmExternal("o1",input,finance);service.confirmExternal("o1",input,finance);
   assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM receipts",Integer.class));assertEquals(30,record().path("effectiveOrder").path("total").asInt());
   assertEquals(5,record().path("externalTimeline").size());
+  assertEquals("APPLIED",record().at("/externalApproval/applicationStatus").asText());
   assertEquals(original,db.state(false));assertEquals(20,record().path("snapshot").path("total").asInt());
   verify(client,never()).upload(any());verify(client,never()).mutate(anyString(),anyString(),any());
  }
  @Test void independentInstancesCannotDuplicateSettlementOrOverwriteAcceptedBaseline()throws Exception{
-  var input=input();var second=new JushuitanService(db,client,m,manager,"sandbox");var gate=new CountDownLatch(1);
+  var input=approvedInput();var second=new JushuitanService(db,client,m,manager,"sandbox");var gate=new CountDownLatch(1);
   try(var workers=Executors.newFixedThreadPool(2)){
    var jobs=List.of(service,second).stream().map(s->workers.submit(()->{gate.await();return s.confirmExternal("o1",input,finance);})).toList();gate.countDown();
    for(var job:jobs)assertFalse(job.get(15,TimeUnit.SECONDS).has("externalDifference"));
@@ -85,12 +120,15 @@ class JushuitanExternalChangeDatabaseTest {
   assertEquals(1,record().path("externalChanges").size());assertEquals(30,record().path("request").path("pay_amount").asInt());
   var synced=service.sync("o1");assertFalse(synced.has("externalDifference"));assertEquals("ACCEPTED",synced.path("status").asText());assertEquals(original,db.state(false));
  }
- @Test void crmOrderEditAndDetailedJournalCommitOrRollbackTogether(){
+ @Test void draftEditAndDetailedJournalCommitOrRollbackTogether(){
+  // Only drafts can use the direct editor. The shipped order must stay unchanged.
+  var draft = (ObjectNode) original.at("/orders/0").deepCopy();
+  original.withArray("orders").add(draft.put("id","draft-1").put("status","草稿").put("paid",0));
   original.put("revision",0);jdbc.update("UPDATE state SET payload=? WHERE id=1",db.encode(original));
   var actor=new Actor("editor","销售",Set.of("business.read","business.write"));
   var failing=new CrmRepository(jdbc,m){@Override public void audit(String user,String action,JsonNode details){throw new IllegalStateException("simulated detailed journal failure");}};
   var business=new BusinessService(failing,mock(AssetService.class));
-  var next=original.deepCopy();((ObjectNode)next.path("orders").get(0)).put("note","新备注");
+  var next=original.deepCopy();((ObjectNode)next.path("orders").get(1)).put("note","新备注");
   var body=m.createObjectNode().put("revision",0);body.set("data",next);
   var tx=new org.springframework.transaction.support.TransactionTemplate(manager);
   var failure=assertThrows(IllegalStateException.class,()->tx.execute(status->business.save(body,actor)));
@@ -98,7 +136,7 @@ class JushuitanExternalChangeDatabaseTest {
   assertEquals(original,db.state(false));assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM audit",Integer.class));
   var valid=new BusinessService(db,mock(AssetService.class));
   tx.execute(status->valid.save(body,actor));
-  var entries=(List<?>)valid.orderHistory("o1",actor).get("entries");assertEquals(1,entries.size());
+  var entries=(List<?>)valid.orderHistory("draft-1",actor).get("entries");assertEquals(1,entries.size());
   var entry=(JsonNode)entries.get(0);assertEquals("editor",entry.path("user").asText());
   assertEquals("新备注",entry.path("details").path("after").path("note").asText());
   assertFalse(entry.path("details").path("before").has("note"));

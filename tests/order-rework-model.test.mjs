@@ -29,6 +29,7 @@ test('uncertain upload remains a verification step and cancellation remains a se
   const cancelled=orderReworkView(order,{status:'REJECTED'},
     {status:'CANCELLED',nativeStatus:'Cancelled',soId:'original'});
   assert.equal(cancelled.stage,'REVISION');
+  assert.equal(cancelled.label,'修改并重新提交');
   assert.match(cancelled.message,/再次核对/);
 });
 
@@ -37,6 +38,8 @@ test('shipped or funded orders direct users to a change process and do not adver
     [order,{status:'SHIPPED'}],[order,{nativeStatus:'Sent'}]]) {
     const result=orderReworkView(entry,{status:'REJECTED'},shipment);
     assert.equal(result.stage,'CHANGE');
+    assert.equal(result.label,'查看修改限制');
+    assert(!result.canSync);
     assert.match(result.message,/订单变更、退款或退货/);
   }
   for (const status of ['PENDING','APPROVED','UNKNOWN','FAILED'])
@@ -55,6 +58,21 @@ test('paused pushes explain the next action while preserving actual ERP executio
   assert.match(paused.message,/修改并重新提交/);
   const received=creditPushView(order,approval,{creditFulfillment:true,status:'ACCEPTED',nativeStatus:'WaitFConfirm',oId:12});
   assert.equal(received.label,'聚水潭待财务审核');
-  assert.match(received.approvalWarning,/核对并办理修订/);
+  assert.match(received.approvalWarning,/核对聚水潭状态/);
   assert.doesNotMatch(received.message,/暂停新的 ERP 推送/);
+});
+
+test('only a known credit shipment offers sync, and cancellation requires both status fields', () => {
+  const approval={status:'REJECTED',creditPush:{status:'ACCEPTED'}};
+  const shipment={status:'ACCEPTED',creditFulfillment:true,nativeStatus:'WaitFConfirm',oId:123,lastSyncedAt:'2026-12-17T08:25:00Z'};
+  const pending=orderReworkView(order,approval,shipment);
+  assert.equal(pending.label,'修改并重新提交');
+  assert.match(pending.message,/核对并开始修改/);
+  assert.equal(pending.progress,'聚水潭待财务审核');
+  assert.equal(pending.syncedAt,shipment.lastSyncedAt);
+  assert.equal(pending.canSync,true);
+  assert(!orderReworkView(order,approval,null).canSync);
+  assert.equal(orderReworkView(order,approval,{...shipment,status:'CANCELLED'}).stage,'CHECK');
+  assert.equal(orderReworkView(order,approval,{...shipment,nativeStatus:'Cancelled'}).stage,'CHECK');
+  assert.equal(orderReworkView(order,approval,{...shipment,shipments:[{}]}).stage,'CHANGE');
 });

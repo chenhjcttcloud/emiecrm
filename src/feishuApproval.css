@@ -41,3 +41,18 @@
 .feishu-approval-extra input:disabled,.feishu-approval-extra textarea:disabled{color:#8d9ab0;background:#f5f7fb}
 @media(max-width:650px){.feishu-flow{padding:14px}.feishu-flow-nodes{padding-left:8px}.feishu-flow-nodes ul>li{width:100%}.feishu-row-actions{flex-wrap:wrap;white-space:normal}}
 @media(max-width:500px){.feishu-recipient-grid,.feishu-discounts,.feishu-address-regions{grid-template-columns:1fr}}
+
+.order-revisions.feishu-flow{margin:0 0 18px;background:#f4f8ff;border-color:#cddffa;padding:16px 18px;scroll-margin-top:12px}
+.order-revisions[data-state=blocked]{background:#fffbf1;border-color:#f1dba6;color:#76541f}
+.order-revisions[data-state=editable]{background:#f2faf6;border-color:#c5e5d5;color:#29694e}
+.order-revisions .feishu-flow-heading h3{color:inherit;font-size:15px}
+.order-revisions .feishu-flow-heading time{font-size:12px;color:inherit}
+.order-revisions p{margin:7px 0 0;line-height:1.65;font-size:13px}
+.order-revisions .revision-actions:not(:empty){display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
+.order-revisions details{margin-top:12px}
+.revision-footer{order:2}
+.revision-footer:empty{display:none}
+@media(max-width:420px){
+ .modal-footer:has(.revision-footer){flex-wrap:wrap;padding:12px;gap:7px}
+ .modal-footer:has(.revision-footer) button{padding-inline:10px}
+}

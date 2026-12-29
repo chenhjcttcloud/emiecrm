@@ -73,3 +73,10 @@ test('department participation settings preserve empty selection and reject unsa
  assert.deepEqual(normalizeSalesTargetScopeSettings(historical).departmentIds,['gone']);
  for(const change of [{mode:'invalid'},{revision:-1},{revision:1.5},{departmentIds:['d1','d1']},{departments:[{id:'d1',name:'销售部'},{id:'d1',name:'同名部门'}]}])assert.throws(()=>normalizeSalesTargetScopeSettings({...empty,...change}));
 });
+
+test('补录商品导出销售单号并将未知单价和小计留空',()=>{
+ const csv=salesItemsCsv([{orderNumber:'N001',qty:'3',price:null,amount:null,soId:'SO-001',shippedOn:'2026-12-01'}]);
+ assert.ok(csv.includes('聚水潭单号'));
+ assert.ok(csv.includes('SO-001'));
+ assert.ok(!csv.includes('0.00')&&!csv.includes('null'));
+});

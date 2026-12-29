@@ -234,14 +234,40 @@ class OrderRevisionDatabaseTest {
     var task = db.object().put("orderId", ID).put("soId", ID).put("policyVersion", 2).put("trigger", "ORDER_SUBMISSION")
         .put("submissionId", "second-submission").put("approvalUuid", "second-approval");
     new TransactionTemplate(manager).executeWithoutResult(s -> { db.state(true); OrderRevisionService.registerTask(db, task, stateOrder()); });
+    assertEquals(ID + "-R1", task.path("soId").asText());
     var cancelled = OrderRevisionService.executionOrigin(db, ID, task.path("soId").asText());
     task.put("status", "PAUSED").put("attempted", false).put("environment", "production"); task.set("orderSnapshot", stateOrder());
     jdbc.update("INSERT INTO jst_credit_pushes(order_id,payload) VALUES(?,?)", ID, db.encode(task));
     revisions.reopen(ID, request(), writer);
     var next = task.deepCopy().put("soId", ID).put("submissionId", "third-submission").put("approvalUuid", "third-approval");
     new TransactionTemplate(manager).executeWithoutResult(s -> { db.state(true); OrderRevisionService.registerTask(db, next, stateOrder()); });
+    assertEquals(ID + "-R2", next.path("soId").asText());
+    assertThrows(ApiException.class, () -> OrderRevisionService.executionOrigin(db, ID, ID + "-R1"));
     assertEquals(cancelled, OrderRevisionService.executionOrigin(db, ID, next.path("soId").asText()));
     assertEquals(2, count("order_revisions"));
+  }
+
+  @Test void archivedIdentityMustMatchTheRevisionAndPreUpgradeDraftKeepsItsFrozenId() {
+    assertThrows(ApiException.class, () -> OrderRevisionService.executionOrigin(db, ID, ID + "-R1"));
+    revisions.reopen(ID, request(), writer);
+    var task = db.object().put("orderId", ID).put("soId", ID).put("policyVersion", 2).put("trigger", "ORDER_SUBMISSION")
+        .put("submissionId", "second-submission").put("approvalUuid", "second-approval");
+    for (String invalid : List.of(ID, ID + "-R2", "N2612110015-R1")) {
+      var altered = ((ObjectNode) archive()).put("newSoId", invalid);
+      jdbc.update("UPDATE order_revisions SET payload=?", db.encode(altered));
+      assertThrows(ApiException.class, () -> new TransactionTemplate(manager).executeWithoutResult(tx -> {
+        db.state(true); OrderRevisionService.registerTask(db, task, stateOrder());
+      }));
+    }
+    String legacy = "CRM-" + "a".repeat(32);
+    var frozen = ((ObjectNode) archive()).put("newSoId", legacy);
+    jdbc.update("UPDATE order_revisions SET payload=?", db.encode(frozen));
+    assertEquals(legacy, revisions.reopen(ID, request(), writer).path("revision").path("newSoId").asText());
+    new TransactionTemplate(manager).executeWithoutResult(tx -> {
+      db.state(true); OrderRevisionService.registerTask(db, task, stateOrder());
+    });
+    assertEquals(legacy, task.path("soId").asText());
+    assertEquals(frozen.path("oldShipment"), OrderRevisionService.executionOrigin(db, ID, legacy));
   }
 
   @Test void reopensSameCrmIdentityArchivesCompleteExecutionAndReturnsOnlyPublicMetadata() {
@@ -255,7 +281,7 @@ class OrderRevisionDatabaseTest {
     assertEquals(oldApproval, archive().path("oldApproval")); assertEquals(oldOrder, archive().path("oldOrder"));
     assertFalse(document("feishu_order_approvals").has("creditPush"));
     assertFalse(document("feishu_order_approvals").has("creditPushPolicyVersion"));
-    assertTrue(archive().path("newSoId").asText().matches("CRM-[a-f0-9]{32}"));
+    assertEquals(ID + "-R1", archive().path("newSoId").asText());
     assertFalse(BusinessService.canStopFinancially(db, stateOrder()));
     var history = revisions.history(ID, writer);
     assertTrue(history.path("canReopen").asBoolean()); assertEquals("DRAFT", history.path("activeRevision").path("status").asText());
@@ -307,6 +333,23 @@ class OrderRevisionDatabaseTest {
     doThrow(new ApiException("旧单有出库记录")).when(jst).verifyCancelledCreditRevision(any());
     assertThrows(ApiException.class, () -> revisions.reopen(ID, request(), writer));
     assertEquals(0, count("order_revisions")); assertEquals(1, count("jst_shipments"));
+  }
+
+  @ParameterizedTest @ValueSource(strings={"CONTENT", "INVALID"})
+  void cancelledContentDifferenceIsArchivedWithoutAdoptingIt(String kind) {
+    var shipment = document("jst_shipments");
+    shipment.put("externalReadVerified", true);
+    shipment.putObject("externalDifference").put("kind", kind).put("id", "cancelled-difference");
+    ((ObjectNode) shipment.path("lastExternalObservation")).putArray("orders").addObject()
+        .put("so_id", ID).put("o_id", 573066).put("shop_id", 1).put("status", "Cancelled");
+    update("jst_shipments", shipment);
+    var oldOrder = stateOrder();
+    assertTrue(revisions.history(ID, writer).path("canReopen").asBoolean());
+    revisions.reopen(ID, request(), writer);
+    assertEquals(shipment, archive().path("oldShipment"));
+    assertEquals(oldOrder, stateOrder());
+    assertEquals(0, count("jst_shipments"));
+    verify(jst).verifyCancelledCreditRevision(shipment);
   }
 
   @Test void cancellationWrapperUsesLiveAndArchivedQueriesAndNeverWritesToErp() {

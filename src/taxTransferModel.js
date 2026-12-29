@@ -1,4 +1,5 @@
 export const isTaxDeclarationOrder = order => order?.taxDeclaration === true && order?.type === '销售订单' && order?.source !== 'jushuitan-settlement';
+export const taxWarehouse = Object.freeze({warehouseId: '16181624', warehouseName: '亿觅国际贸易有限公司'});
 
 export function taxTransferLocked(order, transfer) {
   return isTaxDeclarationOrder(order) && Boolean(transfer || order.status === '已批准');
@@ -39,7 +40,7 @@ export function taxApprovalConfig(config) {
 // Transferred orders use domestic approval. Never carry a domestic automatic
 // credit-shipping plan into either the draft or transfer.
 export function taxApprovalDraft(draft = {}) {
-  const result = {...draft, creditFulfillment: false};
+  const result = {...draft, ...taxWarehouse, creditFulfillment: false};
   const regionKeys = ['recipientProvince', 'recipientCity', 'recipientDistrict'];
   if (regionKeys.some(key => String(result[key] ?? '').trim())) {
     const province = String(result.recipientProvince ?? '').trim();

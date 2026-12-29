@@ -130,6 +130,20 @@ class JushuitanCreditPushPolicyTest {
     assertTrue(approval.path("creditPush").path("message").asText().contains("快照"));
   }
 
+  @Test void freightIsFrozenOnSubmissionAndMissingLegacyFreightStillMeansZero() throws Exception {
+    var legacy = order();
+    assertTrue(JushuitanCreditPushPolicy.sameApprovedContents(legacy, order().put("freight", 0)));
+    var current = order().put("freight", 7.18).put("total", 17.18);
+    var task = JushuitanCreditPushPolicy.intentForSubmission(approval(current), current, products(), "sandbox");
+    JushuitanCreditPushPolicy.supplement(task, json("{\"freight\":99}"));
+    assertEquals("7.18", task.at("/orderSnapshot/freight").asText());
+    assertFalse(task.path("input").has("freight"));
+    assertTrue(JushuitanCreditPushPolicy.sameApprovedContents(task.path("orderSnapshot"), current));
+    assertFalse(JushuitanCreditPushPolicy.sameApprovedContents(task.path("orderSnapshot"), current.put("freight", 7)));
+    current.remove("freight");
+    assertFalse(JushuitanCreditPushPolicy.sameApprovedContents(task.path("orderSnapshot"), current));
+  }
+
   @Test void manualSupplementsFillOnlyMissingApprovedDataAndPreserveTheOriginalIdentity() throws Exception {
     var order=order(); ((ObjectNode)order.path("approvalDraft")).remove("shopId");
     var approval=approval(order); JushuitanCreditPushPolicy.enqueue(approval,order);

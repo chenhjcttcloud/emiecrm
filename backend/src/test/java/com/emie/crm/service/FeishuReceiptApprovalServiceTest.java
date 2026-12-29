@@ -300,10 +300,18 @@ class FeishuReceiptApprovalServiceTest {
     assertEquals(2,record.path("allocations").get(1).path("paymentDetails").get(0).path("lineNo").asInt());
   }
 
-  @Test void aSettlementStillRejectsAnAssignedPaymentDatedBeforeItsOwnPeriod() throws Exception {
+  @Test void aSettlementAcceptsAnAssignedPaymentDatedBeforeItsOwnPeriod() throws Exception {
     var input=settlementSplitInput();
     ((ObjectNode)input.path("paymentDetails").get(1)).put("receiptDate","2026-10-30");
-    assertTrue(assertThrows(ApiException.class,()->service.create(input,submitter)).getMessage().contains("到账日期"));
+    var result=approval(service.create(input,submitter));
+    assertEquals("PENDING",result.path("status").asText());
+    assertEquals("2026-10-30",ReceiptPaymentDetails.parts(record,record.path("allocations").get(1)).get(0).path("receiptDate").asText());
+  }
+
+  @Test void aSettlementRejectsAnAssignedFuturePayment() throws Exception {
+    var input=settlementSplitInput();
+    ((ObjectNode)input.path("paymentDetails").get(1)).put("receiptDate",java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).plusDays(1).toString());
+    assertTrue(assertThrows(ApiException.class,()->service.create(input,submitter)).getMessage().contains("到账日期不能晚于今天"));
     assertNull(record);verify(client,never()).create(any(),any(),any(),any());
   }
 

@@ -26,13 +26,14 @@ public class BusinessService {
   private final AssetService assets;
   @Value("${CRM_FEISHU_RECEIPT_APPROVAL_CODE:}") private String feishuReceiptApprovalCode = "";
   private static final List<String> RECEIPT_APPROVAL_FIELDS =
-      List.of("id", "type", "customerId", "customer", "owner", "items", "total", "status", "paid", "deletedAt", "paymentDetails");
+      List.of("id", "type", "customerId", "customer", "owner", "items", "total", "freight", "freightMode", "status", "paid", "deletedAt", "paymentDetails");
   private static final String ACTIVE_RECEIPT_APPROVALS = """
       SELECT payload FROM feishu_receipt_approvals
       WHERE status IN ('QUEUED','SUBMITTING','UNKNOWN','PENDING')
          OR (status='APPROVED' AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.booked')),'false')<>'true')
       """;
-  private static final List<String> APPROVAL_FIELDS = List.of("status", "type", "owner", "customerId", "customer", "items", "total", "approvalRequestId", "approvalDraft", "paymentDetails", "taxDeclaration");
+  private static final List<String> APPROVAL_FIELDS = List.of("status", "type", "owner", "customerId", "customer", "items", "total", "freight", "freightMode", "approvalRequestId", "approvalDraft", "paymentDetails", "taxDeclaration");
+  private static final List<String> CORE_FIELDS = List.of("total", "freight", "freightMode", "customerId", "type", "items", "paymentDetails");
 
   public BusinessService(CrmRepository db, AssetService assets) {
     this.db = db;
@@ -42,7 +43,7 @@ public class BusinessService {
   ArrayNode receiptEvidence(JsonNode value) { return ReceiptEvidence.validate(assets, value); }
 
   void requireVisibleAttachments(JsonNode attachments, Actor actor, JsonNode state) {
-    if (!actor.canDeclareOverseasTax() && attachments.isArray() && !attachments.isEmpty())
+    if ((actor.shopRestricted() || !actor.canDeclareOverseasTax()) && attachments.isArray() && !attachments.isEmpty())
       assets.requireVisibleAttachments(attachments, actor, state);
   }
 
@@ -84,7 +85,7 @@ public class BusinessService {
     return state();
   }
 
-  private BigDecimal number(JsonNode value, boolean optional) {
+  private static BigDecimal number(JsonNode value, boolean optional) {
     if (value.isMissingNode() || value.isNull()) {
       if (optional) return BigDecimal.ZERO;
       throw new ApiException("订单金额无效");
@@ -130,9 +131,69 @@ public class BusinessService {
     CustomerExternalLinks.validate(n.path("customers"));
     LegacyCustomerData.validate(n.path("customers"));
     for (var order : n.path("orders")) {
+      require(!order.has("archiveOnly") && !order.path("id").asText().startsWith(LegacyPrepayments.PREFIX),
+          "历史预收款仅供查询，不能写入业务订单");
       require(!order.has("taxDeclaration") || order.path("taxDeclaration").isBoolean(), "海外退税订单标记须为布尔值");
       for (String field : List.of("taxTransfer", "overseasTransfer", "taxSource", "sourceSystem", "sourceOrderId", "sourceOrderNumber", "sourceVersion", "overseasOrderId"))
         require(!order.has(field), "不能在国内订单中伪造跨系统来源或转交状态");
+    }
+  }
+
+  // Full-state saves echo the read-only tax orders shown to finance. Accept unchanged
+  // copies only, then let retainHiddenOrders restore the locked server records.
+  private void discardReadOnlyTaxCopies(JsonNode old, ObjectNode next, Actor actor) {
+    if (actor.canDeclareOverseasTax() || !actor.canViewOverseasTax()) return;
+    var originals = new HashMap<String, JsonNode>();
+    for (var order : old.path("orders"))
+      if (TaxOrderAccess.readOnlyTaxOrder(order, actor)) originals.put(order.path("id").asText(), order);
+    if (originals.isEmpty()) return;
+    // JSON clients round-trip e.g. 20.00 as 20. Compare numbers by value at every depth.
+    Comparator<JsonNode> equalValue = (left, right) -> same(left, right) ? 0 : 1;
+    next.withArray("orders").removeIf(copy -> {
+      var original = originals.get(copy.path("id").asText());
+      if (original == null) return false;
+      if (!original.equals(equalValue, copy) && !editorOrderView(old, original).equals(equalValue, copy))
+        throw new ApiException(403, "海外退税订单仅供财务查看");
+      return true;
+    });
+  }
+
+  private void protectShopAssignment(JsonNode old, ObjectNode next, Actor actor) {
+    var originals = index(old.path("orders"));
+    for (var order : next.path("orders")) {
+      var previous = originals.getOrDefault(order.path("id").asText(), NullNode.instance);
+      var assigned = order.path("accessShopId");
+      var env = order.path("accessShopEnvironment");
+      boolean ordinary = JushuitanCreditPushPolicy.ordinary(order);
+      String planned = order.at("/approvalDraft/shopId").asText("").strip();
+      if (ordinary && isTaxDeclaration(previous)) {
+        TaxOrderAccess.requireVisible(previous, actor);
+        // Older editors clear accessShopId when unchecking tax. For a returned order,
+        // changing representation must never release the original shop or its environment.
+        if (previous.hasNonNull("approvalRequestId") && previous.hasNonNull("accessShopId")) {
+          require("草稿".equals(previous.path("status").asText()),
+              "仅可修改授权店铺已退回的草稿");
+          if (assigned.isNull() && previous.path("accessShopId").asText().equals(planned)) {
+            assigned = previous.path("accessShopId");
+            ((ObjectNode)order).set("accessShopId", assigned);
+          }
+        }
+      }
+      if (!assigned.equals(previous.path("accessShopId")) || !env.equals(previous.path("accessShopEnvironment"))) {
+        require(previous.isNull() || (previous.path("status").asText().equals("草稿") && !previous.hasNonNull("approvalRequestId")),
+            "已提交的订单不能修改归属店铺");
+        if (assigned.isNull() && ordinary && !planned.isBlank()) {
+          ((ObjectNode)order).remove(List.of("accessShopId", "accessShopEnvironment"));
+          continue;
+        }
+        boolean draftOnly = "草稿".equals(order.path("status").asText()) && !order.hasNonNull("approvalRequestId")
+            && planned.isBlank();
+        require((!ordinary || draftOnly) && assigned.isTextual() && OrderScopeService.validId(assigned.asText())
+            && actor.scope().enabled() && actor.scope().shops().containsKey(assigned.asText()), "请选择已授权的归属店铺");
+        ((ObjectNode)order).put("accessShopEnvironment", actor.scope().environment());
+      }
+      if (assigned.isTextual() && !planned.isBlank())
+        require(assigned.asText().equals(planned), "归属店铺与推送店铺不一致");
     }
   }
 
@@ -207,12 +268,22 @@ public class BusinessService {
         || (id.isBlank() && record.path("customer").asText().equals(customer.path("name").asText()));
   }
 
-  private BigDecimal money(JsonNode value, boolean optional) {
+  private static BigDecimal money(JsonNode value, boolean optional) {
     BigDecimal amount = number(value, optional);
     require(amount.signum() >= 0 && amount.stripTrailingZeros().scale() <= 2
         && amount.compareTo(new BigDecimal("999999999999.99")) <= 0,
         "金额须为非负数，最多两位小数且不超过999999999999.99");
     return amount.setScale(2, RoundingMode.UNNECESSARY);
+  }
+
+  /** Customer-paid shipping is separate from merchandise. Older orders omit the field. */
+  static BigDecimal freight(JsonNode order) {
+    if (!order.has("freight")) return BigDecimal.ZERO;
+    try {
+      return money(order.path("freight"), false);
+    } catch (ApiException invalid) {
+      throw new ApiException("运费须为非负金额，最多两位小数且不超过999999999999.99");
+    }
   }
 
   private BigDecimal unitPrice(JsonNode value) {
@@ -235,7 +306,7 @@ public class BusinessService {
 
   private boolean coreChanged(JsonNode order, JsonNode prior) {
     if (isTaxDeclaration(order) != isTaxDeclaration(prior)) return true;
-    for (String key : List.of("total", "customerId", "type", "items", "paymentDetails"))
+    for (String key : CORE_FIELDS)
       if (!same(order.path(key), prior.path(key))) return true;
     return !OrderWarehouse.same(order, prior) || !JushuitanCreditPushPolicy.samePlan(order, prior);
   }
@@ -253,8 +324,11 @@ public class BusinessService {
       boolean locked = prior != null && (frozen.contains(entry.getKey()) || "已批准".equals(prior.path("status").asText())
           || money(prior.path("paid"), true).signum() > 0);
       if (locked) {
-        require(same(prior.path("paymentDetails"), order.path("paymentDetails")), "已提交的预收款明细不能修改或移除");
+        var submittedRows = prior.path("paymentDetails");
+        require(PrepaymentPaymentDetails.sameRows(submittedRows, order.path("paymentDetails")), "已提交的预收款明细不能修改或移除");
         PrepaymentPaymentDetails.validateRows(order);
+        // Browsers echo amounts such as 20.00 as 20. Keep the stored approval snapshot.
+        ((ObjectNode) order).set("paymentDetails", submittedRows.deepCopy());
         continue;
       }
       PrepaymentPaymentDetails.normalize((ObjectNode) order);
@@ -263,21 +337,24 @@ public class BusinessService {
     }
   }
 
-  private void validateTotal(JsonNode order, JsonNode products) {
+  private void validateTotal(JsonNode order, Map<String, JsonNode> products) {
+    FreightMode.validate(order, products.values());
+    var shipping = freight(order);
+    require(shipping.signum() == 0 || ("销售订单".equals(order.path("type").asText())
+        && !isTaxDeclaration(order) && !JushuitanDocumentService.isSettlement(order)), "仅普通国内销售订单可填写运费");
     boolean prepayment = "预收款订单".equals(order.path("type").asText());
     if (prepayment && (order.path("items").isMissingNode() || order.path("items").isNull())) return;
     require(order.path("items").isArray() && (prepayment || !order.path("items").isEmpty()), "销售订单须填写产品明细");
-    var byId = index(products);
     BigDecimal total = BigDecimal.ZERO;
     for (var item : order.path("items")) {
-      require(byId.containsKey(item.path("product").asText()), "订单产品不存在");
+      require(products.containsKey(item.path("product").asText()), "订单产品不存在");
       BigDecimal quantity = number(item.path("qty"), false);
       require(quantity.signum() > 0 && quantity.compareTo(new BigDecimal("1000000000")) <= 0
           && quantity.stripTrailingZeros().scale() <= 6, "产品数量须大于零，最多六位小数且不超过十亿");
       total = total.add(quantity.multiply(unitPrice(item.path("price"))));
     }
-    if (!prepayment) require(total.setScale(2, RoundingMode.HALF_UP).compareTo(money(order.path("total"), false)) == 0,
-        "订单总额与产品明细合计不一致");
+    if (!prepayment) require(total.setScale(2, RoundingMode.HALF_UP).add(shipping).compareTo(money(order.path("total"), false)) == 0,
+        "订单总额应等于产品明细合计加运费");
   }
 
   private static ArrayNode productItems(JsonNode order, Map<String, JsonNode> products) {
@@ -329,11 +406,12 @@ public class BusinessService {
   public List<JsonNode> receipts(Actor actor) {
     var state = state();
     var refs = references(state);
+    var access = new ReceiptVisibility(db, actor, actor.shopRestricted() ? TaxOrderAccess.visibleIds(state, actor) : Set.of());
     var result = new ArrayList<JsonNode>();
     for (var receipt : LegacyHistoryViews.receipts(db)) {
       var order = refs.orders().get(receipt.path("order").asText());
       if (TaxOrderAccess.visible(order, actor))
-        result.add(receiptItems(normalizeReceipt(receipt, refs), order, refs.products()));
+        result.add(access.project(receiptItems(normalizeReceipt(receipt, refs), order, refs.products())));
     }
     result.sort(Comparator.comparing((JsonNode receipt) -> receipt.path("time").asText()).reversed()
         .thenComparing(receipt -> receipt.path("id").asText()));
@@ -346,9 +424,12 @@ public class BusinessService {
         "分页或筛选参数无效");
     var state = state();
     var refs = references(state);
-    var hidden = TaxOrderAccess.hiddenIds(state, actor);
-    String visible = hidden.isEmpty() ? "1=1" : "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.payload,'$.order')),'') NOT IN ("
-        + String.join(",", Collections.nCopies(hidden.size(), "?")) + ")";
+    var scoped = actor.shopRestricted();
+    var orderIds = scoped ? TaxOrderAccess.visibleIds(state, actor) : TaxOrderAccess.hiddenIds(state, actor);
+    var access = new ReceiptVisibility(db, actor, orderIds);
+    String visible = orderIds.isEmpty() ? (scoped ? "1=0" : "1=1")
+        : "BINARY COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.payload,'$.order')),'') " + (scoped ? "IN (" : "NOT IN (")
+        + String.join(",", Collections.nCopies(orderIds.size(), "?")) + ")";
     String customer = "COALESCE(c.name,JSON_UNQUOTE(JSON_EXTRACT(r.payload,'$.customer')))";
     String from = " FROM (SELECT seq,payload FROM receipts UNION ALL SELECT 0 AS seq,payload FROM legacy_history_receipts) r LEFT JOIN (SELECT j.id,j.name,COUNT(*) OVER (PARTITION BY j.name) AS name_count"
         + " FROM state s JOIN JSON_TABLE(COALESCE(s.payload,'{\"customers\":[]}'),"
@@ -365,7 +446,7 @@ public class BusinessService {
         + " AND (?='' OR LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',"
         + "JSON_UNQUOTE(JSON_EXTRACT(r.payload,'$.order')),JSON_UNQUOTE(JSON_EXTRACT(r.payload,'$.orderNumber'))," + customer + ","
         + "JSON_UNQUOTE(JSON_EXTRACT(r.payload,'$.operator')),JSON_UNQUOTE(JSON_EXTRACT(r.payload,'$.method')))))>0" + linkedNumber + ")";
-    var filterArgs = new ArrayList<Object>(hidden);
+    var filterArgs = new ArrayList<Object>(orderIds);
     filterArgs.addAll(List.of(method, method, query, query));
     filterArgs.addAll(numberedOrders);
     Object[] args = filterArgs.toArray();
@@ -380,9 +461,9 @@ public class BusinessService {
           ObjectNode receipt = (ObjectNode) db.parse(row.get("payload").toString());
           receipt.put("customer", Objects.toString(row.get("customer"), ""));
           if (row.get("customerId") != null) receipt.put("customerId", row.get("customerId").toString());
-          return receiptItems(receipt, refs.orders().get(receipt.path("order").asText()), refs.products());
+          return access.project(receiptItems(receipt, refs.orders().get(receipt.path("order").asText()), refs.products()));
         }).toList();
-    var methods = db.rows("SELECT DISTINCT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.method')) AS method FROM (SELECT payload FROM receipts UNION ALL SELECT payload FROM legacy_history_receipts) r WHERE " + visible + " ORDER BY method", hidden.toArray())
+    var methods = db.rows("SELECT DISTINCT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.method')) AS method FROM (SELECT payload FROM receipts UNION ALL SELECT payload FROM legacy_history_receipts) r WHERE " + visible + " ORDER BY method", orderIds.toArray())
         .stream().map(row -> row.get("method")).filter(Objects::nonNull).toList();
     return Map.of("rows", rows, "total", total, "page", currentPage, "amount", summary.get("amount"),
         "customers", summary.get("customers"), "methods", methods);
@@ -456,7 +537,7 @@ public class BusinessService {
   private boolean sameReceiptExecution(JsonNode current, JsonNode snapshot) {
     for (String field : RECEIPT_APPROVAL_FIELDS)
       if (!same(current.path(field), snapshot.path(field))) return false;
-    for (String field : List.of("freight", "freeAmount", "approvalDraft", "executionApproval"))
+    for (String field : List.of("freeAmount", "approvalDraft", "executionApproval"))
       if (!same(current.path(field), snapshot.path(field))) return false;
     return true;
   }
@@ -505,7 +586,7 @@ public class BusinessService {
       if (credit) require(Set.of("销售订单", "海外提货单").contains(order.path("type").asText())
           && !JushuitanDocumentService.isSettlement(order), "预收款及结算补录不能使用预收款核销");
       if (JushuitanDocumentService.isSettlement(order)) for (var detail : ReceiptPaymentDetails.parts(batch, allocation))
-        JushuitanSettlementService.receivedOn(detail.path("receiptDate").asText(), order);
+        JushuitanSettlementService.receivedOn(detail.path("receiptDate").asText());
     }
   }
 
@@ -544,7 +625,7 @@ public class BusinessService {
       var record = db.parse(row.get("payload").toString());
       if (record == null || !record.path("effectiveOrder").isObject()) continue;
       var effective = record.path("effectiveOrder");
-      for (String key : List.of("total", "paid", "items", "freight", "freeAmount", "approvalDraft", "note"))
+      for (String key : List.of("total", "paid", "items", "freight", "freightMode", "freeAmount", "approvalDraft", "note"))
         if (effective.hasNonNull(key) && !(key.equals("paid") && record.path("creditFulfillment").asBoolean()))
           view.set(key, effective.path(key).deepCopy());
       if (ApprovedCreditExecution.trusted(record, order)) view.set("executionApproval", record.path("executionApproval").deepCopy());
@@ -610,10 +691,12 @@ public class BusinessService {
     ObjectNode next = input.deepCopy();
     // Internal migrations and verified receipt postings already carry the full server-side document.
     if (!migration && verifiedReceipt == null) {
+      discardReadOnlyTaxCopies(old, next, actor);
+      protectShopAssignment(old, next, actor);
       TaxOrderAccess.retainHiddenOrders(old, next, actor, submittingOrderId);
       requireVisibleAttachments(body.path("receiptVerification").path("attachments"), actor, old);
     }
-    Set<String> retainedHistory = LegacyHistoryPolicy.protectStateSave(db, old, next);
+    Set<String> retainedHistory = LegacyHistoryPolicy.protectStateSave(db, old, next, !migration);
     JsonNode receiptImages = approvedReceipt == null
         ? body.path("receiptVerification").path("attachments") : approvedReceipt.path("attachments");
     ArrayNode evidence = receiptImages.isMissingNode() || receiptImages.isNull() ? null : receiptEvidence(receiptImages);
@@ -747,12 +830,12 @@ public class BusinessService {
           && same(entry.path("paid"), prior.path("paid"))
           && same(entry.path("status"), prior.path("status")),
           "历史订单客户关联待确认，请编辑订单并重新选择客户");
-      boolean lineItemsChanged = prior.isNull();
-      for (String key : List.of("total", "type", "items"))
+      boolean lineItemsChanged = prior.isNull() || (entry.has("freight") && isTaxDeclaration(entry) != isTaxDeclaration(prior));
+      for (String key : List.of("total", "freight", "freightMode", "type", "items"))
         lineItemsChanged |= !same(entry.path(key), prior.path(key));
       if (lineItemsChanged) {
-        validateTotal(entry, next.path("products"));
-        var catalog = index(next.path("products"));
+        var catalog = nextRefs.products();
+        validateTotal(entry, catalog);
         for (var line : entry.path("items")) {
           var product = catalog.get(line.path("product").asText());
           require(product != null && product.path("source").asText().equals("jushuitan")
@@ -776,7 +859,7 @@ public class BusinessService {
               && paid.compareTo(approvedExecutionTotals.getOrDefault(entry.path("id").asText(), total)) <= 0,
           "订单金额或收款金额无效");
       if (before.signum() > 0)
-        for (String key : List.of("total", "customerId", "type", "items", "paymentDetails")) {
+        for (String key : CORE_FIELDS) {
           if (key.equals("customerId") && prior.path(key).asText().isBlank() && resolved)
             actor.require("payment.write"); // Explicitly repair a legacy association; never infer ambiguous ownership.
           else require(same(entry.path(key), prior.path(key)), "已有收款的订单不可更改金额、产品、客户或类型");
@@ -824,7 +907,7 @@ public class BusinessService {
           if (splitPayments) r.put("paymentLineNo", part.path("lineNo").asInt())
               .put("receiptDate", part.path("receiptDate").asText()).put("receivedOn", part.path("receiptDate").asText());
           else if (settlement) r.put("receivedOn", JushuitanSettlementService.receivedOn(
-              body.path("receiptVerification").path("receivedOn").asText(), entry));
+              body.path("receiptVerification").path("receivedOn").asText()));
           r.put("operator", actor.name());
           if (evidence != null) r.set("attachments", evidence.deepCopy());
           var receiptOrder = approvedReceipt == null && approvedExecutionTotals.containsKey(entry.path("id").asText())
@@ -915,10 +998,13 @@ public class BusinessService {
     var beforeIndex = index(old.path(collection));
     var afterIndex = index(next.path(collection));
     var ids = new TreeSet<String>(beforeIndex.keySet()); ids.addAll(afterIndex.keySet());
+    boolean salesChanged = false;
     for (String id : ids) {
       JsonNode before = beforeIndex.getOrDefault(id, NullNode.instance);
       JsonNode after = afterIndex.getOrDefault(id, NullNode.instance);
       if (before.equals(after)) continue;
+      if (collection.equals("orders") && (DashboardService.reportableSale(before) || DashboardService.reportableSale(after)))
+        salesChanged = true;
       var detail = db.object().put("type", collection.equals("orders") ? "ORDER_CHANGE" : collection.equals("receipts") ? "RECEIPT_CHANGE" : "CUSTOMER_CHANGE")
           .put("source", "CRM").put("recordId", id).put("role", actor.role())
           .put("revisionBefore", old.path("revision").asLong()).put("revisionAfter", next.path("revision").asLong());
@@ -934,6 +1020,7 @@ public class BusinessService {
       }
       db.audit(actor.name(), (before.isNull() ? "新建" : after.isNull() ? "删除" : "修改") + label, detail);
     }
+    if (salesChanged) db.publish(new SalesTargetUpdates.Changed());
   }
 
   @Transactional(readOnly = true)
@@ -1148,10 +1235,12 @@ public class BusinessService {
       }
     }
     var restoredCustomers = index(next.path("customers"));
-    var approvedRestoredTotals = ApprovedCreditExecution.receiptTotals(db, index(next.path("orders")));
+    var restoredProducts = index(next.path("products"));
+    var approvedRestoredTotals = ApprovedCreditExecution.receiptTotals(db, restoredOrders);
     for (var order : next.path("orders")) {
       if (retainedHistory.contains(order.path("id").asText())) continue;
       if (PrepaymentPaymentDetails.hasDetails(order)) PrepaymentPaymentDetails.validateRows(order);
+      if (freight(order).signum() > 0) validateTotal(order, restoredProducts);
       BigDecimal total = money(order.path("total"), false), paid = money(order.path("paid"), true);
       require(paid.compareTo(approvedRestoredTotals.getOrDefault(order.path("id").asText(), total)) <= 0,
           "备份中订单已付金额超过订单总额");
@@ -1178,7 +1267,7 @@ public class BusinessService {
             && "销售订单".equals(receipt.path("type").asText())
             && !receipt.path("method").asText().isBlank()
             && !"预收款核销".equals(receipt.path("method").asText()), "备份中的结算收款流水信息无效");
-        JushuitanSettlementService.receivedOn(receipt.path("receivedOn").asText(), order);
+        JushuitanSettlementService.receivedOn(receipt.path("receivedOn").asText());
         settlementPayments.merge(orderId, amount, BigDecimal::add);
       }
     }
@@ -1288,12 +1377,17 @@ public class BusinessService {
   }
 
   static boolean hasActiveReceiptApproval(CrmRepository db, String orderId) {
+    return activeReceiptOrderIds(db).contains(orderId);
+  }
+
+  static Set<String> activeReceiptOrderIds(CrmRepository db) {
+    var ids = new HashSet<String>();
     for (var row : db.rows(ACTIVE_RECEIPT_APPROVALS)) {
       var batch = db.parse(row.get("payload").toString());
       for (var allocation : batch.path("allocations"))
-        if (orderId.equals(allocation.path("orderId").asText())) return true;
+        ids.add(allocation.path("orderId").asText());
     }
-    return false;
+    return ids;
   }
 
   private void protectReceiptApprovalOrders(Map<String, JsonNode> before, Map<String, JsonNode> after, String ownBatchId) {
@@ -1432,6 +1526,7 @@ public class BusinessService {
             && (prior == null || "草稿".equals(prior.path("status").asText())),
             "海外退税订单须通过国内飞书审批，不能直接修改审批状态或已提交内容");
       }
+      if (!restoring) OrderWarehouse.apply((ObjectNode) next, OrderWarehouse.OVERSEAS_TAX);
     }
   }
 
@@ -1470,13 +1565,27 @@ public class BusinessService {
 
   private boolean onlyLegacyCustomerAssociationChanged(JsonNode next, JsonNode prior) {
     if (prior == null || !prior.path("customerId").asText().isBlank() || next.path("customerId").asText().isBlank()) return false;
-    for (String field : List.of("status", "total", "type", "items", "paid", "owner", "paymentDetails"))
+    for (String field : List.of("status", "total", "freight", "type", "items", "paid", "owner", "paymentDetails"))
       if (!same(next.path(field), prior.path(field))) return false;
     return OrderWarehouse.same(next, prior) && JushuitanCreditPushPolicy.samePlan(next, prior);
   }
 
   private void protectFeishuOrders(Map<String, JsonNode> before, Map<String, JsonNode> after,
       String submittingOrderId, boolean allowLegacyCustomerAssociation) {
+    // A normal save, compact editor command and JSON restore all pass here. An approved
+    // notes change is applied separately, against its frozen order, after Feishu verification.
+    for (var entry : before.entrySet()) {
+      var prior = entry.getValue();
+      if (!"已批准".equals(prior.path("status").asText())) continue;
+      var next = after.get(entry.getKey());
+      require(next != null && "已批准".equals(next.path("status").asText()), "已批准订单不能移除或改回草稿");
+      require(same(prior.path("note"), next.path("note")) && same(prior.path("attachments"), next.path("attachments")),
+          "已批准订单修改备注和附件须先提交飞书变更审批");
+      for (String field : List.of("approvalDraft", "approvalRequestId", "freight", "freightMode", "freeAmount", "executionApproval"))
+        require(same(prior.path(field), next.path(field)), "已批准订单的飞书提交内容与执行金额不能直接修改");
+      if (!same(prior.path("method"), next.path("method")))
+        require(number(next.path("paid"), true).compareTo(number(prior.path("paid"), true)) > 0, "收款方式只能在实际登记收款时更新");
+    }
     for (var entry : after.entrySet()) {
       var next = entry.getValue();
       if (!requiresFeishu(next)) continue;
@@ -1540,7 +1649,7 @@ public class BusinessService {
 
   private boolean creditContentsSame(JsonNode order, JsonNode snapshot) {
     if (!snapshot.isObject()) return false;
-    for (String field : List.of("type", "customerId", "owner", "items", "total", "approvalDraft"))
+    for (String field : List.of("type", "customerId", "owner", "items", "total", "freight", "freightMode", "approvalDraft"))
       if (!same(order.path(field), snapshot.path(field))) return false;
     return true;
   }

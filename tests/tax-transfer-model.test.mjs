@@ -5,6 +5,7 @@ import {approvalDetails, approvalLocksOrder, approvalSettings, canSubmitApproval
 
 const ordinary = {id:'N2612030001', type:'销售订单', status:'草稿', items:[{product:'p1', qty:1, price:10}]};
 const tax = {...ordinary, taxDeclaration:true};
+const international = {warehouseId:'16181624',warehouseName:'亿觅国际贸易有限公司'};
 const configured={salesEnabled:true,salesCanSubmit:true};
 
 test('tax sales use domestic native approval while remaining excluded from domestic credit fulfillment', () => {
@@ -24,17 +25,25 @@ test('tax sales use domestic native approval while remaining excluded from domes
 });
 
 test('tax submission follows domestic template requirements instead of forcing the overseas form', () => {
-  assert.deepEqual(approvalDetails({salesRecipientRequired:false,salesDiscountRequired:false},tax,new Map()),{});
+  assert.deepEqual(approvalDetails({salesRecipientRequired:false,salesDiscountRequired:false},tax,new Map()),international);
   const config={salesRecipientRequired:true,salesDiscountRequired:true};
   assert.throws(()=>approvalDetails(config,tax,new Map()),/收货人/);
   const fields=new Map([['recipientName','张三'],['recipientPhone','13800138000'],['recipientAddress','上海市测试路1号'],['approvalDiscount-0','0']]);
-  assert.deepEqual(approvalDetails(config,tax,fields),{recipientName:'张三',recipientPhone:'13800138000',recipientAddress:'上海市测试路1号',discounts:['0']});
+  assert.deepEqual(approvalDetails(config,tax,fields),{...international,recipientName:'张三',recipientPhone:'13800138000',recipientAddress:'上海市测试路1号',discounts:['0']});
+});
+
+test('tax approval always uses the international warehouse, even with stale form fields', () => {
+  const old = {warehouseId:'15136229',warehouseName:'亿觅科技'};
+  const fields = new Map(Object.entries(old));
+  assert.deepEqual(approvalDetails({}, {...tax,approvalDraft:old}, fields), international);
+  assert.deepEqual(approvalDetails({}, ordinary, fields), old);
+  assert.deepEqual(taxApprovalDraft(), {...international,creditFulfillment:false});
 });
 
 test('tax drafts clear domestic automatic shipping intent without losing the recipient address', () => {
   const result=taxApprovalDraft({creditFulfillment:true,shopId:'1',shopName:'国内店铺',warehouseId:'2',warehouseName:'测试仓',
     logisticsMode:'CARRIER',logisticsCode:'x',logisticsCompany:'快递',recipientProvince:'上海市',recipientCity:'市辖区',recipientDistrict:'浦东新区',recipientAddress:'测试路1号'});
-  assert.deepEqual(result,{creditFulfillment:false,warehouseId:'2',warehouseName:'测试仓',recipientAddress:'上海市浦东新区测试路1号'});
+  assert.deepEqual(result,{creditFulfillment:false,...international,recipientAddress:'上海市浦东新区测试路1号'});
   assert.deepEqual(taxApprovalDraft(result),result);
 });
 

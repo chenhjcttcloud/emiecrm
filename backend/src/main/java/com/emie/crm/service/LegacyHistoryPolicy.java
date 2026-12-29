@@ -4,6 +4,7 @@ import static com.emie.crm.common.exception.ApiException.require;
 
 import com.emie.crm.repository.CrmRepository;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.BooleanNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
@@ -34,21 +35,56 @@ public final class LegacyHistoryPolicy {
     return rows.isEmpty() ? null : (ObjectNode) db.parse(rows.getFirst().get("payload").toString());
   }
 
+  private static void requireOpen(JsonNode order) {
+    require(!completed(order), "历史订单流程已完成，仅供查阅，不能继续审批、收款或发货");
+  }
+
+  private static ObjectNode openContract(CrmRepository db, JsonNode order) {
+    requireOpen(order);
+    ObjectNode policy = policy(db, order.path("id").asText());
+    require(policy != null, "历史订单缺少来源核对记录，不能流转");
+    require(contractMatches(order, policy.path("baseline")), "历史订单合同或来源已变化，请重新核对");
+    return policy;
+  }
+
+  private static boolean approvalReady(JsonNode policy) {
+    return policy.path("approvalReady").asBoolean() && !hasBlockingIssues(policy.path("issues"));
+  }
+
   public static void requireApprovalReady(CrmRepository db, JsonNode order) {
     if (!imported(order)) return;
-    require(!completed(order), "历史订单流程已完成，仅供查阅，不能继续审批、收款或发货");
-    ObjectNode policy = policy(db, order.path("id").asText());
-    if (policy == null) { require(!imported(order), "历史订单缺少来源核对记录，不能流转"); return; }
-    require(imported(order) && contractMatches(order, policy.path("baseline")), "历史订单合同或来源已变化，请重新核对");
-    require(policy.path("approvalReady").asBoolean() && !hasBlockingIssues(policy.path("issues"))
-        && validFinancialContract(order), "历史订单须先核实客户、商品、金额及独立来源，再发起真实审批");
+    require(approvalReady(openContract(db, order)) && validFinancialContract(order),
+        "历史订单须先核实客户、商品、金额及独立来源，再发起真实审批");
+  }
+
+  // An archived product can identify a receivable without being a currently shippable ERP SKU.
+  private static boolean canCollectWithHistoricalProducts(JsonNode order, JsonNode policy) {
+    var source = order.path("legacySource");
+    var issues = policy.path("issues");
+    if (!issues.isArray() || issues.isEmpty()) return false;
+    for (var issue : issues) {
+      String code = issue.isTextual() ? issue.asText() : issue.path("code").asText();
+      if (!"productUnverified".equals(code)) return false;
+    }
+    return "已批准".equals(policy.path("baseline").path("status").asText())
+        && "已批准".equals(source.path("originalAppApprovalStatus").asText())
+        && "待回款".equals(source.path("originalCollectionStatus").asText())
+        && BooleanNode.FALSE.equals(source.path("workflowCompleted"))
+        && !policy.path("workflowCompleted").asBoolean() && !source.path("reportingExcluded").asBoolean()
+        && !order.path("customerId").asText("").isBlank()
+        && decimal(order.path("paid")).compareTo(decimal(order.path("total"))) < 0
+        && decimal(source.path("paidBaseline")).compareTo(decimal(policy.path("baselinePaid"))) == 0;
   }
 
   public static void requireReceiptReady(CrmRepository db, JsonNode order) {
-    requireApprovalReady(db, order);
     if (!imported(order)) return;
+    requireReceiptTerms(order, openContract(db, order));
+  }
+
+  private static void requireReceiptTerms(JsonNode order, JsonNode policy) {
     require("已批准".equals(order.path("status").asText()), "历史订单须通过真实审批后才能登记新增收款");
-    ObjectNode policy = policy(db, order.path("id").asText());
+    require((approvalReady(policy) || canCollectWithHistoricalProducts(order, policy)) && validFinancialContract(order),
+        "历史订单 " + order.path("orderNumber").asText() + " 暂不能收款，请核对原审批和回款状态、客户、商品明细、金额及来源");
     require(decimal(order.path("paid")).compareTo(decimal(policy.path("baselinePaid"))) >= 0,
         "历史已收基线不能减少或重放");
   }
@@ -117,6 +153,10 @@ public final class LegacyHistoryPolicy {
 
   /** Returns unchanged imported contracts that may retain source precision/overpayments for viewing. */
   public static Set<String> protectStateSave(CrmRepository db, JsonNode old, JsonNode next) {
+    return protectStateSave(db, old, next, false);
+  }
+
+  static Set<String> protectStateSave(CrmRepository db, JsonNode old, JsonNode next, boolean allowReceipts) {
     Map<String, JsonNode> before = index(old.path("orders")), after = index(next.path("orders"));
     Map<String, JsonNode> policies = new HashMap<>();
     for (var row : db.rows(POLICY_SELECT)) policies.put(row.get("order_id").toString(), db.parse(row.get("payload").toString()));
@@ -128,8 +168,17 @@ public final class LegacyHistoryPolicy {
       require(previous != null && order != null, "历史来源订单不能移除或通过恢复覆盖");
       require(contractMatches(previous, policy.path("baseline")) && contractMatches(order, policy.path("baseline")),
           "历史来源、合同及已收基线只能通过专用核对入口维护");
-      if (same(previous.path("paid"), order.path("paid")) && same(previous.path("status"), order.path("status"))) {
+      boolean sameStatus = same(previous.path("status"), order.path("status"));
+      if (sameStatus && same(previous.path("paid"), order.path("paid"))) {
         unchanged.add(id); continue;
+      }
+      // Check the locked order before adding the payment. Keep it in the normal receipt ledger path.
+      if (allowReceipts && sameStatus && "已批准".equals(previous.path("status").asText())
+          && decimal(order.path("paid")).compareTo(decimal(previous.path("paid"))) > 0) {
+        requireOpen(previous);
+        requireReceiptTerms(previous, policy);
+        require(validFinancialContract(order), "历史订单本次收款金额无效或超过未收金额");
+        continue;
       }
       requireApprovalReady(db, order);
       require(decimal(order.path("paid")).compareTo(decimal(policy.path("baselinePaid"))) >= 0,

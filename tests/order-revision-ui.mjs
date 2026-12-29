@@ -11,17 +11,24 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const orderId = 'fixture-order';
 const orderNumber = 'N2612110014';
 const oldSoId = orderNumber;
-const newSoId = 'CRM-00112233445566778899aabbccddeeff';
+const newSoId = orderNumber+'-R1';
+const legacySoId = 'CRM-00112233445566778899aabbccddeeff';
 const revisionPath = 'orders/' + orderId + '/revisions';
+const syncPath='jst/orders/'+orderId+'/sync';
+const syncCases=['not-cancelled','sync-cancelled','sync-error'];
 const reopenLabel = '核对并开始修改';
-const scenarios = ['reopen', 'reopen-read-fails', 'paused', 'direct', 'non-credit', 'direct-funded', 'unknown', 'not-cancelled', 'has-receipt', 'stale', 'history'];
+const autoOpenCases = ['reopen', 'reopen-read-fails', 'paused', 'stale', 'auto-retry'];
+const resubmitCases = ['reopen', 'sync-cancelled'];
+const scenarios = [...autoOpenCases, 'direct', 'non-credit', 'direct-funded', 'unknown', ...syncCases, 'has-receipt', 'history'];
 const blockedReasons = {
   'not-cancelled': '聚水潭原单尚未取消，不能修改订单核心资料',
   'has-receipt': '订单已有收款，不能开始修订',
   'direct-funded': '订单已有收款，不能开始修订',
   'unknown': '原聚水潭推单结果待核对，请先核对原任务',
 };
-let scenario, stored, reopened;
+let scenario, stored, reopened, synced, newApproval;
+const awaitingSync=()=>syncCases.includes(scenario)&&!synced;
+const canReopen=()=>autoOpenCases.includes(scenario)||synced;
 const requests = [], errors = [], unexpected = [], externalRequests = [], reports = [];
 
 function fixture() {
@@ -46,26 +53,27 @@ function fixture() {
 
 function revision(status = 'DRAFT') {
   return {id: 'revision-1', orderId, revisionNo: 1, status, oldSoId, oldOId: 123,
-    newSoId, approvalStatus: 'REJECTED', operator: '测试员', createdAt: '2026-12-11T08:00:00Z'};
+    newSoId:scenario==='history'?legacySoId:newSoId, approvalStatus: 'REJECTED', operator: '测试员', createdAt: '2026-12-11T08:00:00Z'};
 }
 
 function approval() {
+  if(newApproval)return newApproval;
   return {orderId, status: 'REJECTED', instanceCode: 'fixture-instance', retryVersion: 'fixture-version',
     ...(reopened || ['direct','non-credit','direct-funded'].includes(scenario) ? {} : {creditPush: {status: scenario === 'paused' ? 'PAUSED' : scenario === 'unknown' ? 'UNKNOWN' : 'ACCEPTED', soId: oldSoId, ...(scenario === 'paused' || scenario === 'unknown' ? {} : {oId: 123})}})};
 }
 
 function shipment() {
-  return reopened || ['direct','non-credit','direct-funded','paused','unknown'].includes(scenario) ? null : {orderId, status: scenario === 'not-cancelled' ? 'ACCEPTED' : 'CANCELLED',
-    nativeStatus: scenario === 'not-cancelled' ? 'WaitPay' : 'Cancelled',
+  return reopened || ['direct','non-credit','direct-funded','paused','unknown'].includes(scenario) ? null : {orderId, status: awaitingSync() ? 'ACCEPTED' : 'CANCELLED',
+    nativeStatus: awaitingSync() ? 'WaitPay' : 'Cancelled',
     soId: oldSoId, oId: 123, creditFulfillment: true, shipments: []};
 }
 
 function revisionResponse() {
   const historical = scenario === 'history';
-  return {canReopen: !reopened && ['reopen', 'reopen-read-fails', 'paused', 'stale'].includes(scenario),
-    editMode: reopened ? 'ACTIVE_REVISION' : scenario === 'direct' ? 'DIRECT' : ['reopen','reopen-read-fails','paused','stale'].includes(scenario) ? 'REVISION' : 'BLOCKED',
+  return {canReopen: !reopened && canReopen(),
+    editMode: reopened ? 'ACTIVE_REVISION' : scenario === 'direct' ? 'DIRECT' : canReopen() ? 'REVISION' : 'BLOCKED',
     canEditCore: reopened || scenario === 'direct', nextStep: scenario === 'direct' ? '原订单未产生 ERP 执行任务，可直接修改后重新提交。' : scenario === 'paused' ? '原推送任务尚未发送，可以归档后开始修改。' : '',
-    reason: blockedReasons[scenario] || '', activeRevision: reopened ? revision() : null,
+    reason: awaitingSync()?blockedReasons['not-cancelled']:blockedReasons[scenario] || '', activeRevision: reopened ? revision() : null,
     rows: reopened ? [revision()] : historical ? [revision('SUBMITTED')] : []};
 }
 
@@ -86,24 +94,46 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
           const chunks = [];
           for await (const chunk of req) chunks.push(chunk);
           request.body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+          if(req.method==='POST'&&path===syncPath){
+            assert(awaitingSync());
+            assert.deepEqual(request.body,{});
+            synced=scenario==='sync-cancelled';
+            return respond(200,{...shipment(),...(scenario==='sync-error'?{syncError:'聚水潭连接超时'}:{})});
+          }
           if (req.method === 'POST' && path === revisionPath) {
-            assert(['reopen', 'reopen-read-fails', 'paused', 'stale'].includes(scenario), 'Blocked scenarios must not request a revision');
+            assert(canReopen(), 'Blocked scenarios must not request a revision');
             assert.equal(request.body.revision,stored.revision);
             const opened=requests.filter(row=>row.scenario===scenario&&row.path==='orders/editor-context'&&row.contextRevision!==undefined).at(-1);
             assert(opened,'revision action requires an editor context');
             assert.equal(request.body.revision,opened.contextRevision,'revision POST must carry the version read by the opened editor');
             assert.deepEqual(Object.keys(request.body),['revision'],'specialized revision API keeps its original compact revision body');
             if (scenario === 'stale') return respond(409, {error: '数据已由其他操作更新，请刷新后重试'});
+            if (scenario === 'auto-retry' && requests.filter(row=>row.scenario===scenario&&row.method==='POST'&&row.path===revisionPath).length===1){
+              // Simulate an unrelated business revision advancing after the editor was opened.
+              stored={...stored,revision:stored.revision+1};
+              return respond(409, {error: '数据已由其他操作更新，请刷新后重试'});
+            }
             assert.equal(reopened, false, 'One click must not create a second revision');
             reopened = true;
             stored = {...stored, revision: stored.revision + 1};
             return respond(200, {state: stored, revision: revision()});
           }
-          if(req.method==='POST'&&path==='orders/'+orderId+'/editor-draft'&&['reopen','paused','direct','non-credit'].includes(scenario)){
+          if(req.method==='POST'&&path==='orders/'+orderId+'/editor-draft'&&['auto-retry','paused','direct','non-credit'].includes(scenario)){
             assert(reopened||['direct','non-credit'].includes(scenario),'Core changes require a confirmed revision or an order without any execution task');
             assert.equal(request.body.order.id,orderId);assert.equal(request.body.order.status,'草稿');
             assert.equal(Object.hasOwn(request.body,'data'),false,'ordinary draft save stays compact after the specialized revision action');
             const applied=fixtureApplyEditorCommand(stored,request.body,'draft');stored=applied.state;
+            return respond(200,applied.result);
+          }
+          if(req.method==='POST'&&path==='orders/'+orderId+'/editor-submit'&&resubmitCases.includes(scenario)){
+            assert(reopened,'New approval requires a verified and archived cancelled execution');
+            if(scenario==='sync-cancelled')assert(synced);
+            assert.equal(request.body.order.id,orderId);
+            assert.equal(request.body.order.total,128.5);
+            assert.equal(request.body.approval.retryVersion,'fixture-version');
+            assert.equal(request.body.approval.recipientName,'新收件人');
+            const applied=fixtureApplyEditorCommand(stored,request.body,'submit');
+            stored=applied.state;newApproval=applied.result.approval;
             return respond(200,applied.result);
           }
           unexpected.push(request);
@@ -115,7 +145,16 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
         if (path === 'status') data = {setup: true, loginRequired: true, testMode: true};
         else if (path === 'me') data = {name: 'fixture', displayName: '测试员', role: '销售',
           permissions: ['business.read', 'business.write', 'payment.write']};
-        else if(path==='orders/editor-context'){request.contextRevision=stored.revision;data=fixtureEditorContext(stored,{orderId:url.searchParams.get('orderId')||undefined,approval:record,shipment:ship})}
+        else if(path==='orders/editor-context'){
+          request.contextRevision=stored.revision;
+          data=fixtureEditorContext(stored,{orderId:url.searchParams.get('orderId')||undefined,approval:record,shipment:ship});
+          data.referencesEtag='fixture-catalog';
+          if(url.searchParams.get('knownReferences')===data.referencesEtag){
+            request.reusedReferences=true;
+            data.referencesUnchanged=true;
+            for(const key of ['customers','products','referenceEtags'])delete data[key];
+          }
+        }
         else if (path === 'state') data = stored;
         else if (path === revisionPath) {
           if (scenario === 'reopen-read-fails' && reopened) return respond(503,{error:'读取修订条件失败，请重试'});
@@ -126,8 +165,8 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
           options: {customers: ['原客户', '新客户'], owners: ['测试员'], statuses: ['草稿']},
           shipments: ship ? {[orderId]: ship} : {}};
         else if (path === 'feishu/approvals') data = [record];
-        // The draft path must work without an available approval submission route.
-        else if (path === 'feishu/approvals/config') data = {enabled: false, canSubmit: false, salesEnabled: false};
+        // Draft saves remain available when approval submission isn't configured.
+        else if (path === 'feishu/approvals/config') data = {enabled: resubmitCases.includes(scenario), canSubmit: resubmitCases.includes(scenario), salesEnabled: resubmitCases.includes(scenario)};
         else if (path === 'jst/shipments') data = ship ? [ship] : [];
         else if (path === 'jst/config') data = {configured: true, environment: 'sandbox'};
         else if (path === 'jst/credit-shipping-options') data = {enabled: true, mode: 'CREDIT',
@@ -141,7 +180,7 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
         else if (path.endsWith('/history')) data = {entries: []};
         else if (path.endsWith('/flow')) data = {nodes: [], timeline: []};
         else if (['auth/feishu/config', 'feishu/receipt-approvals/config', 'tax-transfers/config'].includes(path)) data = {enabled: false};
-        else if (path === 'system/users') data = [{name: 'fixture', displayName: '测试员', status: '启用'}];
+        else if (path === 'system/member-names') data = ['测试员'];
         else if (path === 'jst/warehouses') data = [{id: 1, name: '测试仓库'}];
         else if (['system/payment-methods', 'feishu/receipt-approvals', 'tax-transfers', 'jst/logistics-companies'].includes(path)) data = [];
         else {unexpected.push(request); return respond(404, {error: 'Unknown synthetic fixture API'});}
@@ -160,7 +199,7 @@ try {
   browser = await chromium.launch({headless: true, ...(process.env.UI_BROWSER_EXECUTABLE ?
     {executablePath: process.env.UI_BROWSER_EXECUTABLE} : {})});
   for (scenario of scenarios) {
-    stored = fixture(); reopened = false;
+    stored = fixture(); reopened = false; synced=false;newApproval=null;
     const before = structuredClone(stored), start = requests.length;
     const context = await browser.newContext({viewport: {width: 1440, height: 1200}, serviceWorkers: 'block'});
     await context.addInitScript(() => sessionStorage.setItem('crm-token', 'synthetic-order-revision-fixture'));
@@ -178,11 +217,12 @@ try {
     await page.goto(origin + '/#sales-orders');
     await page.locator('.order-menu-trigger').first().click();
     const menu=page.getByRole('group', {name: '订单操作', exact: true});
-    assert.equal(await menu.getByRole('button', {name:'修改并重新提交', exact:true}).count(),scenario === 'non-credit' ? 0 : 1);
+    const menuLabel=scenario==='non-credit'?'编辑':['direct-funded','has-receipt'].includes(scenario)?'查看修改限制':
+      scenario==='unknown'?'核对聚水潭状态':'修改并重新提交';
     assert.equal(await menu.getByRole('button', {name:'重新发起飞书审批', exact:true}).count(),0);
     assert.equal(await menu.getByRole('button', {name:'修改备注和附件', exact:true}).count(),0);
-    await page.getByRole('group', {name: '订单操作', exact: true})
-      .getByRole('button', {name: scenario === 'non-credit' ? '编辑' : '修改并重新提交', exact: true}).click();
+    const automatic=autoOpenCases.includes(scenario)?page.waitForResponse(response=>new URL(response.url()).pathname==='/api/'+revisionPath&&response.request().method()==='POST'):null;
+    await menu.getByRole('button', {name:menuLabel, exact:true}).click();
     const dialog = page.getByRole('dialog', {name: '订单与收款表单', exact: true});
     await dialog.waitFor();
     const panel = dialog.getByRole('region', {name: '订单修订与重审', exact: true});
@@ -195,63 +235,82 @@ try {
     const address = dialog.getByRole('textbox', {name: '详细地址', exact: true});
     const coreFields=scenario === 'non-credit' ? [quantity,price,customer] : [quantity,price,customer,recipient,phone,address];
     if (scenario === 'direct') await page.waitForFunction(() => !document.querySelector('input[aria-label="数量"]').disabled);
-    for (const field of coreFields) assert.equal(await field.isDisabled(), !['direct','non-credit'].includes(scenario));
-    if (!['direct','non-credit'].includes(scenario)) {
-      assert(await dialog.getByRole('button', {name: '请先核对并开始修改', exact:true}).isDisabled());
+    if(!automatic)for (const field of coreFields) assert.equal(await field.isDisabled(), !['direct','non-credit'].includes(scenario));
+    if (!automatic&&!['direct','non-credit'].includes(scenario)) {
+      assert.equal(await dialog.getByRole('button',{name:'保存草稿',exact:true}).count(),0);
       assert.equal(await dialog.getByRole('button', {name: '保存备注和附件', exact:true}).isDisabled(), false);
     }
 
     const openedContext=requests.slice(start).find(request=>request.path==='orders/editor-context');
     assert.equal(openedContext.contextRevision,before.revision);
-    async function clickReopen(){
-      const freshContext=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/orders/editor-context');
-      const [response]=await Promise.all([
-        page.waitForResponse(response=>new URL(response.url()).pathname==='/api/'+revisionPath&&response.request().method()==='POST'),
-        panel.getByRole('button',{name:reopenLabel,exact:true}).click()
-      ]);
-      assert.equal(response.request().postDataJSON().revision,openedContext.contextRevision,'reopen uses context revision, not a partial view revision');
-      if(response.ok()){
-        const latest=await freshContext;assert.equal(latest.status(),200);const data=await latest.json();
-        assert.equal(data.revision,before.revision+1);assert.equal(data.order.id,orderId);
-      }else{freshContext.catch(()=>{});}
-      return response;
+    if(automatic){
+      const response=await automatic;
+      assert.equal(response.request().postDataJSON().revision,openedContext.contextRevision);
+      assert.equal(response.ok(),!['stale','auto-retry'].includes(scenario));
+    }
+    if(awaitingSync()){
+      await panel.getByText(blockedReasons['not-cancelled'],{exact:true}).waitFor();
+      const note=dialog.getByRole('textbox',{name:'备注',exact:true});
+      await note.fill('核对时补充的备注');
+      const sync=dialog.getByRole('button',{name:reopenLabel,exact:true});
+      const after=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/'+syncPath);
+      await sync.click();
+      await after;
+      if(scenario==='sync-error')await panel.getByRole('alert').filter({hasText:'聚水潭连接超时'}).waitFor();
+      if(synced)await page.waitForFunction(() => !document.querySelector('input[aria-label="数量"]').disabled);
+      else {
+        await sync.waitFor();
+        for(const field of coreFields)assert(await field.isDisabled());
+        assert.equal(reopened,false);
+      }
+      assert.equal(await note.inputValue(),'核对时补充的备注');
     }
     if (scenario === 'reopen-read-fails') {
-      await clickReopen();
       await panel.getByRole('alert').filter({hasText:'读取修订条件失败，请重试'}).waitFor();
       for (const field of coreFields) assert(await field.isDisabled());
-      assert(await dialog.getByRole('button', {name:'请先核对并开始修改',exact:true}).isDisabled());
+      assert.equal(await dialog.getByRole('button',{name:reopenLabel}).count(),0);
       assert.equal(stored.orders[0].customerId,before.orders[0].customerId);
       assert.deepEqual(stored.orders[0].items,before.orders[0].items);
-    } else if (['reopen','paused','direct','non-credit'].includes(scenario)) {
-      if (!['direct','non-credit'].includes(scenario)) {
-        const confirmed=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/'+revisionPath&&response.request().method()==='GET');
-        await clickReopen();
-        assert.equal((await confirmed).status(),200);
+    } else if (['reopen','sync-cancelled','paused','direct','non-credit','auto-retry'].includes(scenario)) {
+      if (scenario==='auto-retry') {
+        await panel.getByRole('alert').filter({hasText:'数据已由其他操作更新，请刷新后重试'}).waitFor();
+        for(const field of coreFields)assert(await field.isDisabled());
+        const retried=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/'+revisionPath&&response.request().method()==='POST');
+        await dialog.getByRole('button',{name:reopenLabel,exact:true}).click();
+        const response=await retried;assert.equal(response.status(),200);
+        assert.equal(response.request().postDataJSON().revision,before.revision+1,'retry must use the latest editor context revision');
       }
       else if (scenario === 'direct') {
         await panel.getByText('原订单未产生 ERP 执行任务，可直接修改后重新提交。', {exact:true}).waitFor();
-        assert.equal(await panel.getByRole('button', {name: reopenLabel, exact:true}).count(), 0);
+        assert.equal(await dialog.getByRole('button', {name: reopenLabel, exact:true}).count(), 0);
       }
       await page.waitForFunction(() => !document.querySelector('input[aria-label="数量"]').disabled);
-      for (const field of coreFields) assert.equal(await field.isDisabled(), false);
+      for (const field of coreFields) assert(!await field.isDisabled(), scenario+' '+await field.getAttribute('aria-label'));
       await dialog.getByText('测试仓库 · 1 种商品有库存记录').waitFor();
-      if (!['direct','non-credit'].includes(scenario)) assert.match(await panel.innerText(), /保留原\s*CRM\s*单号/);
+      if (!['direct','non-credit'].includes(scenario)) {
+        assert.match(await panel.innerText(), /保留原\s*CRM\s*单号/);
+        assert.equal(await panel.getByRole('status').locator('strong').innerText(),newSoId);
+      }
       await quantity.fill('3'); await price.fill('42.8333');
-      await customer.click();
-      await page.getByRole('option', {name: '新客户', exact: true}).click();
+      if(!resubmitCases.includes(scenario)){
+        await customer.click();
+        await page.getByRole('option', {name: '新客户', exact: true}).click();
+      }
       if (scenario !== 'non-credit') {await recipient.fill('新收件人'); await phone.fill('11111111111'); await address.fill('隔离测试新路20号');}
       assert.equal(await quantity.inputValue(), '3'); assert.equal(await price.inputValue(), '42.8333');
       if (scenario !== 'non-credit') {assert.equal(await recipient.inputValue(), '新收件人'); assert.equal(await address.inputValue(), '隔离测试新路20号');}
-      const saved = page.waitForResponse(response => new URL(response.url()).pathname==='/api/orders/'+orderId+'/editor-draft'&&response.request().method()==='POST');
-      await dialog.getByRole('button', {name: '保存草稿', exact: true}).click();
+      const resubmit=resubmitCases.includes(scenario);
+      const saved = page.waitForResponse(response => new URL(response.url()).pathname==='/api/orders/'+orderId+(resubmit?'/editor-submit':'/editor-draft')&&response.request().method()==='POST');
+      await dialog.getByRole('button', {name: resubmit?'修改后重新提交':'保存草稿', exact: true}).click();
       assert.equal((await saved).status(), 200);
       await page.waitForFunction(() => !document.querySelector('.dialog-layer.is-open'));
       const order = stored.orders[0];
+      if(synced)assert.equal(order.note,'核对时补充的备注');
       assert.equal(order.id, before.orders[0].id); assert.equal(order.orderNumber, orderNumber);
-      assert.equal(order.customerId, 'c2'); assert.equal(order.customer, '新客户');
+      assert.equal(order.customerId, resubmit?'c1':'c2'); assert.equal(order.customer, resubmit?'原客户':'新客户');
       assert.equal(Number(order.items[0].qty), 3); assert.equal(Number(order.items[0].price), 42.8333);
-      assert.equal(order.total, 128.5); assert.equal(order.paid, 0); assert.equal(order.status, '草稿');
+      assert.equal(order.total, 128.5); assert.equal(order.paid, 0); assert.equal(order.status, resubmit?'审批中':'草稿');
+      if(resubmit)assert.equal(newApproval.status,'QUEUED');
       if (scenario !== 'non-credit') {
         assert.equal(order.approvalDraft.recipientName, '新收件人');
         assert.equal(order.approvalDraft.recipientPhone, '11111111111');
@@ -259,26 +318,26 @@ try {
       }
       assert.deepEqual(stored.customers, before.customers); assert.deepEqual(stored.products, before.products);
     } else if (scenario === 'stale') {
-      await clickReopen();
       await panel.getByRole('alert').filter({hasText: '数据已由其他操作更新，请刷新后重试'}).waitFor();
       for (const field of coreFields) assert(await field.isDisabled());
       assert.deepEqual(stored, before);
     } else if (scenario === 'history') {
-      await panel.getByText(newSoId, {exact: true}).waitFor();
+      await panel.getByText(legacySoId, {exact: true}).waitFor();
       assert((await panel.innerText()).includes(oldSoId));
-      assert.equal(await panel.getByRole('button', {name: reopenLabel, exact: true}).count(), 0);
+      assert.equal(await dialog.getByRole('button', {name: reopenLabel, exact: true}).count(), 1);
       assert.deepEqual(stored, before);
     } else {
-      await panel.getByText(blockedReasons[scenario], {exact: true}).waitFor();
-      assert.equal(await panel.getByRole('button', {name: reopenLabel, exact: true}).count(), 0);
+      await panel.getByText(blockedReasons[awaitingSync()?'not-cancelled':scenario], {exact: true}).waitFor();
+      assert.equal(await dialog.getByRole('button', {name: reopenLabel, exact: true}).count(), awaitingSync()?1:0);
       for (const field of coreFields) assert(await field.isDisabled());
       assert.deepEqual(stored, before);
     }
     const writes = requests.slice(start).filter(request => request.method !== 'GET');
-    assert.deepEqual(writes.map(request => request.path), ['reopen','paused'].includes(scenario) ? [revisionPath,'orders/'+orderId+'/editor-draft'] : ['direct','non-credit'].includes(scenario) ? ['orders/'+orderId+'/editor-draft'] : ['stale','reopen-read-fails'].includes(scenario) ? [revisionPath] : []);
-    reports.push({scenario, coreEditable: ['reopen','paused','direct','non-credit'].includes(scenario), crmIdentityRetained: true,
+    if(reopened)assert(requests.slice(start).some(request=>request.path==='orders/editor-context'&&request.reusedReferences),'Reopened editor must reuse confirmed unchanged references');
+    assert.deepEqual(writes.map(request => request.path), synced?[syncPath,revisionPath,'orders/'+orderId+'/editor-submit']:awaitingSync()?[syncPath]:scenario==='reopen'?[revisionPath,'orders/'+orderId+'/editor-submit']:scenario==='auto-retry'?[revisionPath,revisionPath,'orders/'+orderId+'/editor-draft']:scenario==='paused'?[revisionPath,'orders/'+orderId+'/editor-draft']:['direct','non-credit'].includes(scenario) ? ['orders/'+orderId+'/editor-draft'] : ['stale','reopen-read-fails'].includes(scenario) ? [revisionPath] : []);
+    reports.push({scenario, automaticallyOpened: Boolean(automatic), coreEditable: ['reopen','sync-cancelled','paused','direct','non-credit','auto-retry'].includes(scenario), crmIdentityRetained: true,
       openedContextRevision:openedContext.contextRevision,revisionPosted:writes.find(request=>request.path===revisionPath)?.body?.revision,
-      freshContextAfterReopen:!reopened||requests.slice(start).some(request=>request.path==='orders/editor-context'&&request.contextRevision===before.revision+1),
+      freshContextAfterReopen:!reopened||requests.slice(start).some(request=>request.path==='orders/editor-context'&&request.contextRevision===before.revision+(scenario==='auto-retry'?2:1)),
       writes: writes.map(request => ({method: request.method, path: request.path}))});
     await context.close();
   }

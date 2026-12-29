@@ -2,23 +2,36 @@ package com.emie.crm.repository;
 
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.*;
+import java.io.IOException;
 import java.sql.Timestamp;
 import java.nio.charset.StandardCharsets;
 import com.emie.crm.common.audit.AuditCompression;
 import java.time.Instant;
 import java.time.format.DateTimeFormatterBuilder;
 import java.util.*;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.ApplicationEventPublisherAware;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 @Repository
-public class CrmRepository {
+public class CrmRepository implements ApplicationEventPublisherAware {
+  private ApplicationEventPublisher events;
   private final JdbcTemplate jdbc;
   private final ObjectMapper mapper;
 
   public CrmRepository(JdbcTemplate jdbc, ObjectMapper mapper) {
     this.jdbc = jdbc;
     this.mapper = mapper;
+  }
+
+  @Override
+  public void setApplicationEventPublisher(ApplicationEventPublisher events) {
+    this.events = events;
+  }
+
+  public void publish(Object event) {
+    if (events != null) events.publishEvent(event);
   }
 
   public JdbcTemplate jdbc() {
@@ -42,15 +55,28 @@ public class CrmRepository {
   }
 
   public JsonNode state(boolean lock) {
-    var rows =
-        jdbc.queryForList("SELECT payload FROM state WHERE id=1" + (lock ? " FOR UPDATE" : ""));
-    return rows.isEmpty() ? NullNode.instance : parse((String) rows.getFirst().get("payload"));
+    return readSnapshot("SELECT payload FROM state WHERE id=1" + (lock ? " FOR UPDATE" : ""), NullNode.instance);
   }
 
   /** Warehouse selection only needs the catalog, never the full order and customer history. */
   public JsonNode products() {
-    return jdbc.query("SELECT JSON_EXTRACT(payload, '$.products') FROM state WHERE id=1",
-        rs -> rs.next() ? parse(rs.getString(1)) : mapper.createArrayNode());
+    return readSnapshot("SELECT JSON_EXTRACT(payload, '$.products') FROM state WHERE id=1", mapper.createArrayNode());
+  }
+
+  public JsonNode customers() {
+    return readSnapshot("SELECT JSON_EXTRACT(payload, '$.customers') FROM state WHERE id=1", mapper.createArrayNode());
+  }
+
+  // Parse the UTF-8 column while the result set is open, avoiding a second full-size String.
+  private JsonNode readSnapshot(String sql, JsonNode missingRow) {
+    return jdbc.query(sql, rs -> {
+      if (!rs.next()) return missingRow;
+      try (var stream = rs.getBinaryStream(1)) {
+        return stream == null ? NullNode.instance : mapper.readTree(stream);
+      } catch (IOException | RuntimeException e) {
+        throw new IllegalStateException("数据库JSON无效", e);
+      }
+    });
   }
 
   /** Serialize with business writes without transferring or parsing the unused JSON snapshot. */

@@ -2,11 +2,14 @@ package com.emie.crm.service;
 
 import com.emie.crm.common.exception.ApiException;
 import com.emie.crm.repository.CrmRepository;
+import com.emie.crm.security.Actor;
+import com.emie.crm.security.ShopScope;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import static org.junit.jupiter.api.Assertions.*;
@@ -16,6 +19,26 @@ class AssetServiceTest {
   private final JdbcTemplate jdbc = mock(JdbcTemplate.class);
   private final CrmRepository db = mock(CrmRepository.class);
   private AssetService service() { when(db.jdbc()).thenReturn(jdbc); return new AssetService(db); }
+
+  @Test void proposedAndReplacedImagesFollowTheOrdersCurrentShopVisibility() {
+    var service = service();
+    var mapper = new ObjectMapper();
+    var state = mapper.createObjectNode();
+    var orders = state.putArray("orders");
+    var hidden = orders.addObject().put("id", "hidden").put("accessShopId", "42");
+    var visible = orders.addObject().put("id", "visible").put("accessShopId", "27");
+    var viewer = new Actor("sales", "销售", Set.of("business.read"), false, new ShopScope("sandbox", Set.of("27")));
+    var images = mapper.createArrayNode();
+    for (String key : List.of("a", "b")) images.addArray().addObject().put("url", AssetService.PREFIX + key.repeat(64));
+    when(db.rows(contains("FROM feishu_order_notes_approvals"))).thenReturn(List.of(Map.of("order_id", "hidden", "images", images.toString())));
+    when(db.parse(images.toString())).thenReturn(images);
+    for (var batch : images)
+      assertEquals(404, assertThrows(ApiException.class, () -> service.requireVisibleAttachments(batch, viewer, state)).status());
+    visible.putArray("attachments").add(images.get(0).get(0));
+    assertDoesNotThrow(() -> service.requireVisibleAttachments(images.get(0), viewer, state));
+    hidden.put("accessShopId", "27");
+    assertDoesNotThrow(() -> service.requireVisibleAttachments(images.get(1), viewer, state));
+  }
 
   @Test void duplicateImageReferencesUseOneMetadataQuery() throws Exception {
     var service = service();

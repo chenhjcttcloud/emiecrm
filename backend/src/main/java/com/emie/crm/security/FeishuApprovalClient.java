@@ -6,16 +6,20 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -49,6 +53,8 @@ public class FeishuApprovalClient {
 
   private static final String APPROVALS = "/approval/v4/approvals/";
   private static final String INSTANCES = "/approval/v4/instances";
+  private static final int SEARCH_PAGE_SIZE = 50;
+  private static final int MAX_SEARCH_PAGES = 20;
   private static final URI FILE_UPLOAD = URI.create("https://www.feishu.cn/approval/openapi/v2/file/upload");
   private static final Duration TIMEOUT = Duration.ofSeconds(10);
   private static final Duration UPLOAD_TIMEOUT = Duration.ofSeconds(30);
@@ -236,6 +242,55 @@ public class FeishuApprovalClient {
     requireReady();
     if (!ID.matcher(instanceCodeOrUuid).matches()) throw new ApiException("飞书审批实例编号无效");
     return read(INSTANCES + "/" + instanceCodeOrUuid, "查询飞书审批");
+  }
+
+  /** Return a complete set of candidate summaries. Only instance details can confirm a decision. */
+  public List<JsonNode> searchInstances(String approvalCode, String openId, long fromMillis, long toMillis) {
+    requireReady();
+    requireCode(approvalCode);
+    if (openId == null || !ID.matcher(openId).matches() || fromMillis <= 0 || toMillis <= fromMillis)
+      throw new ApiException("飞书审批查询的发起人或时间范围无效");
+    var body = Map.of("approval_code", approvalCode, "user_id", openId, "locale", "zh-CN",
+        "instance_start_time_from", Long.toString(fromMillis), "instance_start_time_to", Long.toString(toMillis));
+    String path = INSTANCES + "/query?user_id_type=open_id&page_size=" + SEARCH_PAGE_SIZE;
+    var results = new ArrayList<JsonNode>();
+    var codes = new HashSet<String>();
+    var tokens = new HashSet<String>();
+    String cursor = "";
+    int expected = -1;
+    for (int page = 0; page < MAX_SEARCH_PAGES; page++) {
+      var response = exchange(path + cursor, tenantToken(), body);
+      if (response.code() == 99991672 || response.code() == 60009)
+        throw new ApiException(503, "飞书应用尚未获得审批实例查询权限");
+      if (!response.success())
+        throw new ApiException(502, "查询飞书审批实例列表失败（" + response.code() + "）");
+      var data = response.data();
+      var rows = data.path("instance_list");
+      var count = data.path("count");
+      var more = data.path("has_more");
+      if (!rows.isArray() || rows.size() > SEARCH_PAGE_SIZE || !more.isBoolean()
+          || !count.isIntegralNumber() || !count.canConvertToInt() || count.intValue() < 0
+          || (page > 0 && expected != count.intValue()))
+        throw new ApiException(502, "飞书审批列表不完整或查询期间发生变化，请重试");
+      expected = count.intValue();
+      for (var row : rows) {
+        var instance = row.path("instance");
+        String code = instance.path("code").textValue();
+        if (code == null || !ID.matcher(code).matches() || !codes.add(code))
+          throw new ApiException(502, "飞书审批列表中的实例编号无效或重复，请重试");
+        results.add(instance);
+      }
+      if (!more.booleanValue()) {
+        if (results.size() != expected) throw new ApiException(502, "飞书审批列表返回数量不完整，请重试");
+        return results;
+      }
+      String next = data.path("page_token").textValue();
+      if (rows.isEmpty() || results.size() >= expected || next == null || next.isBlank()
+          || next.length() > 4096 || !tokens.add(next))
+        throw new ApiException(502, "飞书审批列表分页信息无效或重复，请重试");
+      cursor = "&page_token=" + URLEncoder.encode(next, StandardCharsets.UTF_8);
+    }
+    throw new ApiException(502, "飞书审批列表超过查询上限，请缩短查询时间范围");
   }
 
   public JsonNode previewAfter(String instanceCode, String taskId, String approverOpenId) {

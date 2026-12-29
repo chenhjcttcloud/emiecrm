@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -22,6 +23,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** A receipt approval owns a payment allocation, never a sales-order approval or shipment. */
@@ -61,10 +63,42 @@ public class FeishuReceiptApprovalService {
     return result;
   }
 
+  public record ApprovalList(List<ObjectNode> rows, Set<String> blockedOrderIds) {}
+
+  @Transactional(readOnly = true)
   public List<ObjectNode> list(Actor actor) {
+    return listWithReservations(actor).rows();
+  }
+
+  @Transactional(readOnly = true)
+  public ApprovalList listWithReservations(Actor actor) {
     actor.require("business.read");
-    return db.rows("SELECT payload FROM feishu_receipt_approvals ORDER BY updated_at DESC,id DESC")
-        .stream().map(row -> publicRecord(db.parse(row.get("payload").toString()), actor)).toList();
+    var ids = actor.shopRestricted() ? TaxOrderAccess.visibleIds(db.state(false), actor) : Set.<String>of();
+    var rows = new ArrayList<ObjectNode>();
+    var blocked = new HashSet<String>();
+    for (var row : db.rows("SELECT payload FROM feishu_receipt_approvals ORDER BY updated_at DESC,id DESC")) {
+      var record = db.parse(row.get("payload").toString());
+      if (!actor.shopRestricted() || TaxOrderAccess.visibleBatch(record, ids)) {
+        rows.add(publicRecord(record, actor));
+        continue;
+      }
+      // No batch id, amount or other allocations for a partially visible pending receipt.
+      String status = record.path("status").asText();
+      if (Set.of("QUEUED", "SUBMITTING", "PENDING", "UNKNOWN").contains(status)
+          || ("APPROVED".equals(status) && !record.path("booked").asBoolean())) {
+        for (var line : record.path("allocations")) {
+          String id = line.path("orderId").asText();
+          if (ids.contains(id)) blocked.add(id);
+        }
+      }
+    }
+    return new ApprovalList(rows, blocked);
+  }
+
+  private ObjectNode visibleRecord(ObjectNode record, Actor actor) {
+    if (actor.shopRestricted() && !TaxOrderAccess.visibleBatch(record, TaxOrderAccess.visibleIds(db.state(false), actor)))
+      throw new ApiException(404, "收款申请不存在");
+    return record;
   }
 
   public ObjectNode create(JsonNode input, Actor actor) {
@@ -164,7 +198,7 @@ public class FeishuReceiptApprovalService {
       require(credit.signum() == 0 || (!"预收款订单".equals(order.path("type").asText())
           && !JushuitanDocumentService.isSettlement(order)), "预收款及结算补录不能使用预收款核销");
       if (JushuitanDocumentService.isSettlement(order) && !ReceiptPaymentDetails.hasDetails(input))
-        JushuitanSettlementService.receivedOn(receiptDate, order);
+        JushuitanSettlementService.receivedOn(receiptDate);
       var execution = BusinessService.receiptExecutionView(db, order);
       var unpaid = decimal(execution.path("total")).subtract(decimal(execution.path("paid")));
       require(paid.compareTo(decimal(execution.path("paid"))) == 0
@@ -192,19 +226,19 @@ public class FeishuReceiptApprovalService {
       ReceiptPaymentDetails.freezeAllocations(paymentDetails, lines);
       for (var allocation : lines) if (JushuitanDocumentService.isSettlement(allocation.path("orderSnapshot")))
         for (var part : ReceiptPaymentDetails.parts(record, allocation))
-          JushuitanSettlementService.receivedOn(part.path("receiptDate").asText(), allocation.path("orderSnapshot"));
+          JushuitanSettlementService.receivedOn(part.path("receiptDate").asText());
     }
     return record;
   }
 
   public ObjectNode sync(String id, Actor actor) {
     actor.require("business.read");
-    return response(refresh(required(id)), actor);
+    return response(refresh(visibleRecord(required(id), actor)), actor);
   }
 
   public ObjectNode retry(String id, Actor actor) {
     String openId = submitter(actor);
-    var record = refresh(required(id));
+    var record = refresh(visibleRecord(required(id), actor));
     requireInitiator(record, openId);
     var claim = tx.execute(status -> {
       db.state(true);
@@ -238,10 +272,10 @@ public class FeishuReceiptApprovalService {
         require(sameEvidenceValue(before.get(i).path("amount"), now.get(i).path("amount"))
             && sameEvidenceValue(before.get(i).path("paymentDetails"), now.get(i).path("paymentDetails")),
             "原收款明细分配已变化，请核对后重新申请");
-      for (String field : List.of("id", "type", "customerId", "customer", "owner", "items", "total", "status", "paid", "deletedAt", "paymentDetails"))
+      for (String field : List.of("id", "type", "customerId", "customer", "owner", "items", "total", "freight", "status", "paid", "deletedAt", "paymentDetails"))
         require(sameEvidenceValue(before.get(i).path("orderSnapshot").path(field), now.get(i).path("orderSnapshot").path(field)),
             "原收款订单或已收金额已变化，请核对后重新申请");
-      for (String field : List.of("items", "total", "paid"))
+      for (String field : List.of("items", "total", "freight", "freeAmount", "paid"))
         require(sameEvidenceValue(before.get(i).path("executionSnapshot").path(field), now.get(i).path("executionSnapshot").path(field)),
             "原收款执行金额已变化，请核对后重新申请");
     }
@@ -393,7 +427,7 @@ public class FeishuReceiptApprovalService {
 
   public ObjectNode cancel(String id, Actor actor) {
     String openId = submitter(actor);
-    var prior = required(id);
+    var prior = visibleRecord(required(id), actor);
     requireInitiator(prior, openId);
     refresh(prior);
     var claim = tx.execute(transaction -> {
@@ -432,7 +466,7 @@ public class FeishuReceiptApprovalService {
 
   public ObjectNode flow(String id, Actor actor) {
     actor.require("business.read");
-    var record = required(id);
+    var record = visibleRecord(required(id), actor);
     if (record.path("instanceCode").asText().isBlank())
       return FeishuSalesApprovalFlow.empty(mapper, recoverable(record) ? "UNKNOWN" : record.path("status").asText());
     var instance = matchingInstance(record, false);
@@ -493,6 +527,8 @@ public class FeishuReceiptApprovalService {
   }
 
   private ObjectNode response(JsonNode record, Actor actor) {
+    if (actor.shopRestricted() && !TaxOrderAccess.visibleBatch(record, TaxOrderAccess.visibleIds(db.state(false), actor)))
+      throw new ApiException(404, "收款申请不存在");
     var result = db.object(); result.set("approval", publicRecord(record, actor));
     result.set("state", TaxOrderAccess.visibleState(business.state(), actor)); return result;
   }

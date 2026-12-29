@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {orderNumber} from './orderNumber';
 import {LogisticsSummary} from './OrderLogistics';
 import { SaleBatchInput, SettlementSalesTable, saleAmount, saleRef, salesAmountCents } from './JushuitanSettlement';
+import './JushuitanDocuments.css';
 
 const warehouseStatuses = { Archive: '已归档', Cancelled: '已取消', Delete: '已作废', OuterConfirming: '外部确认中' };
 const purchaseStatuses = {
@@ -30,9 +31,11 @@ function WarehouseDocuments({ title, documents, outbound = false }) {
     Confirmed: outbound ? '已出库' : '已入库',
   };
   return <section className="jst-document-section">
-    <h3>{title}</h3>
+    <div className="jst-document-heading">
+      <h3>{title}</h3>
+      {!rows.length && !documents?.error && <span className="form-hint">暂无{title}记录。</span>}
+    </div>
     {documents?.error && <p role="alert">{documents.error}</p>}
-    {!rows.length && !documents?.error && <p className="form-hint">暂无{title}记录。</p>}
     {rows.map(row => {
       const details = [row.saleId && `销售单 ${row.saleId}`, row.warehouse, row.date,
         row.afterSaleId && `售后单 ${row.afterSaleId}`].filter(Boolean).join(' · ');
@@ -74,16 +77,22 @@ function SettlementLinks({ order, sales, canEdit, busy, onSave }) {
   }
 
   return <>
-    <p className="form-hint">
-      {settlement.cycle === 'month' ? '月结' : '日结'} · 发货期间 {settlement.periodStart} 至 {settlement.periodEnd}
-      {' · '}结算金额 {saleAmount(order.total)}
-    </p>
-    <p className="form-hint">补录时聚水潭合计 {saleAmount(settlement.erpAmount)}</p>
-    <p className="form-hint">已关联 {sales.length} 张销售单 · 聚水潭合计 {sales.length && sum != null ? saleAmount(sum / 100) : '—'}</p>
+    <div className="jst-document-heading jst-settlement-heading">
+      <h3>聚水潭销售订单</h3>
+      <span className="form-hint">已关联 {sales.length} 张销售单</span>
+      {!draft && canEdit && <button type="button" className="secondary" disabled={busy}
+        onClick={() => edit(previousSales)}>调整销售单关联</button>}
+    </div>
+    <div className="jst-settlement-summary">
+      <p>{settlement.cycle === 'month' ? '月结' : '日结'} · 发货期间 {settlement.periodStart} 至 {settlement.periodEnd}</p>
+      <dl>
+        <div><dt>结算金额</dt><dd>{saleAmount(order.total)}</dd></div>
+        <div><dt>补录时聚水潭合计</dt><dd>{saleAmount(settlement.erpAmount)}</dd></div>
+        <div><dt>当前聚水潭合计</dt><dd>{sales.length && sum != null ? saleAmount(sum / 100) : '—'}</dd></div>
+      </dl>
+    </div>
     {settlement.adjustmentReason && <p className="form-hint">差额说明 {settlement.adjustmentReason}</p>}
     {!draft && sales.length > 0 && <SettlementSalesTable sales={sales} />}
-    {!draft && canEdit && <button type="button" className="secondary" disabled={busy}
-      onClick={() => edit(previousSales)}>调整销售单关联</button>}
     {paid && !canEdit && <p className="form-hint">已登记收款的结算单由财务调整关联。</p>}
     {draft && <div className="settlement-link-editor">
       <p className="form-hint">调整关联须保持新旧销售单合计一致，原结算金额、差额说明和收款流水将保留。金额不同请核对后重新补录。</p>
@@ -163,23 +172,25 @@ function DocumentDrawer({ order, api, canWrite, canSettle, Icon, onClose }) {
   const settlement = order.source === 'jushuitan-settlement';
   const sales = documents?.salesOrders ?? (sale ? [sale] : []);
   const busy = loading || saving;
-  return <div className="drawer">
+  return <div className="drawer jst-document-drawer">
     <div className="modal-title">
-      <h2>关联单据</h2>
+      <div>
+        <h2>关联单据</h2>
+        <p>CRM 订单 <strong>{orderNumber(order)}</strong>{order.customer && ` · ${order.customer}`}</p>
+      </div>
       <button type="button" aria-label="关闭关联单据" onClick={onClose}><Icon name="close" /></button>
     </div>
     <div className="modal-body jst-form jst-documents" aria-busy={busy}>
-      <div className="read-field">CRM 订单<p>{orderNumber(order)}{order.customer && ` · ${order.customer}`}</p></div>
       {error && <p role="alert">{error}</p>}
       {loading && <p className="form-hint" role="status">正在查询单据…</p>}
       {saving && <p className="form-hint" role="status">正在保存关联…</p>}
       {documents && <>
         <section className="jst-document-section">
-          <h3>聚水潭销售订单</h3>
           {settlement ? <SettlementLinks key={refresh} order={order} sales={sales}
             canEdit={canWrite && (!Number(order.paid || 0) || canSettle)} busy={busy}
             onSave={(input, onSaved) => update('sales', input, onSaved)} />
-            : <>{sale ? <div className="jst-document-card">
+            : <><h3>聚水潭销售订单</h3>
+          {sale ? <div className="jst-document-card">
             <div className="jst-document-heading">
               <strong>内部订单号 {sale.id}</strong>
               <span className="badge badge-blue">{sale.source === 'manual' ? '手动关联' : '来自发货记录'}</span>
@@ -204,8 +215,10 @@ function DocumentDrawer({ order, api, canWrite, canSettle, Icon, onClose }) {
           <WarehouseDocuments title="退货入库单" documents={documents.returns} />
         </>}
         <section className="jst-document-section">
-          <h3>采购单</h3>
-          {!documents.purchases?.length && <p className="form-hint">暂无已关联采购单。</p>}
+          <div className="jst-document-heading">
+            <h3>采购单</h3>
+            {!documents.purchases?.length && <span className="form-hint">暂无已关联采购单。</span>}
+          </div>
           {documents.purchases?.map(purchase => <article className="jst-document-card" key={purchase.id}>
             <div className="jst-document-heading">
               <strong>采购单 {purchase.id}</strong>
@@ -221,11 +234,11 @@ function DocumentDrawer({ order, api, canWrite, canSettle, Icon, onClose }) {
             {purchase.receipts && !purchase.error && <WarehouseDocuments title="采购入库单" documents={purchase.receipts} />}
           </article>)}
           {canWrite && <form className="jst-document-link" onSubmit={linkPurchase}>
-            <p className="form-hint">请先核对采购单与这笔 CRM 订单的业务关系。</p>
             <fieldset disabled={busy}>
               <DocumentNumber label="采购单号" value={poId} onChange={setPoId} />
               <button className="secondary" type="submit">关联采购单</button>
             </fieldset>
+            <p className="form-hint">请先核对采购单与这笔 CRM 订单的业务关系。</p>
           </form>}
         </section>
       </>}

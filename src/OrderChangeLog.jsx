@@ -1,5 +1,5 @@
 import React,{useState} from 'react';
-const labels={note:'备注',status:'审批状态',items:'商品明细',total:'总金额',paid:'已收金额',customer:'客户',customerId:'客户编号',owner:'签单人',method:'收款方式',type:'类型',files:'附件',date:'日期'};
+const labels={note:'备注',status:'审批状态',items:'商品明细',freight:'运费',freightMode:'运费处理方式',total:'总金额',paid:'已收金额',customer:'客户',customerId:'客户编号',owner:'签单人',method:'收款方式',type:'类型',files:'附件',date:'日期'};
 const display=value=>value==null?'未填写':typeof value==='object'?JSON.stringify(value,null,2):String(value);
 export default function OrderChangeLog({orderId,orderNumber=orderId,api}){
  const [data,setData]=useState(null),[error,setError]=useState(''),[loading,setLoading]=useState(false);

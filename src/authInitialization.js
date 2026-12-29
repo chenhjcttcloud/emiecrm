@@ -1,4 +1,4 @@
-import {appApiUrl} from './authApi.js';
+import {appApiUrl,clearPersonView} from './authApi.js';
 
 export function feishuLoginUrl(redirectUri, currentOrigin){
  const origin=new URL(redirectUri,currentOrigin).origin;
@@ -26,6 +26,7 @@ export async function loadAuthentication({api,storage,isCurrent=()=>true,skipUse
   }
   const info=await status;
   if(!isCurrent())return null;
+  clearPersonView(storage);
   if(!info.loginRequired)return hadToken?null:currentUser();
   let restored;
   try{restored=await api('auth/session/restore',{}, {suppressAuthExpired:true})}
@@ -56,6 +57,7 @@ export function createAuthInitializer({api,storage,location,history,lifecycle}){
   url.searchParams.delete('sso_ticket');url.searchParams.delete('sso_error');
   history.replaceState(null,'',url.pathname+url.search+url.hash);
   let exchangeFailed=Boolean(ssoError);
+  if(ticket||ssoError)clearPersonView(storage);
   if(ssoError)storage.removeItem('crm-token');
   if(ticket){
    storage.removeItem('crm-token');

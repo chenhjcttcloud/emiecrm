@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.*;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.*;
+import java.util.function.Supplier;
 
 /** Compares business fields only. ERP payments are never treated as CRM cash receipts. */
 public final class JushuitanOrderDifference {
@@ -31,6 +32,22 @@ public final class JushuitanOrderDifference {
     object.put(key, value.stripTrailingZeros().toPlainString());
   }
 
+  // JST keeps the old SKU after a replacement. Ignore only its explicit zero row
+  // in the comparison. The unmodified observation remains available for audit.
+  static boolean replacedHistory(JsonNode item) {
+    if (item == null || !"Replaced".equals(item.path("item_status").asText())) return false;
+    String sku = item.path("sku_id").asText("").trim();
+    if (!item.path("sku_id").isTextual() || sku.isBlank() || sku.length() > 40
+        || (item.hasNonNull("src_combine_sku_id") && !"".equals(item.path("src_combine_sku_id").textValue()))
+        || (item.hasNonNull("sku_type") && !"normal".equals(item.path("sku_type").textValue()))) return false;
+    try {
+      price(item.path("price"));
+      return number(item.path("qty")).signum() == 0 && money(item.path("amount")).signum() == 0;
+    } catch (IllegalArgumentException invalid) {
+      return false;
+    }
+  }
+
   static ObjectNode canonical(ObjectMapper mapper, JsonNode order, JsonNode fallback, boolean remote) {
     var result = mapper.createObjectNode();
     decimal(result, "pay_amount", money(order.path("pay_amount")));
@@ -41,6 +58,7 @@ public final class JushuitanOrderDifference {
     BigDecimal exactSum = BigDecimal.ZERO, roundedSum = BigDecimal.ZERO;
     var adjustments = new ArrayList<BigDecimal>();
     for (var item : order.path("items")) {
+      if (remote && replacedHistory(item)) continue;
       String sku = item.path("sku_id").asText().trim();
       if (sku.isBlank() || sku.length() > 40) throw new IllegalArgumentException();
       var qty = number(item.path("qty")); var price = price(item.path("price"));
@@ -65,6 +83,7 @@ public final class JushuitanOrderDifference {
         decimal(line,"amount",money(line.path("amount")).add(amount));
       }
     }
+    if (grouped.isEmpty()) throw new IllegalArgumentException();
     var items = result.putArray("items");grouped.values().forEach(items::add);
     var sum = grouped.values().stream().map(x -> number(x.path("amount"))).reduce(BigDecimal.ZERO,BigDecimal::add);
     if (sum.compareTo(exactSum.setScale(2, RoundingMode.HALF_UP)) != 0) throw new IllegalArgumentException();
@@ -86,6 +105,11 @@ public final class JushuitanOrderDifference {
   }
 
   public static ObjectNode detect(ObjectMapper mapper, JsonNode record, JsonNode orders, JsonNode products, String env) {
+    return detectWithCatalog(mapper, record, orders, () -> products, env);
+  }
+
+  static ObjectNode detectWithCatalog(ObjectMapper mapper, JsonNode record, JsonNode orders,
+      Supplier<JsonNode> loadProducts, String env) {
     var result = mapper.createObjectNode();var blocked = result.putArray("blockedReasons");
     result.put("coreChanged", false);result.put("difference", BigDecimal.ZERO);
     if (orders.size() != 1 || orders.get(0).path("o_id").asLong() != record.path("oId").asLong()
@@ -112,7 +136,7 @@ public final class JushuitanOrderDifference {
     if(core) {
       try {
         if(number(beforeOrder.path("total")).compareTo(number(before.path("pay_amount")))!=0
-            || number(beforeOrder.path("paid")).compareTo(number(beforeOrder.path("total")))!=0)
+            || (!JushuitanConfirmation.confirmed(record) && number(beforeOrder.path("paid")).compareTo(number(beforeOrder.path("total")))!=0))
           blocked.add("CRM执行金额或收款快照不一致，需先核对原单资金");
       } catch(IllegalArgumentException e) {blocked.add("CRM执行金额或收款快照缺失");}
     }
@@ -120,24 +144,34 @@ public final class JushuitanOrderDifference {
     if(after.path("wms_co_id").asLong()<=0 && !before.path("wms_co_id").equals(after.path("wms_co_id")))
       blocked.add("聚水潭未返回有效仓库编号，需人工核对");
     ObjectNode effective = beforeOrder.deepCopy();
-    var lines=core ? effective.putArray("items") : mapper.createArrayNode();
-    for (var item : core ? after.path("items") : mapper.createArrayNode()) {
-      JsonNode product = null;
-      for (var candidate : products) if (candidate.path("source").asText().equals("jushuitan")
-          && candidate.path("jstEnvironment").asText().equals(env)
-          && candidate.path("jstSku").equals(item.path("sku_id"))) {
-        if (product!=null) {product=null;break;} product=candidate;
+    // Most shipment polls have no content change. Only rebuilding the lines needs the catalog.
+    boolean sameMerchandise = before.path("items").equals(after.path("items"))
+        && before.path("freight").equals(after.path("freight"));
+    if (core && !(FreightMode.transformed(effective) && sameMerchandise)) {
+      var products = loadProducts.get();
+      var lines = effective.putArray("items");
+      for (var item : after.path("items")) {
+        JsonNode product = null;
+        for (var candidate : products) if (candidate.path("source").asText().equals("jushuitan")
+            && candidate.path("jstEnvironment").asText().equals(env)
+            && candidate.path("jstSku").equals(item.path("sku_id"))) {
+          if (product!=null) {product=null;break;} product=candidate;
+        }
+        if (product==null) {blocked.add("SKU "+item.path("sku_id").asText()+" 未唯一对应CRM商品，请先同步商品");continue;}
+        lines.addObject().put("product",product.path("id").asText()).put("qty",number(item.path("qty")))
+            .put("price",number(item.path("price")));
       }
-      if (product==null) {blocked.add("SKU "+item.path("sku_id").asText()+" 未唯一对应CRM商品，请先同步商品");continue;}
-      lines.addObject().put("product",product.path("id").asText()).put("qty",number(item.path("qty")))
-          .put("price",number(item.path("price")));
+      FreightMode.observed(effective, after, products, env);
     }
     effective.put("total",number(after.path("pay_amount")));
     // paid is changed only in the transaction that records an actual cash difference.
     result.set("effectiveOrder",effective);
-    if (number(after.path("freight")).signum()!=0 || number(after.path("free_amount")).signum()!=0)
+    // An address or merchandise change may retain the original shipping charge.
+    // A change to the charge itself (including removal) still needs separate review.
+    if (!before.path("freight").equals(after.path("freight")) || number(after.path("free_amount")).signum()!=0)
       blocked.add("含运费或订单级优惠，当前CRM明细模型不能直接采纳，请人工核对");
     for (var item:actual.path("items")) {
+      if (replacedHistory(item)) continue;
       String state=item.path("item_status").asText("");
       if (Set.of("Cancelled","Replaced","Split","Delete","Merged","SentCancelled").contains(state))
         blocked.add("存在取消、替换或拆合明细，需人工核对");

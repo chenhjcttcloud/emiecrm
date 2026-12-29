@@ -113,6 +113,53 @@ class FeishuSalesApprovalFormTest {
     assertEquals("黑色", field(line, "model").path("value").asText());
     assertEquals("24.00", field(line, "subtotal").path("value").asText());
   }
+
+  @Test void freightIsVisibleWithOrWithoutADedicatedWidgetAndNeverBecomesMerchandise() throws Exception {
+    var order = FeishuApprovalFixtures.order().put("freight", 8.25).put("total", 32.25);
+    var definition = FeishuApprovalFixtures.definition();
+    definition.withArray("form").addObject().put("id", "payable").put("name", "应付金额").put("type", "number");
+    var before = order.deepCopy();
+    var form = build(definition, order);
+    String note = field(form, "note").path("value").asText();
+    assertTrue(note.contains("商品小计：24.00 元；运费：8.25 元；应付金额：32.25 元"));
+    assertTrue(note.endsWith("订单备注"));
+    assertEquals("32.25", field(form, "total").path("value").asText());
+    assertEquals("32.25", field(form, "payable").path("value").asText());
+    assertEquals(1, field(form, "items").path("value").size());
+    assertEquals("24.00", field(field(form, "items").at("/value/0"), "subtotal").path("value").asText());
+    definition.withArray("form").remove(4);
+    definition.withArray("form").addObject().put("id", "order-id").put("name", "订单编号").put("type", "input");
+    assertTrue(assertThrows(ApiException.class, () -> build(definition, order)).getMessage().contains("运费"));
+    definition.withArray("form").addObject().put("id", "shipping").put("name", "运费").put("type", "amount")
+        .put("required", true).putObject("option").putArray("currencyRange").add("CNY");
+    var freight = field(build(definition, order), "shipping");
+    assertEquals("8.25", freight.path("value").asText());
+    assertEquals("CNY", freight.path("currency").asText());
+    assertEquals(before, order);
+    order.put("total", 24);
+    assertThrows(ApiException.class, () -> build(definition, order));
+  }
+
+  @Test void changedExecutionUsesTheNewFreightForTheDedicatedWidgetAndTheNote() throws Exception {
+    var fixture = new ExternalCreditChangeTest();
+    fixture.setup();
+    var definition = FeishuApprovalFixtures.definition();
+    definition.withArray("form").addObject().put("id", "shipping").put("name", "运费").put("type", "number");
+    var form = FeishuSalesApprovalForm.buildExternalChange(fixture.mapper, definition, fixture.order, fixture.candidate(),
+        fixture.state.path("products"), fixture.record.path("externalDifference"), "");
+    assertEquals(20, field(form, "shipping").path("value").asInt());
+    assertEquals(1020, field(form, "total").path("value").asInt());
+    assertTrue(field(form, "note").path("value").asText().contains("运费：20 元"));
+  }
+
+  @Test void ineligibleOrdersCannotUseFreight() throws Exception {
+    var order = FeishuApprovalFixtures.order().put("freight", 1).put("total", 25).put("taxDeclaration", true);
+    assertThrows(ApiException.class, () -> build(FeishuApprovalFixtures.definition(), order));
+    order.remove("taxDeclaration");
+    order.put("type", "预收款订单");
+    assertThrows(ApiException.class, () -> build(FeishuApprovalFixtures.definition(), order));
+  }
+
   @Test void preservesDecimalUnitPricesAndRoundsOnlyAmounts() throws Exception {
     var order = FeishuApprovalFixtures.order().put("total", "1285.00");
     ((ObjectNode) order.path("items").get(0)).put("qty", 30).put("price", "42.8333");

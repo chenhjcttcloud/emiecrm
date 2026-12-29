@@ -53,14 +53,14 @@ class SystemRoleDatabaseTest {
     assertEquals(3, permissionCount("销售"));
   }
 
-  @Test void existingSalesRoleGainsReceiptPermissionOnceAndKeepsItsOtherConfiguration() {
+  @Test void existingSalesRoleKeepsConfiguredPermissionsAcrossRestarts() {
     insertRole("销售", "保留管理员设置的说明", List.of("business.read", "business.write", "dashboard.read"));
 
     assertFalse(auth.permissions("销售").contains("payment.write"));
     system.run(null);
-    var expected = Set.of("business.read", "business.write", "dashboard.read", "payment.write");
+    var expected = Set.of("business.read", "business.write", "dashboard.read");
     assertEquals(expected, auth.permissions("销售"));
-    assertEquals(4, permissionCount("销售"));
+    assertEquals(3, permissionCount("销售"));
     assertEquals("保留管理员设置的说明", jdbc.queryForObject(
         "SELECT description FROM roles WHERE name='销售'", String.class));
     assertFalse(jdbc.queryForObject("SELECT builtin FROM roles WHERE name='销售'", Boolean.class));
@@ -69,10 +69,27 @@ class SystemRoleDatabaseTest {
     system.run(null);
 
     assertEquals(expected, auth.permissions("销售"));
-    assertEquals(4, permissionCount("销售"), "Repeated startup must not append duplicate grants");
+    assertEquals(3, permissionCount("销售"), "Repeated startup must not append duplicate grants");
     assertEquals("保留管理员设置的说明", jdbc.queryForObject(
         "SELECT description FROM roles WHERE name='销售'", String.class));
     assertFalse(jdbc.queryForObject("SELECT builtin FROM roles WHERE name='销售'", Boolean.class));
+  }
+
+  @Test void financeDefaultAndUpgradeGrantReadOnlyReports() {
+    system.run(null);
+    assertEquals(Set.of("order.read","order.items.read","payment.read"), auth.permissions("财务"));
+    jdbc.update("UPDATE roles SET description='维护业务数据，登记收款与核销',permissions=JSON_ARRAY('business.write','payment.write','business.read') WHERE name='财务'");
+    system.run(null);
+    assertEquals(Set.of("order.read","order.items.read","payment.read"), auth.permissions("财务"));
+    jdbc.update("UPDATE roles SET description='按授权范围查看和导出订单',permissions=JSON_ARRAY('order.read') WHERE name='财务'");
+    system.run(null);
+    assertEquals(Set.of("order.read","order.items.read","payment.read"), auth.permissions("财务"));
+    jdbc.update("UPDATE roles SET permissions=JSON_ARRAY('order.read') WHERE name='财务'");
+    system.run(null);
+    assertEquals(Set.of("order.read"), auth.permissions("财务"));
+    jdbc.update("UPDATE roles SET permissions=JSON_ARRAY('order.read','dashboard.read') WHERE name='财务'");
+    system.run(null);
+    assertEquals(Set.of("order.read","dashboard.read"), auth.permissions("财务"));
   }
 
   @Test void customSalesRolesAndPendingUsersRetainTheirConfiguredPermissions() {

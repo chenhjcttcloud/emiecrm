@@ -7,6 +7,7 @@ import com.emie.crm.service.JushuitanService;
 import com.emie.crm.service.JushuitanCatalogJob;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -20,19 +21,24 @@ public class JushuitanController {
   @PostMapping("/products/catalog/start") public Object startCatalog(@RequestBody JsonNode body,HttpServletRequest req) { return catalog.start(body,auth.actor(req)); }
   @PostMapping("/products/catalog/control") public Object controlCatalog(@RequestBody JsonNode body,HttpServletRequest req) { return catalog.control(body.path("action").asText(),auth.actor(req)); }
   @GetMapping("/config") public Object config(HttpServletRequest req) { auth.actor(req).require("business.read"); return service.config(); }
-  @GetMapping("/shipments") public Object list(HttpServletRequest req) { auth.actor(req).require("business.read"); return service.list(); }
-  @GetMapping("/shops") public Object shops(HttpServletRequest req) { auth.actor(req).require("order.approve"); return service.shops(); }
+  @GetMapping("/shipments") public Object list(HttpServletRequest req) { return service.list(auth.actor(req)); }
+  @GetMapping("/shops") public Object shops(HttpServletRequest req) {
+    var actor = auth.actor(req);
+    actor.require("order.approve");
+    return service.shops(true, actor);
+  }
   @GetMapping("/settlements/shops")
   public Object settlementShops(HttpServletRequest req) {
     var actor = auth.actor(req);
     actor.require("business.read");
     actor.require("business.write");
-    return service.shops(false);
+    return service.shops(false, actor);
   }
   @GetMapping("/warehouses") public Object warehouses(HttpServletRequest req) { auth.actor(req).require("business.read"); return service.warehouses(); }
-  @GetMapping("/logistics-companies") public Object logistics(@RequestParam(defaultValue = "") String warehouseId, HttpServletRequest req) {
+  @GetMapping("/logistics-companies") public ResponseEntity<JsonNode> logistics(@RequestParam(defaultValue = "") String warehouseId, HttpServletRequest req) {
     auth.actor(req).require("business.read");
-    return service.logisticsCatalog(warehouseNumber(warehouseId));
+    return ResponseEntity.ok().header("Cache-Control", "private, no-store")
+        .body(service.logisticsCatalog(warehouseNumber(warehouseId)));
   }
   @GetMapping("/warehouse-products") public Object warehouseProducts(@RequestParam(defaultValue = "") String warehouseId, HttpServletRequest req) {
     auth.actor(req).require("business.read");
@@ -54,11 +60,10 @@ public class JushuitanController {
   @PostMapping("/orders/{id}/submit") public Object submit(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest req) {
     return service.submit(id, body, auth.actor(req));
   }
-  @PostMapping("/orders/{id}/change") public Object change(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest req) {
-    return service.change(id, body, auth.actor(req));
-  }
-  @PostMapping("/orders/{id}/amend") public Object amend(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest req) {
-    return service.amend(id, body, auth.actor(req));
+  @PostMapping({"/orders/{id}/change", "/orders/{id}/amend"})
+  public Object requireApproval(@PathVariable String id, HttpServletRequest req) {
+    auth.actor(req).require("business.write");
+    throw new com.emie.crm.common.exception.ApiException(409, "请刷新发货详情，填写变更原因并提交飞书审批");
   }
   @PostMapping("/orders/{id}/amend/continue") public Object continueAmendment(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest req) {
     return service.continueAmendment(id, body, auth.actor(req));
@@ -68,6 +73,6 @@ public class JushuitanController {
     return service.confirmExternal(id,body,auth.actor(req));
   }
   @PostMapping("/orders/{id}/sync") public Object sync(@PathVariable String id, HttpServletRequest req) {
-    auth.actor(req).require("business.write"); return service.sync(id);
+    return service.sync(id, auth.actor(req));
   }
 }

@@ -6,7 +6,7 @@ import './OrderDetails.css';
 import './feishuApproval.css';
 import {approvalInstanceUrl,approvalTime} from './feishuApprovalModel';
 import {orderNumberForId} from './orderNumber';
-import {receiptApprovalActive,receiptApprovalLabels,receiptApprovalCompleted,receiptApprovalCompletionKey} from './receiptApprovalModel';
+import {receiptApprovalActive,receiptApprovalLabels,receiptApprovalCompleted,receiptApprovalCompletionKey,receiptApprovalList} from './receiptApprovalModel';
 import {allocationPaymentRows,hasReceiptPaymentDetails,paymentLineLabel,receiptPaymentRows} from './receiptPaymentDisplay';
 import {createBusinessStateSync} from './businessStateSync';
 export {receiptApprovalActive,receiptApprovalLabels} from './receiptApprovalModel';
@@ -20,6 +20,7 @@ const completionKey = receiptApprovalCompletionKey;
 export function useReceiptApprovals(api, enabled, onStateChange, refreshData) {
   const [config, setConfig] = useState(null);
   const [rows, setRows] = useState([]);
+  const blockedOrderIds = useRef(new Set());
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
@@ -64,22 +65,26 @@ export function useReceiptApprovals(api, enabled, onStateChange, refreshData) {
         if (!current() || operations.current.size) return;
         const startedVersion = version.current;
         pending = (async () => {
-          const results = await Promise.allSettled([api(ROOT + '/config'), api(ROOT)]);
+          const results = await Promise.allSettled([api(ROOT + '/config'), api(ROOT + '?includeReservations=true')]);
           const failed = results.find(result => result.status === 'rejected');
           if (failed) throw failed.reason;
           if (!current() || startedVersion !== version.current) return;
-          const [settings, entries] = results.map(result => result.value);
-          if (typeof settings?.enabled !== 'boolean' || !Array.isArray(entries)) throw Error('收款审批配置返回无效，请重新加载');
-          setConfig(settings);
-          setRows(entries);
-          setError('');
-          nextDelay = delayFor(entries);
+          const [settings, list] = results.map(result => result.value);
+          if (typeof settings?.enabled !== 'boolean') throw Error('收款审批配置返回无效，请重新加载');
+          const {rows:entries,blockedOrderIds:blocked} = receiptApprovalList(list);
+          nextDelay = blocked.size ? 5000 : delayFor(entries);
           pollingDelay.current = nextDelay;
           const nextCompleted = new Set(entries.filter(receiptApprovalCompleted).map(completionKey));
-          if (stateSync.current.needsRefresh() || [...nextCompleted].some(key => !completed.current.has(key))) {
+          // When an invisible batch finishes, its rows cannot signal a changed paid balance.
+          const released = [...blockedOrderIds.current].some(id => !blocked.has(id));
+          if (released || stateSync.current.needsRefresh() || [...nextCompleted].some(key => !completed.current.has(key))) {
             await stateSync.current.refresh();
             if (!current() || startedVersion !== version.current) return;
           }
+          blockedOrderIds.current = blocked;
+          setConfig(settings);
+          setRows(entries);
+          setError('');
           completed.current = nextCompleted;
         })().catch(failure => {
           if (current() && startedVersion === version.current) setError(failure.message || '收款审批读取失败');
@@ -147,7 +152,7 @@ export function useReceiptApprovals(api, enabled, onStateChange, refreshData) {
     }
   }
 
-  return {config, rows, loading, error, busy, request, retry: () => setReload(value => value + 1)};
+  return {config, rows, blockedOrderIds:blockedOrderIds.current, loading, error, busy, request, retry: () => setReload(value => value + 1)};
 }
 
 function Status({record}) {

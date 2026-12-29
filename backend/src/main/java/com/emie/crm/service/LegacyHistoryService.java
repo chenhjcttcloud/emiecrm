@@ -19,6 +19,42 @@ public class LegacyHistoryService {
   private final CrmRepository db;
   @Value("${CRM_FEISHU_APP_ID:}") private String feishuAppId = "";
   public LegacyHistoryService(CrmRepository db) { this.db = db; }
+
+  @Transactional(readOnly = true)
+  public List<ObjectNode> prepayments(Actor actor) {
+    actor.require("business.read");
+    var scope = actor.scope();
+    // Restricted scopes already carry the current environment's assignments. Company
+    // readers load only the archive labels here, without expanding their actor snapshot.
+    var shops = new HashMap<String, String>();
+    if (actor.shopRestricted()) {
+      scope.assignments().forEach((id, shop) -> {
+        if (id.startsWith(LegacyPrepayments.PREFIX) && scope.allows(shop)) shops.put(id, shop);
+      });
+    } else if (scope.enabled()) {
+      for (var entry : db.rows("SELECT order_id,shop_id FROM order_shop_assignments WHERE environment=? AND order_id LIKE ?",
+          scope.environment(), LegacyPrepayments.PREFIX + "%"))
+        shops.put(entry.get("order_id").toString(), entry.get("shop_id").toString());
+    }
+    var state = db.state(false);
+    var rows = LegacyPrepayments.read(db, state);
+    var visible = new ArrayList<ObjectNode>();
+    for (var row : rows) {
+      String shop = shops.get(row.path("id").asText());
+      if (actor.shopRestricted() && (shop == null || !scope.allowsOrder(row))) continue;
+      if (shop != null && scope.shops().containsKey(shop)) row.put("accessShopName", scope.shops().get(shop));
+      visible.add(row);
+    }
+    LegacyPrepaymentDetails.attach(db, state, actor, visible);
+    return visible;
+  }
+
+  @Transactional(readOnly = true)
+  public AssetService.Asset prepaymentFile(Actor actor, String recordId, int line) {
+    actor.require("business.read");
+    return LegacyPrepaymentDetails.image(db, prepayments(actor), recordId, line);
+  }
+
   private static final Set<String> TYPES = Set.of("销售订单", "预收款订单", "海外提货单");
   private record Plan(ObjectNode next, ArrayNode records, ArrayNode receipts, ArrayNode policies,
                       ArrayNode targets, String base, String sourceSha, ObjectNode summary) {}
@@ -309,6 +345,13 @@ public class LegacyHistoryService {
   }
 
   @Transactional(readOnly = true)
+  public ObjectNode policy(String orderId, Actor actor) {
+    actor.require("business.read");
+    if (actor.shopRestricted() && !TaxOrderAccess.visibleIds(db.state(false), actor).contains(orderId))
+      throw new ApiException(404, "订单不存在");
+    return policy(orderId);
+  }
+
   public ObjectNode policy(String orderId) {
     var policy = LegacyHistoryPolicy.policy(db, orderId); require(policy != null, "未找到历史订单核对记录"); return policy;
   }

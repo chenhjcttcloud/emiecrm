@@ -19,14 +19,19 @@ public class SystemService implements ApplicationRunner {
 
   static {
     var p = new LinkedHashMap<String, String>();
-    p.put("business.read", "查看业务数据");
-    p.put("business.write", "维护业务数据");
+    p.put("order.read", "查看订单及导出");
+    p.put("order.items.read", "查看订单产品明细及导出");
+    p.put("payment.read", "查看收款流水及导出");
+    p.put("business.read", "查看全部业务数据（含订单）");
+    p.put("business.write", "维护订单、客户和产品");
     p.put("order.approve", "批准订单");
     p.put("payment.write", "登记收款与核销");
     p.put("system.manage", "管理系统设置");
     p.put("data.backup", "备份与恢复业务数据");
     p.put("dashboard.read", "查看经营看板");
     p.put("dashboard.targets.manage", "管理业绩目标");
+    p.put("retail.read", "查看零售订单与分析");
+    p.put("retail.manage", "配置零售店铺与同步");
     PERMISSIONS = Collections.unmodifiableMap(p);
   }
 
@@ -51,15 +56,22 @@ public class SystemService implements ApplicationRunner {
             || System.getenv().getOrDefault("CRM_DB_NAME", "").endsWith("_test"),
         "测试模式只能连接_test数据库");
     seed("管理员", "系统和业务的完整管理权限", new ArrayList<>(PERMISSIONS.keySet()));
-    seed("财务", "维护业务数据，登记收款与核销", List.of("business.read", "business.write", "payment.write"));
+    // Only migrate the original built-in preset. Never overwrite an administrator's custom grants.
+    String financeDescription = "按授权范围查看和导出订单、产品明细及收款流水";
+    db.jdbc().update("""
+        UPDATE roles SET description=?,permissions=JSON_ARRAY('order.read','order.items.read','payment.read')
+        WHERE name='财务' AND builtin=TRUE AND (
+          (description='按授权范围查看和导出订单' AND JSON_LENGTH(permissions)=1
+           AND JSON_CONTAINS(permissions,JSON_ARRAY('order.read')))
+          OR (description='维护业务数据，登记收款与核销' AND JSON_LENGTH(permissions)=3
+           AND JSON_CONTAINS(permissions,JSON_ARRAY('business.read','business.write','payment.write'))))
+        """, financeDescription);
+    seed("财务", financeDescription, List.of("order.read", "order.items.read", "payment.read"));
     seed("待授权", "飞书新成员，等待管理员分配角色", List.of());
     seed("销售", "维护客户、产品及订单，登记收款与核销", List.of("business.read", "business.write", "payment.write"));
-    // INSERT IGNORE keeps existing roles, so upgrade their receipt grant explicitly.
-    db.jdbc().update("UPDATE roles SET permissions=JSON_ARRAY_APPEND(permissions,'$',?) WHERE name='销售' AND NOT JSON_CONTAINS(permissions,JSON_QUOTE(?))",
-        "payment.write", "payment.write");
     // Existing administrators receive newly introduced module permissions as well.
     // Other roles retain their configured grants and can be assigned these separately.
-    for (String permission : List.of("dashboard.read", "dashboard.targets.manage"))
+    for (String permission : List.of("order.read", "order.items.read", "payment.read", "dashboard.read", "dashboard.targets.manage", "retail.read", "retail.manage"))
       db.jdbc().update("UPDATE roles SET permissions=JSON_ARRAY_APPEND(permissions,'$',?) WHERE name='管理员' AND NOT JSON_CONTAINS(permissions,JSON_QUOTE(?))",
           permission, permission);
   }
@@ -129,6 +141,15 @@ public class SystemService implements ApplicationRunner {
             + " DESC,u.name", feishuAppId);
   }
 
+  public List<String> memberNames() {
+    return db.jdbc().queryForList("""
+        SELECT DISTINCT COALESCE(p.display_name,u.name) AS displayName
+        FROM users u LEFT JOIN user_profiles p ON p.name=u.name
+        WHERE COALESCE(p.status,'启用')='启用' AND COALESCE(p.display_name,u.name)<>''
+        ORDER BY displayName
+        """, String.class);
+  }
+
   @Transactional
   public void saveUser(JsonNode b, Actor actor) {
     String name = text(b, "name").trim(),
@@ -142,7 +163,7 @@ public class SystemService implements ApplicationRunner {
     db.state(true);
     var all =
         db.rows(
-            "SELECT u.name,u.role,COALESCE(p.status,'启用') AS status FROM users u LEFT JOIN"
+            "SELECT u.name,u.role,p.department_id,COALESCE(p.status,'启用') AS status FROM users u LEFT JOIN"
                 + " user_profiles p ON p.name=u.name FOR UPDATE");
     var old = all.stream().filter(u -> name.equals(u.get("name"))).findFirst();
     boolean create = text(b, "action").equals("create");
@@ -177,6 +198,9 @@ public class SystemService implements ApplicationRunner {
             text(b, "phone"),
             department,
             status);
+    if (old.isPresent() && (!Objects.equals(department, old.get().get("department_id"))
+        || ("管理员".equals(role) && !role.equals(old.get().get("role")))))
+      OrderScopeService.removeGrant(db, name);
     // Durable sessions are revoked in the same transaction as the account change.
     if (!create && (!text(b, "password").isEmpty() || status.equals("停用")) && auth != null)
       auth.revokeUser(name);

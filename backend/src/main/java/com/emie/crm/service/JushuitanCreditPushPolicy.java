@@ -2,6 +2,7 @@ package com.emie.crm.service;
 
 import static com.emie.crm.common.exception.ApiException.require;
 
+import com.emie.crm.common.exception.ApiException;
 import com.emie.crm.repository.CrmRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -51,6 +52,11 @@ final class JushuitanCreditPushPolicy {
 
   /** Submission-only constraints: incomplete drafts may still be saved. */
   static void validateSubmission(JsonNode order) {
+    if (ordinary(order) && order.hasNonNull("accessShopId")) {
+      String planned = identifier(order.at("/approvalDraft/shopId"));
+      require(optedIn(order) && !planned.isEmpty() && planned.equals(order.path("accessShopId").asText()),
+          "归属店铺仅用于保存草稿，请核对可推送的聚水潭店铺后再提交");
+    }
     JushuitanLogistics.validateDraft(order);
     JushuitanLogistics.selection(order.path("approvalDraft"), true);
     if (!optedIn(order)) return;
@@ -65,15 +71,23 @@ final class JushuitanCreditPushPolicy {
     Set<String> referenced = new HashSet<>();
     order.path("items").forEach(item -> referenced.add(item.path("product").asText()));
     ArrayNode result = JSON.arrayNode();
-    for (var product : catalog) if (referenced.remove(product.path("id").asText())) {
+    boolean includeFreightProduct = FreightMode.needsProduct(order);
+    for (var product : catalog) if (referenced.remove(product.path("id").asText())
+        || (includeFreightProduct && FreightMode.SKU.equals(product.path("jstSku").asText()))) {
       var copy = result.addObject();
       for (String field : PRODUCT_FIELDS) if (product.has(field)) copy.set(field, product.path(field).deepCopy());
     }
     return result;
   }
 
+  static boolean sameFreight(JsonNode left, JsonNode right) {
+    // Orders frozen before freight was editable omitted it entirely.
+    try { return BusinessService.freight(left).compareTo(BusinessService.freight(right)) == 0; }
+    catch (ApiException invalid) { return false; }
+  }
+
   static boolean sameApprovedContents(JsonNode snapshot, JsonNode order) {
-    if (!snapshot.isObject()) return false;
+    if (!snapshot.isObject() || !sameFreight(snapshot, order) || !FreightMode.same(snapshot, order)) return false;
     for (String field : APPROVED_FIELDS) {
       JsonNode left = snapshot.path(field), right = order.path(field);
       if (field.equals("approvalDraft")) {
@@ -108,7 +122,7 @@ final class JushuitanCreditPushPolicy {
 
   static boolean samePlan(JsonNode left, JsonNode right) {
     var a = left.path("approvalDraft"); var b = right.path("approvalDraft");
-    boolean same = identifier(a.path("shopId")).equals(identifier(b.path("shopId")))
+    boolean same = FreightMode.same(left, right) && identifier(a.path("shopId")).equals(identifier(b.path("shopId")))
         && a.path("shopName").asText("").strip().equals(b.path("shopName").asText("").strip())
         && a.path("creditFulfillment").asBoolean() == b.path("creditFulfillment").asBoolean()
         && JushuitanLogistics.selection(a, false).equals(JushuitanLogistics.selection(b, false));
@@ -192,7 +206,7 @@ final class JushuitanCreditPushPolicy {
     if (!phone.matches("[0-9+() -]{7,30}")) missing.add("有效收货电话");
     if (!CreditShippingAddress.valid(recipient)) missing.add("完整收货地址（省、市、区县及详细地址）");
     try { JushuitanLogistics.requirePlan(push.path("orderSnapshot").path("approvalDraft"), input); }
-    catch (com.emie.crm.common.exception.ApiException failure) { missing.add("与提交计划一致的有效物流公司或仓库安排"); }
+    catch (ApiException failure) { missing.add("与提交计划一致的有效物流公司或仓库安排"); }
     if (!Set.of("sandbox", "production").contains(push.path("environment").asText())) missing.add("有效聚水潭环境");
     if (push.path("policyVersion").asInt() == SUBMISSION_VERSION) {
       if (!isParallelJob(push)) missing.add("有效订单提交身份");

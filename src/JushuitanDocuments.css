@@ -1,0 +1,111 @@
+.drawer.jst-document-drawer {
+  --gutter: 28px;
+  width: min(860px, 100vw);
+  height: 100dvh;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.jst-document-drawer .modal-title { padding: 18px var(--gutter); gap: 16px; }
+.jst-document-drawer .modal-title button { flex: none; }
+.jst-document-drawer .modal-title p { margin: 6px 0 0; color: #64748b; font-size: 13px; line-height: 1.5; }
+.jst-document-drawer .modal-title strong { color: #354661; font-weight: 500; }
+.jst-document-drawer .modal-footer { min-height: 68px; padding: 14px var(--gutter); }
+.jst-document-drawer .jst-documents {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 22px;
+  padding: 22px var(--gutter) 28px;
+}
+.jst-documents p { margin: 0; }
+.jst-documents .form-hint { color: #65748b; font-size: 12px; line-height: 1.6; }
+.jst-documents .jst-document-section,
+.jst-document-card,
+.jst-documents .settlement-link-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  margin: 0;
+}
+.jst-documents .jst-document-section + .jst-document-section { padding-top: 22px; border-top: 1px solid var(--line); }
+.jst-documents .jst-document-section h3 { margin: 0; font-size: 15px; line-height: 1.5; }
+.jst-document-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 13px; }
+.jst-document-heading > button { margin-left: auto; }
+.jst-document-heading .secondary { height: 34px; color: #365bd1; border-color: #ccdaff; padding: 0 12px; }
+.jst-document-heading .secondary:hover { background: #f0f4ff; border-color: #96afff; }
+.jst-document-card { border: 1px solid #e1e7f0; border-radius: 10px; padding: 14px 16px; gap: 8px; }
+.jst-document-card > .jst-document-section { margin-top: 6px; padding-top: 14px; border-top: 1px solid var(--line); }
+.jst-document-card > .link-btn { justify-self: start; }
+.jst-document-card > .jst-logistics-summary { display: flex; flex-wrap: wrap; gap: 4px 24px; color: #40516a; }
+.jst-documents .jst-document-items summary { margin: 0; line-height: 1.65; }
+.jst-documents .jst-document-items[open] summary { margin-bottom: 8px; }
+.jst-documents .settlement-sale-items { margin-top: 6px; }
+.jst-document-link { display: grid; gap: 8px; }
+.jst-document-link fieldset { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.jst-document-link .field { flex: 1 1 140px; min-width: 0; margin: 0; }
+.jst-document-link fieldset button { height: 39px; }
+
+.jst-settlement-summary { padding: 14px 16px; background: #f5f8ff; border-radius: 10px; font-size: 12px; color: #576985; }
+.jst-settlement-summary dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 14px 0 0; }
+.jst-settlement-summary dl > div + div { padding-left: 20px; border-left: 1px solid #dce5f7; }
+.jst-settlement-summary dd { margin: 5px 0 0; font-size: 16px; color: var(--ink); font-weight: 600; }
+.jst-settlement-summary dl > div:first-child dd { color: #345acf; }
+.jst-documents .settlement-batch { margin: 0; gap: 10px; }
+.jst-documents .settlement-batch textarea { height: 80px; border-radius: 8px; }
+.jst-documents .settlement-action-row { margin: 0; justify-content: flex-end; }
+.jst-documents .table-scroll { border: 1px solid var(--line); border-radius: 9px; }
+.jst-documents .ledger :is(th,td) { padding: 10px; line-height: 1.6; }
+.jst-documents .ledger th { color: #5f708b; font-weight: 500; }
+.jst-documents .ledger tbody tr:last-child td { border-bottom: 0; }
+.jst-documents .ledger :is(th,td):last-child { text-align: right; }
+.jst-documents .ledger td { white-space: normal; }
+.jst-documents .settlement-sales td:first-child { min-width: 148px; font-weight: 600; }
+.jst-documents .settlement-sales td small,
+.jst-documents .settlement-sale-items { font-weight: 400; }
+.jst-documents .settlement-sales td .jst-logistics-summary { min-width: 135px; }
+.jst-documents .settlement-sales td:nth-child(7) { font-weight: 600; }
+@media (min-width: 801px) {
+  .jst-documents .settlement-sales td:nth-child(3),
+  .jst-documents .settlement-sales td:nth-child(7) { white-space: nowrap; }
+  .jst-documents .settlement-sales td:nth-child(7) { text-align: right; }
+}
+
+@media (max-width: 800px) {
+  .drawer.jst-document-drawer { --gutter: 18px; }
+  .jst-documents .settlement-sales,
+  .jst-documents .settlement-sales tbody { display: block; }
+  .jst-documents .settlement-sales thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .jst-documents .settlement-sales tbody tr { display: grid; padding: 14px; gap: 8px; }
+  .jst-documents .settlement-sales tr + tr { border-top: 1px solid var(--line); }
+  .jst-documents .settlement-sales tbody td {
+    padding: 0;
+    border: 0;
+    min-width: 0;
+    white-space: normal;
+    text-align: left;
+  }
+  .jst-documents .settlement-sales td[data-label] { padding-left: 112px; position: relative; }
+  .jst-documents .settlement-sales td[data-label]::before {
+    content: attr(data-label);
+    position: absolute;
+    left: 0;
+    color: #64748b;
+    font-weight: 400;
+  }
+  .jst-documents .settlement-sales td .jst-logistics-summary { min-width: 0; }
+}
+@media (max-width: 540px) {
+  .drawer.jst-document-drawer { --gutter: 16px; }
+  .jst-document-drawer .modal-title { padding-block: 14px; }
+  .jst-document-drawer .jst-documents { gap: 18px; padding-block: 18px; }
+  .jst-documents .jst-document-section + .jst-document-section { padding-top: 18px; }
+  .jst-settlement-heading { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
+  .jst-settlement-heading .secondary { grid-area: 1 / 2 / 3 / 3; }
+  .jst-settlement-heading .form-hint { grid-column: 1; }
+  .jst-settlement-summary dl { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .jst-settlement-summary dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .jst-settlement-summary dl > div + div { padding: 0; border: 0; }
+  .jst-settlement-summary dt { flex: none; }
+  .jst-settlement-summary dd { margin: 0; text-align: right; font-size: 14px; }
+  .jst-document-link fieldset { display: grid; grid-template-columns: minmax(0, 1fr); }
+}

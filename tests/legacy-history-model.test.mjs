@@ -60,7 +60,7 @@ test('完成历史单不凭草稿伪造ERP待推送，已有聚水潭记录继�
 test('历史页保留业务读取权限边界',()=>{
  assert.equal(resolveWorkspacePage('legacy-history',['business.read']),'legacy-history');
  assert.equal(resolveWorkspacePage('legacy-history',['system.manage']),'sys-users');
- assert.equal(resolveWorkspacePage('legacy-history',[]),'');
+ assert.equal(resolveWorkspacePage('legacy-history',[]),'dashboard-sales');
 });
 
 test('显式待核实历史单仍在列表中，但不进入订单页经营总额',()=>{

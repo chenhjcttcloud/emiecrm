@@ -318,6 +318,114 @@ class FeishuReceiptApprovalDatabaseTest {
     return request;
   }
 
+  private ObjectNode installLegacyReceivable(String orderId, int total, String... additionalIssues) {
+    var state = (ObjectNode) db.state(false);
+    state.withArray("products").addObject().put("id", "history-product").put("name", "历史测试商品")
+        .put("source", LegacyHistoryPolicy.SYSTEM).put("historicalOnly", true).put("enabled", false).put("code", "OLD-SKU");
+    var order = ((ObjectNode) state.at("/orders/0")).deepCopy().put("id", orderId).put("orderNumber", "N2612109999")
+        .put("created", "2026-12-10").put("total", total);
+    order.putArray("items").addObject().put("product", "history-product").put("qty", 2).put("price", 1051);
+    var source = order.putObject("legacySource").put("system", LegacyHistoryPolicy.SYSTEM)
+        .put("originalAppApprovalStatus", "已批准").put("originalCollectionStatus", "待回款")
+        .put("workflowCompleted", false).put("reportingExcluded", false).put("paidBaseline", 0);
+    var issues = source.putArray("issues");
+    issues.addObject().put("code", "productUnverified");
+    for (var issue : additionalIssues) issues.addObject().put("code", issue);
+    state.withArray("orders").add(order);
+    saveFixtureState(state);
+    var policy = mapper.createObjectNode().put("orderId", orderId).put("baselinePaid", 0)
+        .put("approvalReady", false).put("shipmentVerified", false);
+    policy.set("baseline", order.deepCopy());
+    policy.set("issues", issues.deepCopy());
+    jdbc.update("INSERT INTO legacy_history_order_policy(order_id,payload) VALUES(?,?)", orderId, db.encode(policy));
+    return policy;
+  }
+
+  private ObjectNode legacyReceipt(String requestId, String orderId, int amount) {
+    var request = partialInput(requestId, orderId, amount, "银行转账").put("receiptDate", "2026-12-16");
+    request.putArray("paymentDetails").addObject().put("method", "银行转账").put("amount", amount).put("receiptDate", "2026-12-16");
+    return request;
+  }
+
+  @Test void approvedLegacyOrderWithUnmappedProductBooksOnlyItsNewReceiptOnce() {
+    String orderId = "history-order-fixture", requestId = "legacy-collection";
+    var salesApproval = originalSalesApproval();
+    var policy = installLegacyReceivable(orderId, 2102);
+    var before = db.state(false);
+    var request = legacyReceipt(requestId, orderId, 2102);
+    assertEquals("PENDING", first.create(request, finance).at("/approval/status").asText());
+    var pending = record(requestId);
+    assertEquals("OLD-SKU", pending.at("/allocations/0/items/0/sku").asText());
+    assertFalse(pending.path("booked").asBoolean());
+    assertEquals(before, db.state(false));
+    assertTrue(db.documents("receipts", false, 0).isEmpty());
+    assertFalse(createOrConflict(second, request.deepCopy().put("requestId", "duplicate-legacy-collection")));
+
+    when(client.instance(pending.path("instanceCode").asText())).thenReturn(approvedInstance(pending));
+    var approved = first.sync(requestId, reader).path("approval");
+    assertEquals("APPROVED", approved.path("status").asText());
+    assertTrue(approved.path("booked").asBoolean(), approved.path("bookingError").asText());
+    var after = db.state(false);
+    assertTrue(second.sync(requestId, reader).at("/approval/booked").asBoolean());
+    assertEquals(after, db.state(false));
+    var receipts = db.documents("receipts", false, 0);
+    assertEquals(1, receipts.size());
+    var receipt = receipts.getFirst();
+    assertEquals(orderId, receipt.path("order").asText());
+    assertEquals(requestId, receipt.path("approvalId").asText());
+    assertEquals(pending.path("instanceCode"), receipt.path("instanceCode"));
+    assertEquals(2102, receipt.path("amount").decimalValue().intValueExact());
+    assertEquals("OLD-SKU", receipt.at("/items/0/sku").asText());
+    assertEquals(2102, after.at("/orders/2/paid").decimalValue().intValueExact());
+    assertEquals(before.at("/orders/2/legacySource"), after.at("/orders/2/legacySource"));
+    assertEquals(before.at("/orders/2/items"), after.at("/orders/2/items"));
+    assertEquals(before.path("products"), after.path("products"));
+    assertEquals(policy, LegacyHistoryPolicy.policy(db, orderId));
+    assertEquals(salesApproval, originalSalesApproval());
+    assertThrows(ApiException.class, () -> first.create(legacyReceipt("after-settlement", orderId, 1), finance));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_receipt_approvals", Integer.class));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_order_approvals", Integer.class));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM jst_credit_pushes", Integer.class));
+    assertNoAutomaticShipment();
+    verify(client, times(1)).create(eq(CODE), eq("ou_finance"), anyString(), any());
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"mixedIssues", "invalidTotal", "overpayment"})
+  void legacyReceiptRejectsUnresolvedIssuesOrInvalidAmountsBeforeSubmission(String scenario) {
+    String orderId = "history-blocked";
+    if ("mixedIssues".equals(scenario)) installLegacyReceivable(orderId, 2102, "customerUnverified");
+    else installLegacyReceivable(orderId, "invalidTotal".equals(scenario) ? 2103 : 2102);
+    var before = db.state(false);
+    boolean excess = "overpayment".equals(scenario);
+    var request = legacyReceipt("blocked-legacy-receipt", orderId, excess ? 2103 : 2102);
+    var error = assertThrows(ApiException.class, () -> first.create(request, finance));
+    assertTrue(error.getMessage().contains(excess ? "超过订单未收金额" : "历史订单"), error.getMessage());
+    assertEquals(before, db.state(false));
+    assertTrue(db.documents("receipts", false, 0).isEmpty());
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_receipt_approvals", Integer.class));
+    verify(client, never()).create(anyString(), anyString(), anyString(), any());
+  }
+
+  @Test void legacyReceiptRechecksPolicyAtBookingAndNeverPaysThroughANewBlocker() {
+    String orderId = "history-recheck", requestId = "legacy-recheck-at-booking";
+    var policy = installLegacyReceivable(orderId, 2102);
+    var before = db.state(false);
+    first.create(legacyReceipt(requestId, orderId, 2102), finance);
+    var pending = record(requestId);
+    policy.withArray("issues").addObject().put("code", "customerUnverified");
+    assertEquals(1, jdbc.update("UPDATE legacy_history_order_policy SET payload=? WHERE order_id=?", db.encode(policy), orderId));
+    when(client.instance(pending.path("instanceCode").asText())).thenReturn(approvedInstance(pending));
+    first.sync(requestId, reader);
+    second.sync(requestId, reader);
+    var blocked = record(requestId);
+    assertEquals("APPROVED", blocked.path("status").asText());
+    assertFalse(blocked.path("booked").asBoolean());
+    assertFalse(blocked.path("bookingError").asText().isBlank());
+    assertEquals(before, db.state(false));
+    assertTrue(db.documents("receipts", false, 0).isEmpty());
+    verify(client, times(1)).create(eq(CODE), eq("ou_finance"), anyString(), any());
+  }
+
   @Test void configuredApprovalsRejectDirectPaidChangesAndForgedRestoreMoney() {
     var before = db.state(false).deepCopy(); var modified = before.deepCopy();
     ((ObjectNode) modified.at("/orders/0")).put("paid", 25).put("method", "银行转账");
@@ -335,15 +443,37 @@ class FeishuReceiptApprovalDatabaseTest {
     assertEquals(before, db.state(false)); assertEquals(0, db.documents("receipts", false, 0).size());
   }
 
-  @Test void approvalAllowsNotesAttachmentsAndCatalogPresentationChangesWithoutChangingSubmittedSnapshot() {
+  @Test void originalShippingIsCollectibleOnceAndDoesNotInflateProductPrices() {
+    var state = db.state(false);
+    ((ObjectNode) state.at("/orders/0")).put("freight", 20).put("total", 120);
+    saveFixtureState(state);
+    assertThrows(ApiException.class, () -> first.create(partialInput("freight-over", "sale-1", 121, "银行转账"), finance));
+    first.create(partialInput("freight-cash", "sale-1", 120, "银行转账"), finance);
+    var pending = record("freight-cash");
+    assertEquals(20, pending.at("/allocations/0/executionSnapshot/freight").asInt());
+    verify(client).create(eq(CODE), eq("ou_finance"), eq(pending.path("uuid").asText()),
+        argThat(form -> form.toString().contains("订单运费：20.00 元")));
+    when(client.instance(pending.path("instanceCode").asText())).thenReturn(approvedInstance(pending));
+    assertTrue(first.sync("freight-cash", reader).at("/approval/booked").asBoolean());
+    assertEquals(120, db.state(false).at("/orders/0/paid").asInt());
+    var receipts = db.documents("receipts", false, 0);
+    assertEquals(1, receipts.size());
+    assertEquals(120, receipts.getFirst().path("amount").asInt());
+    assertEquals(100, receipts.getFirst().at("/items/0/price").asInt());
+  }
+
+  @Test void receiptKeepsSubmittedSnapshotAcrossApprovedNoteAndCatalogChanges() {
     first.create(input("editable-notes", false), finance);
     var pending = record("editable-notes");
     var current = db.state(false).deepCopy();
     ((ObjectNode) current.at("/orders/0")).put("note", "审批期间补充备注").put("updated", "2026-11-23 14:00:00")
         .putArray("attachments").addObject().put("name", "补充.png").put("url", "/api/assets/test");
     var body = mapper.createObjectNode().put("revision", current.path("revision").asLong()); body.set("data", current);
-    new org.springframework.transaction.support.TransactionTemplate(manager).execute(status -> business.save(body, finance));
-    current = db.state(false).deepCopy(); ((ObjectNode) current.at("/products/0")).put("name", "商品后来的名称");
+    var transaction = new org.springframework.transaction.support.TransactionTemplate(manager);
+    assertTrue(assertThrows(ApiException.class, () -> transaction.execute(status -> business.save(body, finance)))
+        .getMessage().contains("备注和附件须先提交飞书变更审批"));
+    // Simulate the separate notes approval and catalog sync finishing while the receipt is pending.
+    ((ObjectNode) current.at("/products/0")).put("name", "商品后来的名称");
     saveFixtureState(current);
     when(client.instance(pending.path("instanceCode").asText())).thenReturn(approvedInstance(pending));
     var result = first.sync("editable-notes", reader).path("approval");
@@ -352,6 +482,7 @@ class FeishuReceiptApprovalDatabaseTest {
     assertEquals("隔离测试商品", receipt.at("/items/0/name").asText());
     assertEquals("snapshot", receipt.path("itemsSource").asText());
     assertEquals("审批期间补充备注", db.state(false).at("/orders/0/note").asText());
+    assertEquals("补充.png", db.state(false).at("/orders/0/attachments/0/name").asText());
   }
 
   @Test void uploadedReceiptVouchersRemainFrozenThroughNativeApprovalBookingAndBackup() throws Exception {
@@ -775,16 +906,17 @@ class FeishuReceiptApprovalDatabaseTest {
     order.put("source", "jushuitan-settlement").putArray("items");
     order.putObject("settlement").put("cycle", "month").put("periodStart", "2026-11-01").put("periodEnd", "2026-11-20");
     saveFixtureState(state);
-    var bad = input("bad-settlement-date", false).put("receiptDate", "2026-10-31");
+    var bad = input("bad-settlement-date", false).put("receiptDate",
+        java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).plusDays(1).toString());
     assertThrows(ApiException.class, () -> first.create(bad, finance));
     ((ObjectNode) state.at("/customers/0")).put("balance", 100); saveFixtureState(state);
     assertThrows(ApiException.class, () -> first.create(partialInput("bad-settlement-writeoff", "sale-1", 10, "预收款核销"), finance));
-    first.create(input("settlement-receipt", false), finance);
+    first.create(input("settlement-receipt", false).put("receiptDate", "2026-10-31"), finance);
     var pending = record("settlement-receipt");
     when(client.instance(pending.path("instanceCode").asText())).thenReturn(approvedInstance(pending));
     var result = first.sync("settlement-receipt", reader).path("approval");
     assertTrue(result.path("booked").asBoolean(), result.path("bookingError").asText());
-    assertEquals("2026-11-18", db.documents("receipts", false, 0).getFirst().path("receivedOn").asText());
+    assertEquals("2026-10-31", db.documents("receipts", false, 0).getFirst().path("receivedOn").asText());
   }
 
   @Test void aDuplicateRemoteInstanceCannotOverwriteAnotherReceiptBatch() {
@@ -821,6 +953,85 @@ class FeishuReceiptApprovalDatabaseTest {
         .getMessage().contains("原变更差额"));
     assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_receipt_approvals", Integer.class));
     verify(client, never()).create(any(), any(), any(), any());
+  }
+
+  @Test void creatorConfirmedFullPaymentPriceIncreaseAllowsOnlyTheNewBalanceToBeBookedOnce() {
+    var state = db.state(false);
+    var order = (ObjectNode) state.at("/orders/0");
+    order.put("total", 1000).put("orderNumber", "N2612220001");
+    ((ObjectNode) order.at("/items/0")).put("price", 1000);
+    saveFixtureState(state);
+    var originalApproval = originalSalesApproval().put("instanceCode", "original-sales-instance");
+    jdbc.update("UPDATE feishu_order_approvals SET instance_code=?,payload=? WHERE order_id='sale-1'",
+        originalApproval.path("instanceCode").asText(), db.encode(originalApproval));
+    first.create(partialInput("initial-full-payment", "sale-1", 1000, "银行转账"), finance);
+    var initial = record("initial-full-payment");
+    when(client.instance(initial.path("instanceCode").asText())).thenReturn(approvedInstance(initial));
+    assertTrue(first.sync("initial-full-payment", reader).at("/approval/booked").asBoolean());
+    var paidOrder = db.state(false).at("/orders/0");
+    assertEquals(1000, paidOrder.path("paid").asInt());
+    var originalReceipt = db.documents("receipts", false, 0).getFirst();
+
+    jdbc.update("""
+        INSERT INTO order_number_reservations(actor_name,scope,request_id,number_day,sequence_no,order_number,order_id,consumed)
+        VALUES('sales','ORDINARY','sale-fixture','2026-12-22',1,'N2612220001','sale-1',TRUE)
+        """);
+    var shipment = db.object().put("orderId", "sale-1").put("environment", "sandbox")
+        .put("status", "ACCEPTED").put("oId", 123).put("soId", "N2612220001");
+    shipment.set("snapshot", paidOrder.deepCopy());
+    var request = shipment.putObject("request").put("shop_id", 1).put("so_id", "N2612220001").put("wms_co_id", 201)
+        .put("pay_amount", 1000).put("freight", 0).put("free_amount", 0).put("remark", "");
+    request.putArray("items").addObject().put("sku_id", "FIXTURE-SKU").put("qty", 1).put("price", 1000).put("amount", 1000);
+    jdbc.update("INSERT INTO jst_shipments(order_id,payload) VALUES('sale-1',?)", db.encode(shipment));
+    var remote = request.deepCopy().put("o_id", 123).put("status", "WaitConfirm").put("pay_amount", 1100);
+    ((ObjectNode) remote.at("/items/0")).put("price", 1100).put("amount", 1100);
+    var orders = db.object().put("code", 0);
+    orders.putObject("data").putArray("orders").add(remote);
+    var outs = db.object().put("code", 0);
+    outs.putObject("data").putArray("datas");
+    var erp = mock(JushuitanClient.class);
+    when(erp.query(eq("/open/orders/single/query"), any())).thenReturn(orders);
+    when(erp.query(eq("/open/orders/out/simple/query"), any())).thenReturn(outs);
+    var jst = new JushuitanService(db, erp, mapper, manager, "sandbox");
+    var synced = jst.sync("sale-1", sales);
+    var change = synced.path("externalDifference");
+    assertEquals("JST_CONFIRM", change.path("approvalMode").asText(), change.path("creditApprovalMessage").asText());
+    var input = db.object().put("id", change.path("id").asText()).put("fingerprint", change.path("fingerprint").asText())
+        .put("version", synced.path("editVersion").asText());
+    var confirmed = jst.confirmExternal("sale-1", input, sales);
+    assertEquals("JUSHUITAN_CONFIRMED", confirmed.at("/executionApproval/source").asText());
+    assertEquals(List.of(originalReceipt), db.documents("receipts", false, 0));
+
+    assertTrue(assertThrows(ApiException.class, () -> first.create(
+        partialInput("exceeds-new-balance", "sale-1", 101, "银行转账"), finance)).getMessage().contains("超过订单未收金额"));
+    first.create(partialInput("remaining-balance", "sale-1", 100, "银行转账"), finance);
+    var pending = record("remaining-balance");
+    var snapshot = pending.at("/allocations/0/executionSnapshot");
+    assertEquals(confirmed.path("executionApproval"), snapshot.path("executionApproval"));
+    assertEquals(1100, snapshot.path("total").asInt());
+    assertEquals(1000, snapshot.path("paid").asInt());
+    assertEquals(1000, db.state(false).at("/orders/0/paid").asInt());
+    when(client.instance(pending.path("instanceCode").asText())).thenReturn(approvedInstance(pending));
+    var result = first.sync("remaining-balance", reader).path("approval");
+    assertTrue(result.path("booked").asBoolean(), result.path("bookingError").asText());
+    second.sync("remaining-balance", reader);
+    var settled = db.state(false).at("/orders/0");
+    assertEquals(1000, settled.path("total").asInt());
+    assertEquals(1100, settled.path("paid").asInt());
+    assertEquals(1100, BusinessService.receiptExecutionView(db, settled).path("paid").asInt());
+    assertTrue(assertThrows(ApiException.class, () -> first.create(
+        partialInput("after-settlement", "sale-1", 1, "银行转账"), finance)).getMessage().contains("超过订单未收金额"));
+    var receipts = db.documents("receipts", false, 0);
+    assertEquals(2, receipts.size());
+    assertEquals(originalReceipt, receipts.getFirst());
+    assertEquals("remaining-balance", receipts.getLast().path("approvalId").asText());
+    assertEquals(100, receipts.getLast().path("amount").asInt());
+    assertEquals(1100, receipts.getLast().at("/items/0/price").asInt());
+    assertEquals(originalApproval, originalSalesApproval());
+    assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_receipt_approvals", Integer.class));
+    verify(client, times(2)).create(eq(CODE), eq("ou_finance"), anyString(), any());
+    verify(erp, never()).upload(any());
+    verify(erp, never()).mutate(anyString(), anyString(), any());
   }
 
   @Test void approvedCreditFreightIsCollectedOnceWithoutRewritingTheOriginalOrderOrSalesApproval() {

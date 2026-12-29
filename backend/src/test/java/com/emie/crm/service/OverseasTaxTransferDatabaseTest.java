@@ -8,13 +8,18 @@ import com.emie.crm.repository.CrmRepository;
 import com.emie.crm.security.Actor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.Set;
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -104,6 +109,27 @@ class OverseasTaxTransferDatabaseTest {
   private void due() {
     var task = transfer(); task.put("nextAttemptAt", 0);
     jdbc.update("UPDATE overseas_tax_transfers SET payload=?", db.encode(task));
+  }
+  private void pollDue() {
+    assertEquals(1, jdbc.update("UPDATE overseas_tax_polls SET next_attempt_at=0 WHERE order_id='S-tax-fixture'"));
+  }
+  private Map<String, Object> transferVersion() {
+    return jdbc.queryForMap("SELECT status,SHA2(payload,256) AS payload_hash,updated_at FROM overseas_tax_transfers WHERE order_id='S-tax-fixture'");
+  }
+  private void startReceiver(HttpHandler handler) throws IOException {
+    server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/api/integrations/domestic-tax/orders", handler);
+    server.setExecutor(command -> Thread.startVirtualThread(command));
+    server.start();
+    ReflectionTestUtils.setField(service, "overseasUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+  }
+  private void acknowledge(HttpExchange exchange, String approval) throws IOException {
+    exchange.getRequestBody().readAllBytes();
+    var response = mapper.createObjectNode().put("received", true).put("sourceOrderId", "S-tax-fixture")
+        .put("orderId", "DT-receiver-fixture").put("status", "已批准").put("approvalStatus", approval)
+        .put("domesticApprovalStatus", "APPROVED");
+    byte[] bytes = mapper.writeValueAsBytes(response);
+    exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
   }
   private void assertDomesticExecutionEmpty() {
     for (String table : new String[]{"feishu_receipt_approvals", "jst_credit_pushes", "jst_shipments", "receipts"})
@@ -232,6 +258,109 @@ class OverseasTaxTransferDatabaseTest {
     assertEquals("APPROVED", service.list(writer).getFirst().path("domesticApprovalStatus").asText());
     assertEquals("已批准", db.state(false).at("/orders/0/status").asText());
     assertDomesticExecutionEmpty();
+  }
+
+  @Test void unchangedPollsOnlyRescheduleAndApprovalChangesPersistWithTheOriginalEnvelope() throws Exception {
+    var gets = new AtomicInteger();
+    startReceiver(exchange -> {
+      if ("GET".equals(exchange.getRequestMethod())) gets.incrementAndGet();
+      acknowledge(exchange, gets.get() >= 3 ? "APPROVED" : "PENDING");
+    });
+    approved(); service.dispatch();
+    assertEquals("SYNCED", transfer().path("status").asText());
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM overseas_tax_polls", Integer.class));
+    service.dispatch();
+    assertEquals(0, gets.get(), "The first GET must respect the original POST's nextAttemptAt");
+
+    var task = transfer().put("nextAttemptAt", 0);
+    ((ObjectNode) task.path("envelope")).put("fixtureLargeAttachment", "A".repeat(2 * 1024 * 1024));
+    jdbc.update("UPDATE overseas_tax_transfers SET payload=?,updated_at='2020-01-01 00:00:00'", db.encode(task));
+    var before = transferVersion();
+    service.dispatch(); service.dispatch();
+    assertEquals(1, gets.get(), "The new schedule overrides the due timestamp in the unchanged snapshot");
+    assertEquals(before, transferVersion());
+    pollDue(); service.dispatch();
+    assertEquals(2, gets.get());
+    assertEquals(before, transferVersion());
+    pollDue(); service.dispatch();
+    assertEquals(3, gets.get());
+    assertEquals("APPROVED", transfer().path("approvalStatus").asText());
+    assertEquals(task.path("envelope"), transfer().path("envelope"));
+    assertEquals("APPROVED", service.list(writer).getFirst().path("approvalStatus").asText());
+  }
+
+  @Test void repeatedLegacyPollFailuresKeepTheFirstReviewResultAndOnlyAdvanceTheSchedule() throws Exception {
+    var gets = new AtomicInteger();
+    startReceiver(exchange -> {
+      if ("GET".equals(exchange.getRequestMethod())) gets.incrementAndGet();
+      byte[] bytes = "{\"error\":\"not received\"}".getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(404, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+    });
+    approved();
+    var task = transfer().put("status", "FAILED"); task.remove("workflow");
+    jdbc.update("UPDATE overseas_tax_transfers SET status='FAILED',payload=?", db.encode(task));
+    service.dispatch();
+    assertEquals("REVIEW_REQUIRED", transfer().path("status").asText());
+    assertEquals("not received", transfer().path("message").asText());
+    var before = transferVersion();
+    service.dispatch(); assertEquals(1, gets.get());
+    pollDue(); service.dispatch(); service.dispatch();
+    assertEquals(2, gets.get());
+    assertEquals(before, transferVersion());
+  }
+
+  @Test void onlyOneWorkerPollsUntilExpiryAndTheLateResponseCannotOverwriteTheNewResult() throws Exception {
+    var entered = new CountDownLatch(1); var release = new CountDownLatch(1);
+    var gets = new AtomicInteger();
+    startReceiver(exchange -> {
+      if ("POST".equals(exchange.getRequestMethod())) { acknowledge(exchange, "PENDING"); return; }
+      if (gets.incrementAndGet() == 1) {
+        entered.countDown();
+        try { release.await(15, TimeUnit.SECONDS); }
+        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        acknowledge(exchange, "REJECTED");
+      } else acknowledge(exchange, "APPROVED");
+    });
+    approved(); service.dispatch(); due();
+    var before = transferVersion();
+    var peer = new OverseasTaxTransferService(db, business, new AssetService(db), manager);
+    ReflectionTestUtils.setField(peer, "overseasUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+    ReflectionTestUtils.setField(peer, "syncKey", secret);
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      var first = executor.submit(service::dispatch);
+      try {
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        assertEquals(before, transferVersion(), "Claiming a poll must leave the transfer untouched");
+        assertNotNull(jdbc.queryForObject("SELECT claim_id FROM overseas_tax_polls", String.class));
+        peer.dispatch(); assertEquals(1, gets.get());
+        pollDue(); peer.dispatch();
+        assertEquals(2, gets.get());
+        assertEquals("APPROVED", transfer().path("approvalStatus").asText());
+      } finally { release.countDown(); }
+      first.get(5, TimeUnit.SECONDS);
+      assertEquals("APPROVED", transfer().path("approvalStatus").asText());
+      assertNull(jdbc.queryForObject("SELECT claim_id FROM overseas_tax_polls", String.class));
+    } finally { peer.close(); }
+  }
+
+  @Test void futurePollsDoNotConsumeTheDispatchBatchAheadOfOneDueOrder() throws Exception {
+    var gets = new AtomicInteger();
+    startReceiver(exchange -> {
+      if ("GET".equals(exchange.getRequestMethod())) gets.incrementAndGet();
+      acknowledge(exchange, "APPROVED");
+    });
+    approved(); service.dispatch(); due();
+    var task = transfer();
+    for (int i = 0; i < 20; i++) {
+      String id = "S-waiting-" + i;
+      jdbc.update("INSERT INTO overseas_tax_transfers(order_id,status,payload,updated_at) VALUES(?,'SYNCED',?,'2020-01-01 00:00:00')",
+          id, db.encode(task.put("orderId", id)));
+      jdbc.update("INSERT INTO overseas_tax_polls(order_id,next_attempt_at) VALUES(?,?)", id, System.currentTimeMillis() + 120_000);
+    }
+    service.dispatch();
+    assertEquals(1, gets.get());
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM overseas_tax_polls WHERE order_id='S-tax-fixture' AND claim_id IS NULL AND next_attempt_at>?",
+        Integer.class, System.currentTimeMillis()));
   }
 
   @Test void legacyUnconfirmedTransferOnlyQueriesTheTargetAndNeverPostsOrCreatesDomesticApproval() throws Exception {

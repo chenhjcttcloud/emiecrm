@@ -7,6 +7,7 @@ const PANEL_GAP = 6;
 
 export default function OrderSelect({
   label, options, value, onChange, placeholder = '请选择', searchPlaceholder = '搜索选项', required = false, disabled = false, name,
+  onOpen, menuStatus, searchable = options.length >= 6,
 }) {
   const id = useId();
   const trigger = useRef(null);
@@ -20,9 +21,8 @@ export default function OrderSelect({
   const supportsPopover = typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype;
   const selectedIndex = options.findIndex(option => option.value === value);
   const selected = options[selectedIndex];
-  const searchable = options.length >= 6;
   const keyword = query.trim().toLowerCase();
-  const filtered = keyword ? options.filter(option =>
+  const filtered = open && keyword ? options.filter(option =>
     [option.label, option.detail, option.badge, option.keywords, option.value].filter(Boolean).join(' ').toLowerCase().includes(keyword)) : options;
   const activeIndex = Math.min(active, filtered.length - 1);
   const listId = id + '-options';
@@ -30,6 +30,7 @@ export default function OrderSelect({
   const showError = invalid && required && (!selected || !selected.value);
 
   function openMenu(fromEnd = false) {
+    if (!open) onOpen?.();
     setQuery('');
     setActive(selectedIndex >= 0 ? selectedIndex : fromEnd ? Math.max(0, options.length - 1) : 0);
     setOpen(true);
@@ -136,12 +137,14 @@ export default function OrderSelect({
   }
 
   const labelText = <>{label}{required && <em aria-hidden="true">*</em>}</>;
-  const emptyOption = options.some(option => !option.value) ? null : <option value="">{placeholder}</option>;
 
   if (!supportsPopover) return <label className="field">
     <span>{labelText}</span>
-    <select name={name} required={required} disabled={disabled} value={selected?.value ?? ''} onChange={event => onChange(event.target.value)}>
-      {emptyOption}
+    <select name={name} required={required} disabled={disabled} value={selected?.value ?? ''} onChange={event => onChange(event.target.value)}
+      onPointerDown={onOpen} onKeyDown={event => {
+        if (!event.repeat && ['Enter', ' ', 'ArrowDown', 'ArrowUp', 'F4'].includes(event.key)) onOpen?.();
+      }}>
+      {!options.some(option => !option.value) && <option value="">{placeholder}</option>}
       {options.map(option => <option key={option.value} value={option.value}>
         {[option.label, option.detail, option.badge].filter(Boolean).join(' · ')}
       </option>)}
@@ -173,11 +176,12 @@ export default function OrderSelect({
         setInvalid(true);
         if (event.target.form?.querySelector(':invalid') === event.target) trigger.current?.focus();
       }}>
-      {emptyOption}
-      {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+      {/* The popover owns the choices. Native validation only needs the resolved value. */}
+      <option value={selected?.value ?? ''}>{selected?.label ?? placeholder}</option>
     </select>}
     {showError && <p id={id + '-error'} className="order-select-error" role="alert">{placeholder}</p>}
     {open && !disabled && <div className="order-select-panel" ref={panel} popover="manual" onKeyDown={handlePanelKey}>
+      {menuStatus && <div className="order-select-status">{menuStatus}</div>}
       {searchable && <div className="order-select-search">
         <input type="search" ref={search} role="combobox" aria-label={searchPlaceholder} aria-autocomplete="list"
           aria-expanded="true" aria-controls={listId} aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}

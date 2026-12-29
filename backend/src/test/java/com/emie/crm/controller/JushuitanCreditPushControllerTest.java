@@ -37,7 +37,9 @@ class JushuitanCreditPushControllerTest {
   @Test void readyContractReturnsExplicitNoncashAccountingAndVerifiedChoices() throws Exception {
     when(auth.actor(any())).thenReturn(new Actor("reader","销售",Set.of("business.read")));
     when(transport.ready()).thenReturn(true);
-    when(jst.shops()).thenReturn(List.of(java.util.Map.of("id",18830986,"name","店铺")));
+    var shops = new ObjectMapper().createArrayNode();
+    shops.addObject().put("id", 18830986).put("name", "店铺");
+    when(jst.shops(eq(true), any(Actor.class))).thenReturn(shops);
     when(jst.warehouses()).thenReturn(new ObjectMapper().readTree("[{\"id\":15136229,\"name\":\"仓库\"}]"));
     mvc("ON_ACCOUNT_TENDER").perform(get("/api/jst/credit-shipping-options"))
         .andExpect(status().isOk()).andExpect(jsonPath("$.enabled").value(true))

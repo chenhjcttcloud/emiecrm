@@ -46,7 +46,7 @@ export default function SalesTargetDepartmentSettings({api,Icon,DialogLayer,open
   <form className="modal sales-target-scope-modal" aria-label="销售目标部门设置表单" onSubmit={save}>
    <div className="modal-title"><h2>销售目标部门设置</h2><button type="button" aria-label="关闭部门设置" disabled={busy} onClick={close}><Icon name="close"/></button></div>
    <div className="modal-body">
-    <p className="sales-scope-intro">人员列表和公司目标按参与部门汇总，已有个人目标会保留。订单、回款实际业绩沿用原统计口径。</p>
+    <p className="sales-scope-intro">公司目标和完成金额只汇总参与部门中当月已设置目标的人员。调整范围会保留已有个人目标，订单和回款统计不变。</p>
     {error&&<div className="sales-scope-error" role="alert">{error}{!draft&&<button type="button" className="link-btn" disabled={loading} onClick={()=>{setError('');load()}}>重新加载</button>}</div>}
     {!draft&&loading&&<div className="sales-scope-loading" role="status">正在读取参与部门…</div>}
     {draft&&<>

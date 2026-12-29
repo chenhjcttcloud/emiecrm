@@ -67,6 +67,7 @@
 }
 .order-select-panel:popover-open { display: flex; flex-direction: column; }
 .order-select-panel::backdrop { background: transparent; pointer-events: none; }
+.order-select-status { padding: 8px 12px; background: #f4f7fc; color: #526384; font-size: 12px; line-height: 1.5; }
 .order-select-search { padding: 9px; border-bottom: 1px solid #edf1f7; }
 .order-select .order-select-search input { height: 34px; border-radius: 7px; background: #f7f9fd; }
 .order-select .order-select-search input::placeholder { color: #687a95; }

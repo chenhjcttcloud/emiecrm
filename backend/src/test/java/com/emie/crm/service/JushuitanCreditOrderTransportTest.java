@@ -441,9 +441,14 @@ class JushuitanCreditOrderTransportTest {
 
   @Test void explicitNewAttemptCanResendConfirmedRejectionUsingIdenticalFrozenRequest() throws Exception {
     when(client.upload(any())).thenReturn(upload(false,"0",SO));
-    transport.push(submission()); var frozen=saved().path("request").deepCopy();
+    var original = submission();
+    ((ObjectNode) original.orderSnapshot()).put("freight", 3.25).put("total", 13.25);
+    transport.push(original); var frozen=saved().path("request").deepCopy();
+    assertEquals("3.25", frozen.path("freight").asText());
+    assertEquals("13.25", frozen.path("pay_amount").asText());
+    assertEquals(10, frozen.at("/items/0/amount").asInt());
     assertTrue(saved().path("confirmedRejected").asBoolean());
-    var original=submission(); var changed=(ObjectNode)original.input().deepCopy(); changed.put("shopId",999);
+    var changed=(ObjectNode)original.input().deepCopy(); changed.put("shopId",999).put("freight",0);
     var retry=new JushuitanCreditPushService.Submission("o1",SO,"approval-1","instance-1","sandbox",
         original.orderSnapshot(),original.products(),changed,"explicit-retry-2");
     when(client.upload(any())).thenAnswer(call->{
@@ -544,6 +549,38 @@ class JushuitanCreditOrderTransportTest {
     persisted=previous.toString();
     assertThrows(JushuitanCreditPushService.Blocked.class,()->transport.push(submission()));
     assertEquals("SF.5",saved().path("request").path("lc_id").asText());verify(client,never()).upload(any());
+  }
+
+  @Test void revisedOrderUsesOneSuffixedIdentityForLookupUploadPaymentAndItems() throws Exception {
+    String so = NUMBER + "-R2";
+    var original = submitted("revision-approval", "", "second-revision");
+    var snapshot = (ObjectNode) original.orderSnapshot().deepCopy();
+    snapshot.put("orderNumber", NUMBER);
+    var submission = new JushuitanCreditPushService.Submission(original.orderId(), so, original.approvalUuid(),
+        original.instanceCode(), original.environment(), snapshot, original.products(), original.input(),
+        original.attemptId(), original.policyVersion(), original.trigger(), original.submissionId());
+    var origin = mapper.createObjectNode().put("soId", NUMBER + "-R1").put("oId", 99);
+    try (var revisions = mockStatic(OrderRevisionService.class)) {
+      revisions.when(() -> OrderRevisionService.executionOrigin(db, "o1", so)).thenReturn(origin);
+      when(client.query(eq("/open/orders/single/query"), any())).thenAnswer(call -> {
+        JsonNode query = call.getArgument(1);
+        assertEquals(so, query.at("/so_ids/0").asText());
+        return emptyNumberLookup();
+      });
+      when(client.upload(any())).thenAnswer(call -> {
+        verify(shipments).verifyCancelledCreditRevision(origin);
+        JsonNode request = ((JsonNode) call.getArgument(0)).get(0);
+        assertEquals(so, request.path("so_id").asText());
+        assertEquals(so + "-1", request.at("/items/0/outer_oi_id").asText());
+        assertEquals(so + "-PAY", request.at("/pay/outer_pay_id").asText());
+        return upload(true, "123", so);
+      });
+      assertEquals("ACCEPTED", transport.push(submission).path("status").asText());
+      verify(client).query(eq("/open/orders/single/query"), any());
+      verify(client).upload(any());
+      assertEquals(so, saved().path("soId").asText());
+      assertEquals(NUMBER, saved().at("/snapshot/orderNumber").asText());
+    }
   }
 
   @Test void revisionRechecksTheArchivedCancellationBeforeUploadButUnknownRecoveryOnlyQueriesTheNewIdentity() throws Exception {

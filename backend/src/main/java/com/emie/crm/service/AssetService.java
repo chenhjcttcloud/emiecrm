@@ -56,8 +56,33 @@ public class AssetService {
   @Transactional(readOnly = true)
   public Asset read(String id, Actor actor) {
     require(id.matches("[a-f0-9]{64}"), "图片地址无效");
-    if (!actor.canDeclareOverseasTax()) requireVisible(PREFIX + id, restrictedUrls(null));
+    actor.requireOrderRead();
+    if (!actor.permissions().contains("business.read")) {
+      for (var order : TaxOrderAccess.visibleState(db.state(false), actor).path("orders")) {
+        if (order.hasNonNull("deletedAt")) continue;
+        for (var image : order.path("attachments"))
+          if ((PREFIX + id).equals(image.path("url").asText())) return read(id);
+      }
+      throw new ApiException(404, "图片不存在");
+    }
+    if (actor.shopRestricted()) requireShopVisible(Set.of(PREFIX + id), actor, null);
+    else if (!actor.canDeclareOverseasTax()) {
+      String url = PREFIX + id;
+      var restricted = restrictedUrls(null);
+      if (restricted.contains(url) && !(actor.canViewOverseasTax() && currentTaxAttachment(actor, url)))
+        requireVisible(url, restricted);
+    }
     return read(id);
+  }
+
+  // A finance viewer may open the current order's attachments. Do not relax the
+  // historical snapshot or attachment-reuse checks when granting this read.
+  private boolean currentTaxAttachment(Actor actor, String url) {
+    for (var order : db.state(false).path("orders")) {
+      if (!TaxOrderAccess.readOnlyTaxOrder(order, actor)) continue;
+      for (var image : order.path("attachments")) if (url.equals(image.path("url").asText())) return true;
+    }
+    return false;
   }
 
   public void requireVisibleAttachments(JsonNode attachments, Actor actor) {
@@ -66,9 +91,73 @@ public class AssetService {
 
   /** Check the existing references before a client can attach an otherwise private URL to a public record. */
   public void requireVisibleAttachments(JsonNode attachments, Actor actor, JsonNode storedState) {
-    if (actor.canDeclareOverseasTax() || attachments == null || !attachments.isArray() || attachments.isEmpty()) return;
+    if (attachments == null || !attachments.isArray() || attachments.isEmpty()) return;
+    if (actor.shopRestricted()) {
+      var urls = new HashSet<String>();
+      for (var image : attachments) {
+        String url = image.path("url").asText();
+        if (url.startsWith(PREFIX)) urls.add(url);
+      }
+      if (!urls.isEmpty()) requireShopVisible(urls, actor, storedState);
+      return;
+    }
+    if (actor.canDeclareOverseasTax()) return;
     var restricted = restrictedUrls(storedState);
     for (var image : attachments) requireVisible(image.path("url").asText(), restricted);
+  }
+
+  // The tax-only cache is shared between users. A shop decision must never populate or reuse it.
+  private void requireShopVisible(Set<String> requested, Actor actor, JsonNode storedState) {
+    var state = storedState == null ? db.state(false) : storedState;
+    var visible = TaxOrderAccess.visibleIds(state, actor);
+    var hidden = new HashSet<String>();
+    var shared = new HashSet<String>();
+    for (var product : state.path("products")) shared.add(product.path("image").asText());
+    for (var order : state.path("orders"))
+      collectUrls(order, visible.contains(order.path("id").asText()) ? shared : hidden);
+    if (shared.containsAll(requested)) return;
+    for (var row : db.rows("""
+        SELECT JSON_EXTRACT(payload,'$.orderSnapshot','$.history[*].orderSnapshot') AS snapshots
+          FROM feishu_order_approvals WHERE LOCATE('/api/assets/',payload)>0
+        UNION ALL SELECT JSON_ARRAY(JSON_EXTRACT(payload,'$.oldOrder'))
+          FROM order_revisions WHERE LOCATE('/api/assets/',payload)>0
+        """)) {
+      for (var order : db.parse(Objects.toString(row.get("snapshots"), null)))
+        collectUrls(order, visible.contains(order.path("id").asText()) && TaxOrderAccess.visible(order, actor) ? shared : hidden);
+    }
+    // Proposed images are not on the live order until approval. Keep both sides of each
+    // request subject to the order's current shop grants, including after rejection.
+    for (var row : db.rows("""
+        SELECT order_id, JSON_EXTRACT(payload,'$.previousAttachments','$.attachments') AS images
+          FROM feishu_order_notes_approvals WHERE LOCATE('/api/assets/',payload)>0
+        """)) {
+      var urls = visible.contains(row.get("order_id")) ? shared : hidden;
+      for (var images : db.parse(Objects.toString(row.get("images"), null)))
+        for (var image : images) urls.add(image.path("url").asText());
+    }
+    var access = new ReceiptVisibility(db, actor, visible);
+    for (var row : db.rows("""
+        SELECT payload FROM receipts WHERE LOCATE('/api/assets/',payload)>0
+        UNION ALL SELECT payload FROM legacy_history_receipts WHERE LOCATE('/api/assets/',payload)>0
+        UNION ALL SELECT payload FROM feishu_receipt_approvals WHERE LOCATE('/api/assets/',payload)>0
+        """)) {
+      var record = db.parse(row.get("payload").toString());
+      if (record.has("allocations")) {
+        collectUrls(record, TaxOrderAccess.visibleBatch(record, visible) ? shared : hidden);
+      } else {
+        for (var image : record.path("attachments")) {
+          String url = image.path("url").asText();
+          boolean allowed = visible.contains(record.path("order").asText()) && access.voucherVisible(record, url);
+          (allowed ? shared : hidden).add(url);
+        }
+      }
+    }
+    for (var url : requested)
+      if (hidden.contains(url) && !shared.contains(url)) throw new ApiException(404, "图片不存在");
+  }
+
+  private static void collectUrls(JsonNode document, Set<String> urls) {
+    for (var image : document.path("attachments")) urls.add(image.path("url").asText());
   }
 
   // Image content is deduplicated. Keep shared products, ordinary orders and newly uploaded files usable.

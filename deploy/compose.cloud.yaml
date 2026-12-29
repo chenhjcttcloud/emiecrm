@@ -7,6 +7,11 @@ services:
       - "127.0.0.1:8088:5174"
     env_file: .env.crm
     environment:
+      JAVA_TOOL_OPTIONS: >-
+        -Xms64m -Xmx2048m -XX:+UseG1GC
+        -XX:G1PeriodicGCInterval=30000 -XX:G1PeriodicGCSystemLoadThreshold=2.0
+        -XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40
+        -XX:MaxMetaspaceSize=192m -XX:+ExitOnOutOfMemoryError -Duser.timezone=UTC
       CRM_JST_CREDIT_ACCOUNTING_MODE: ${CRM_JST_CREDIT_ACCOUNTING_MODE:-UNCONFIGURED}
       CRM_DB_HOST: mysql
       CRM_DB_NAME: emiecrm_prod

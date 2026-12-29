@@ -39,6 +39,8 @@ public class SalesTargetScopeService {
     }
   }
 
+  record DepartmentRoster(String id, String name, List<String> owners) {}
+
   static final class Snapshot {
     private final Configuration config;
     private final Map<String, Department> owners;
@@ -64,6 +66,20 @@ public class SalesTargetScopeService {
     }
     List<Map<String, String>> selectableDepartments() {
       return departments.stream().filter(d -> !selected() || selected.contains(d.get("id"))).toList();
+    }
+
+    // The authenticated account supplies the active department. Only unique display
+    // names can be associated with a target, which is keyed by month and owner.
+    Optional<DepartmentRoster> rosterFor(Actor actor) {
+      return rosterFor(actor.departmentId());
+    }
+
+    Optional<DepartmentRoster> rosterFor(String id) {
+      if (id == null || id.isBlank() || (selected() && !selected.contains(id))) return Optional.empty();
+      return departments.stream().filter(d -> id.equals(d.get("id"))).findFirst()
+          .map(d -> new DepartmentRoster(id, d.get("name"), owners.entrySet().stream()
+              .filter(e -> id.equals(e.getValue().id()) && "assigned".equals(e.getValue().status()))
+              .map(Map.Entry::getKey).sorted().toList()));
     }
   }
 

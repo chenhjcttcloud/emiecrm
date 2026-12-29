@@ -3,6 +3,7 @@ package com.emie.crm.service;
 import com.emie.crm.common.exception.ApiException;
 import com.emie.crm.repository.CrmRepository;
 import com.emie.crm.security.Actor;
+import com.emie.crm.security.ShopScope;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -19,6 +20,7 @@ import static org.mockito.Mockito.*;
 class SalesServiceTest {
   private final ObjectMapper mapper = new ObjectMapper();
   private final Actor reader = new Actor("reader", "销售观察员", Set.of("business.read"));
+  private final Actor targetAdmin = new Actor("admin", "目标管理员", Set.of("business.read", "dashboard.targets.manage"));
   private final Actor manager = new Actor("manager", "目标管理员", Set.of("dashboard.targets.manage"));
   private CrmRepository db;
   private JdbcTemplate jdbc;
@@ -65,7 +67,7 @@ class SalesServiceTest {
     });
     when(jdbc.update(anyString(), any(Object[].class))).thenReturn(1);
     scopes = new SalesTargetScopeService(db);
-    service = new SalesService(db, new DashboardService(db, scopes), scopes);
+    service = new SalesService(db, new DashboardService(db, scopes, new RetailReportService(db, "sandbox")), scopes, new RetailReportService(db, "sandbox"));
   }
 
   private ObjectNode order(String id, String total, String paid) {
@@ -76,6 +78,34 @@ class SalesServiceTest {
   }
   private ObjectNode line(ObjectNode order, String quantity, String price) {
     return order.withArray("items").addObject().put("product", "p1").put("qty", quantity).put("price", price);
+  }
+
+  @Test void enteredFreightIsCollectedButDoesNotIncreaseProductProfitOrPersonnelPerformance() {
+    var original = order("with-freight", "112.35", "112.35").put("freight", new BigDecimal("12.35"));
+    line(original, "2", "30").put("unitCost", "15");
+    line(original, "1", "40").put("unitCost", "20");
+    targetRows.add(target("小王", "200", 1));
+    var products = items();
+    money("100", products.at("/summary/amount"));
+    money("50", products.at("/summary/profit"));
+    money("40", products.at("/rows/1/amount"));
+    assertTrue(products.path("warnings").isEmpty());
+    var owner = ownerRow(targets(), "小王");
+    money("100", owner.path("orderAmount"));
+    money("112.35", owner.path("settledAmount"));
+    money("100", owner.path("remaining"));
+    money("50", owner.path("progress"));
+  }
+
+  @Test void approvedFreightWaiverOverridesEnteredFreightAndPreservesTheOrderDiscount() {
+    var original = order("changed", "115", "0").put("freight", 15);
+    line(original, "1", "100");
+    var shipment = ApprovedCreditExecutionTest.approvedShipment(mapper, original, 90, 0);
+    var effective = shipment.withObject("effectiveOrder").put("freeAmount", 10);
+    shipment.withObject("executionApproval").put("executionHash", ApprovedCreditExecution.executionHash(effective));
+    shipments.add(Map.of("order_id", "changed", "payload", shipment.toString()));
+    money("90", items().at("/summary/amount"));
+    money("90", ownerRow(targets(), "小王").path("orderAmount"));
   }
 
   @Test void approvedCreditFreightRemainsReceivableButIsNotAllocatedToProductRevenue() {
@@ -213,13 +243,175 @@ class SalesServiceTest {
   private JsonNode items(int page, int pageSize, String q, String month, String owner, String customer) {
     return mapper.valueToTree(service.items(page, pageSize, q, month, owner, customer, reader));
   }
-  private JsonNode targets() { return mapper.valueToTree(service.targets("2026-11", reader)); }
+  private JsonNode targets() { return mapper.valueToTree(service.targets("2026-11", targetAdmin)); }
   private JsonNode receiptList(int page, int pageSize, String q, String month, String owner, String customer, String method) {
     return mapper.valueToTree(service.receipts(page, pageSize, q, month, owner, customer, method, reader));
   }
 
+  @Test void settlementQuantitiesAreReadOnlyAndNeverAllocatedTheOrderTotal() {
+    var finance = new Actor("f", "财务", Set.of("order.read", "order.items.read", "payment.read"));
+    var original = order("settle", "500", "50").put("source", "jushuitan-settlement");
+    original.putObject("settlement").put("environment", "sandbox").putArray("shopIds").add("1");
+    String metadata = """
+        {"shippedOn":"2026-11-01","warehouseId":"private","items":[
+          {"name":"商品一","sku":"SKU001","quantity":2},{"sku":"SKU002","quantity":"3.5"}]}
+        """;
+    links.add(Map.of("order_id","settle","shop_id","1","so_id","SO22","sale_metadata",metadata));
+    receipt("rec", "settle", "50", "转账", "2026-11-02");
+    JsonNode result = mapper.valueToTree(service.items(1,20,"SO22","","","",finance));
+    assertEquals(2, result.path("total").asInt());
+    assertEquals("5.5", result.at("/summary/quantity").asText());
+    assertTrue(result.at("/summary/amount").isNull());
+    assertEquals(2, result.at("/summary/unpricedCount").asInt());
+    assertTrue(result.at("/rows/0/price").isNull());
+    assertTrue(result.at("/rows/1/amount").isNull());
+    assertEquals("SKU002", result.at("/rows/1/product").asText());
+    line(order("other","30","0"),"1","30").put("unitCost",4);
+    JsonNode combined = mapper.valueToTree(service.items(1,20,"","","","",finance));
+    money("30",combined.at("/summary/amount"));
+    assertFalse(combined.toString().contains("unitCost"));
+    assertFalse(combined.path("summary").has("profit"));
+    JsonNode cash = mapper.valueToTree(service.exportReceipts("","","","","",finance));
+    assertEquals("settlement", cash.at("/rows/0/itemsSource").asText());
+    assertEquals("商品一", cash.at("/rows/0/items/0/name").asText());
+    assertFalse(cash.toString().contains("private"));
+    assertTrue(original.path("items").isEmpty());
+    assertFalse(receipts.get(0).has("items"));
+    var restricted = new Actor("s","财务",finance.permissions(),false,new ShopScope("sandbox",Set.of("1")));
+    links.add(Map.of("order_id","settle","shop_id","2","so_id","SO23","sale_metadata",metadata));
+    assertTrue(SettlementItems.load(db,"sandbox",restricted,List.of(original)).isEmpty());
+    assertTrue(SettlementItems.load(db,"production",finance,List.of(original)).isEmpty());
+  }
+
+  @Test void exportItemsRespectsReportFiltersAndKeepsUnpricedLinesBlank() throws Exception {
+    var finance = new Actor("finance","财务",Set.of("order.read","order.items.read","payment.read"));
+    order("settlement","120","40").put("source","jushuitan-settlement")
+        .putObject("settlement").put("periodStart","2026-11-01").put("periodEnd","2026-11-30");
+    links.add(Map.of("order_id","settlement","shop_id","1","so_id","SO-001",
+        "sale_metadata","{\"items\":[{\"name\":\"补录\",\"sku\":\"0001\",\"quantity\":2}]}"));
+    line(order("other","100","0"),"1","100").put("unitCost","30");
+    try (var book = org.apache.poi.ss.usermodel.WorkbookFactory.create(new java.io.ByteArrayInputStream(
+        service.exportItems("SO-001","2026-11","小王","c1",true,finance)))) {
+      var lines=book.getSheet("订单明细");
+      assertEquals(1,lines.getLastRowNum());
+      assertEquals(23,lines.getRow(0).getLastCellNum());
+      var row=lines.getRow(1);
+      assertEquals("0001",row.getCell(7).getStringCellValue());
+      assertEquals(2,row.getCell(12).getNumericCellValue());
+      assertNull(row.getCell(13)); assertNull(row.getCell(14));
+      assertEquals("SO-001",row.getCell(15).getStringCellValue());
+      assertEquals(120,row.getCell(19).getNumericCellValue());
+      assertEquals(40,row.getCell(20).getNumericCellValue());
+      assertEquals(80,row.getCell(21).getNumericCellValue());
+    }
+    var itemsOnly = new Actor("p","产品",Set.of("order.items.read"));
+    try (var book = org.apache.poi.ss.usermodel.WorkbookFactory.create(new java.io.ByteArrayInputStream(
+        service.exportItems("other","","","",true,itemsOnly)))) {
+      assertEquals(1,book.getNumberOfSheets());
+      assertEquals(17,book.getSheetAt(0).getRow(0).getLastCellNum());
+      assertEquals(1,book.getSheetAt(0).getLastRowNum());
+    }
+    assertThrows(ApiException.class,()->service.exportItems("","","","",false,new Actor("f","只读",Set.of("order.read"))));
+  }
+
+  @Test void orderAndReportReadPermissionsAreIndependent() {
+    var orders = new Actor("o","只读",Set.of("order.read"));
+    var cash = new Actor("c","只读",Set.of("payment.read"));
+    var lines = new Actor("i","只读",Set.of("order.items.read"));
+    assertThrows(ApiException.class, ()->service.items(1,20,"","","","",orders));
+    assertThrows(ApiException.class, ()->service.items(1,20,"","","","",cash));
+    assertThrows(ApiException.class, ()->service.receipts(1,20,"","","","","",orders));
+    assertThrows(ApiException.class, ()->service.exportReceipts("","","","","",lines));
+    assertDoesNotThrow(()->service.items(1,20,"","","","",lines));
+    assertDoesNotThrow(()->service.receipts(1,20,"","","","","",cash));
+  }
+
+  @Test void shopRestrictionsCoverDetailsWhilePersonnelTargetsUseCompanyActuals() {
+    var scoped = new Actor("sale", "销售", Set.of("business.read"), false, new ShopScope("production", Set.of("1")), "d1");
+    departments.add(Map.of("id", "d1", "name", "一部"));
+    userDepartments.add(accountDepartment("小王", "d1", "一部"));
+    state.withArray("customers").addObject().put("id", "hidden-customer").put("name", "隐藏客户");
+    var visible = order("visible", "100", "20");
+    visible.putObject("approvalDraft").put("shopId", "1");
+    line(visible, "2", "50");
+    var hidden = order("hidden", "200", "100").put("owner", "隐藏签单人")
+        .put("customerId", "hidden-customer").put("customer", "隐藏客户");
+    hidden.putObject("approvalDraft").put("shopId", "2");
+    line(hidden, "1", "200");
+    receipt("linked", "visible", "20", "转账", "2026-11-02");
+    receipt("hidden-cash", "hidden", "100", "隐藏付款方式", "2026-11-02");
+    receipt("orphan", "missing", "99", "隐藏付款方式", "2026-11-02");
+    targetRows.add(target("小王", "1000", 1));
+    targetRows.add(target("隐藏签单人", "5000", 1));
+    users.add(Map.of("owner", "隐藏签单人"));
+    JsonNode lines = mapper.valueToTree(service.items(1, 20, "", "", "", "", scoped));
+    JsonNode cash = mapper.valueToTree(service.receipts(1, 20, "", "", "", "", "", scoped));
+    JsonNode exported = mapper.valueToTree(service.exportReceipts("", "", "", "", "", scoped));
+    for (var result : List.of(lines, cash, exported)) {
+      assertEquals(1, result.path("total").asInt());
+      assertEquals("visible", result.at("/rows/0/orderId").asText());
+      assertEquals(1, result.at("/options/customers").size());
+      assertFalse(result.toString().contains("隐藏"));
+    }
+    money("100", lines.at("/summary/amount"));
+    money("20", cash.at("/summary/amount"));
+    assertEquals(cash.path("rows"), exported.path("rows"));
+    assertEquals(0, service.exportReceipts("hidden", "", "", "", "", scoped).get("total"));
+    JsonNode targets = mapper.valueToTree(service.targets("2026-11", scoped));
+    assertEquals(1, targets.path("rows").size());
+    money("100", targets.at("/rows/0/orderAmount"));
+    money("20", targets.at("/rows/0/settledAmount"));
+    assertFalse(targets.toString().contains("隐藏"));
+    var manager = new Actor("manager", "主管", Set.of("business.read", "dashboard.targets.manage"), false,
+        new ShopScope("production", Set.of("1")));
+    JsonNode managed = mapper.valueToTree(service.targets("2026-11", manager));
+    money("5000", ownerRow(managed, "隐藏签单人").path("amount"));
+    money("200", ownerRow(managed, "隐藏签单人").path("orderAmount"));
+    money("100", ownerRow(managed, "隐藏签单人").path("settledAmount"));
+    var noShops = new Actor("other", "销售", Set.of("business.read"), false, new ShopScope("production", Set.of()));
+    assertEquals(0, service.exportReceipts("", "", "", "", "", noShops).get("total"));
+    assertEquals(3, service.exportReceipts("", "", "", "", "", reader).get("total"));
+  }
+
+  @Test void teamTargetsUseTheRosterEvenWhenAnOutsideSignerSharesTheShopAndATeammateHasNoVisibleOrder() {
+    var member = new Actor("login", "销售", Set.of("business.read"), false, new ShopScope("production", Set.of("1")), "d1");
+    departments.add(Map.of("id", "d1", "name", "销售一部"));
+    departments.add(Map.of("id", "d2", "name", "销售二部"));
+    for (String name : List.of("小王", "小李", "未出单", "重名")) userDepartments.add(accountDepartment(name, "d1", "销售一部"));
+    for (String name : List.of("外部门", "重名")) userDepartments.add(accountDepartment(name, "d2", "销售二部"));
+    selectedScope(List.of("d1", "d2"));
+    order("shared", "300", "60").put("owner", "外部门").putObject("approvalDraft").put("shopId", "1");
+    order("mine", "200", "10").putObject("approvalDraft").put("shopId", "1");
+    order("theirs", "900", "50").put("owner", "小李").putObject("approvalDraft").put("shopId", "2");
+    targetRows.add(target("小王", "1000", 1));
+    targetRows.add(target("小李", "500", 1));
+    targetRows.add(target("外部门", "8000", 1));
+    targetRows.add(target("重名", "7000", 1));
+    JsonNode result = mapper.valueToTree(service.targets("2026-11", member));
+    assertTrue(result.path("departmentOnly").asBoolean());
+    assertEquals(List.of("小李", "小王", "未出单"), result.path("rows").findValuesAsText("owner"));
+    assertEquals(3, result.at("/options/owners").size());
+    assertFalse(result.toString().matches(".*(外部门|重名|销售二部|d2|updatedBy|revision).*"));
+    money("200", ownerRow(result, "小王").path("orderAmount"));
+    money("500", ownerRow(result, "小李").path("amount"));
+    money("900", ownerRow(result, "小李").path("orderAmount"));
+    money("50", ownerRow(result, "小李").path("settledAmount"));
+    assertTrue(ownerRow(result, "未出单").path("amount").isNull());
+    selectedScope(List.of("d2"));
+    clearInvocations(db);
+    for (var actor : List.of(reader, member)) {
+      JsonNode empty = mapper.valueToTree(service.targets("2026-11", actor));
+      assertTrue(empty.path("rows").isEmpty());
+      assertTrue(empty.at("/options/departments").isEmpty());
+      assertTrue(empty.at("/options/owners").isEmpty());
+      assertTrue(empty.at("/scope/departmentIds").isEmpty());
+    }
+    verify(db, never()).state(false);
+    verify(db, never()).rows(contains("FROM sales_targets "), any(Object[].class));
+  }
+
   @Test void onlyOverseasAccountsSeeTaxProductRowsTotalsAndOrderDerivedOwnerChoices() {
-    var overseas = new Actor("overseas", "销售观察员", Set.of("business.read"), true);
+    var overseas = new Actor("overseas", "目标管理员", targetAdmin.permissions(), true);
     line(order("t1", "600", "0").put("taxDeclaration", true).put("owner", "退税签单人"), "3", "200");
     line(order("o1", "40", "0"), "1", "40");
     JsonNode all = mapper.valueToTree(service.items(1, 20, "", "2026-11", "", "", overseas));
@@ -528,9 +720,25 @@ class SalesServiceTest {
     assertTrue(byOwner.get("没有订单的用户").path("amount").isNull());
     assertTrue(byOwner.get("没有订单的用户").path("remaining").isNull());
     assertTrue(byOwner.get("没有订单的用户").path("progress").isNull());
-    var names = new ArrayList<>(byOwner.keySet()); Collections.sort(names);
-    var actual = new ArrayList<String>(); report.path("rows").forEach(row -> actual.add(row.path("owner").asText()));
-    assertEquals(names, actual);
+    assertEquals(List.of("小王", "小李", "没有订单的用户"), report.path("rows").findValuesAsText("owner"));
+  }
+
+  @Test void personnelRankByExactCompletionThenNameWithZeroGoalsAheadOfUnset() {
+    order("unset", "9000", "0").put("owner", "A");
+    targetRows.add(target("B", "0", 1));
+    targetRows.add(target("C", "100", 1));
+    targetRows.add(target("D", "2000", 1));
+    targetRows.add(target("E", "1000", 1));
+    targetRows.add(target("F", "1000", 1));
+    order("half", "1000", "0").put("owner", "D");
+    order("half-again", "500", "0").put("owner", "E");
+    order("just-ahead", "500.01", "0").put("owner", "F");
+
+    var report = targets();
+    // F's 50.001% displays the same as D and E's 50%, but ranks higher.
+    for (String owner : List.of("D", "E", "F")) money("50", ownerRow(report, owner).path("progress"));
+    assertEquals(List.of("F", "D", "E", "C", "B", "A"), report.path("rows").findValuesAsText("owner"));
+    assertEquals(mapper.valueToTree(List.of("A", "B", "C", "D", "E", "F")), report.at("/options/owners"));
   }
 
   @Test void personnelTargetsReadOneDocumentPerRequestAndDoNotCacheOrMutateIt() {
@@ -554,7 +762,7 @@ class SalesServiceTest {
     assertFalse(second.toString().contains("仅退税订单负责人"));
 
     clearInvocations(db);
-    var overseas = new Actor("overseas", "销售观察员", Set.of("business.read"), true);
+    var overseas = new Actor("overseas", "目标管理员", targetAdmin.permissions(), true);
     assertTrue(service.targets("2026-11", overseas).toString().contains("仅退税订单负责人"));
     verify(db, times(1)).state(false);
   }
@@ -739,6 +947,7 @@ class SalesServiceTest {
 
   @Test void salesWithoutASignerStayInCompanyTotalsButNeverCreateAnEmptyPersonnelTargetRow() {
     order("known-owner", "20", "10");
+    targetRows.add(target("小王", "100", 1));
     order("missing-owner", "10", "5").put("owner", "");
     order("blank-owner", "30", "10").put("owner", "   ");
     var report = targets();
@@ -747,9 +956,10 @@ class SalesServiceTest {
     money("20", report.path("rows").get(0).path("orderAmount"));
     for (var owner : report.path("options").path("owners")) assertFalse(owner.asText().isBlank());
     assertFalse(report.path("warnings").isEmpty());
-    var company = mapper.valueToTree(new DashboardService(db, scopes).sales("2026-11", "", "",
+    var company = mapper.valueToTree(new DashboardService(db, scopes, new RetailReportService(db, "sandbox")).sales("2026-11", "", "",
         new Actor("dashboard", "经营看板", Set.of("dashboard.read"))));
     money("60", company.path("summary").path("orderAmount"));
+    money("20", company.at("/target/achievedAmount"));
   }
 
   private Map<String, Object> accountDepartment(String owner, String id, String name) {
@@ -763,7 +973,7 @@ class SalesServiceTest {
     throw new AssertionError("Missing owner " + owner);
   }
 
-  @Test void personnelTargetsExposeOnlyTheUniquelyMatchedCurrentDepartmentToBusinessReaders() {
+  @Test void personnelTargetsExposeOnlyTheUniquelyMatchedCurrentDepartmentToTargetManagers() {
     order("assigned", "21", "6"); targetRows.add(target("小王", "100", 4));
     users.add(Map.of("owner", "小王"));
     var account = accountDepartment("小王", "d1", "销售一部");

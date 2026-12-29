@@ -98,6 +98,28 @@ class OrderEditorDatabaseTest {
       current.put("revision", current.path("revision").asLong() + 1); db.state(current); });
   }
 
+  @Test void firstSaveFixesTheCreatorEvenWhenSomeoneElseEditsTheDraft() throws Exception {
+    String id = number("creator-number-00001");
+    var draft = input(id, "creator-first-save-01", "销售订单");
+    draft.withObject("order").put("owner", "销售甲");
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('sales','建单乙')");
+    assertTrue(OrderSubmitter.load(db, List.of(id)).isEmpty());
+    editor.draft(id, draft, writer);
+    var colleague = new Actor("colleague", "销售", writer.permissions());
+    var update = input(id, "creator-next-save-01", "销售订单");
+    update.withObject("order").put("note", "另一人维护").put("submitterName", "代交丙");
+    assertThrows(ApiException.class, () -> editor.draft(id, update, colleague));
+    update.withObject("order").remove("submitterName");
+    editor.draft(id, update, colleague);
+    var ctx = editor.context(id, colleague);
+    assertEquals("建单乙", ctx.path("submitterName").asText());
+    assertFalse(ctx.path("order").has("submitterName"));
+    assertEquals("销售甲", persisted(id).path("owner").asText());
+    var list = new OrderListService(db, business, mock(JushuitanService.class));
+    var page = list.list(1, 15, new OrderListService.Filters(id, "销售订单", "", "", "", "", "", "desc"), colleague);
+    assertEquals("建单乙", page.at("/rows/0/submitterName").asText());
+  }
+
   @Test void schemaRepeatPreservesTheLedgerAndBusinessDocument() throws Exception {
     String id = number("editor-number-schema-01"); var body = input(id, "editor-schema-draft-01", "销售订单"); editor.draft(id, body, writer);
     String before = db.encode(state()); new ResourceDatabasePopulator(new ClassPathResource("schema.sql")).execute(source);
@@ -112,6 +134,25 @@ class OrderEditorDatabaseTest {
     assertFalse(context.has("orders")); assertFalse(context.path("customers").get(0).has("balance"));
     assertFalse(context.path("products").get(0).has("syncedAt")); assertTrue(context.path("referenceEtags").path("products").has("p1"));
     assertEquals("old", context.path("order").path("id").asText());
+  }
+
+  @Test void unchangedReferenceCatalogCanBeOmittedButAnUpdatedOrderAndProductAreReadFresh() throws Exception {
+    modify(s -> s.withArray("orders").add(FeishuApprovalFixturesOrder().put("id","old").put("status","草稿")));
+    var initial = editor.context("old",writer);
+    String etag = initial.path("referencesEtag").asText();
+    assertFalse(etag.isBlank());
+    modify(s -> ((ObjectNode)s.path("orders").get(0)).put("note","latest note"));
+    var compact = editor.context("old",etag,writer);
+    assertTrue(compact.path("referencesUnchanged").asBoolean());
+    assertEquals(etag,compact.path("referencesEtag").asText());
+    for(String key:List.of("customers","products","referenceEtags"))assertFalse(compact.has(key));
+    assertEquals("latest note",compact.at("/order/note").asText());
+    assertNotEquals(initial.path("orderEtag"),compact.path("orderEtag"));
+    modify(s -> ((ObjectNode)s.path("products").get(0)).put("price","18.25"));
+    var updated = editor.context("old",etag,writer);
+    assertFalse(updated.path("referencesUnchanged").asBoolean());
+    assertNotEquals(etag,updated.path("referencesEtag").asText());
+    assertNotEquals(initial.at("/referenceEtags/products/p1"),updated.at("/referenceEtags/products/p1"));
   }
 
   private ObjectNode FeishuApprovalFixturesOrder() { try { return FeishuApprovalFixtures.order(); } catch (Exception impossible) { throw new AssertionError(impossible); } }
@@ -164,6 +205,70 @@ class OrderEditorDatabaseTest {
     assertEquals(1, count("order_editor_requests")); assertEquals(1, state().path("orders").size()); assertEquals(2, state().path("revision").asInt());
     assertEquals(409, assertThrows(ApiException.class, () -> editor.submit(id, body, writer)).status());
     verify(client, never()).definition(anyString());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"SEPARATE", "PRODUCT", "ALLOCATED"})
+  void shippingSurvivesDraftReloadApprovalAndThePersistedErpRequest(String mode) throws Exception {
+    modify(state -> state.withArray("products").addObject().put("id", "freight-product").put("name", "运费链接-")
+        .put("source", "jushuitan").put("enabled", true).put("jstSku", FreightMode.SKU).put("jstEnvironment", "sandbox"));
+    var directory = mock(JushuitanService.class);
+    when(directory.warehouses()).thenReturn(mapper.readTree("[{\"id\":5,\"name\":\"测试仓\"}]"));
+    var approvals = new FeishuSalesApprovalService(db, client, mapper, manager, business, executor, directory);
+    var editorWithWarehouse = new OrderEditorService(db, business, approvals, directory, manager);
+    String id = number("editor-number-freight01");
+    var draft = input(id, "editor-freight-draft01", "销售订单");
+    draft.withObject("order").put("freight", 3.25).put("total", 27.25).put("freightMode", mode);
+    editorWithWarehouse.draft(id, draft, writer);
+    var body = input(id, "editor-freight-submit01", "销售订单");
+    assertEquals(new BigDecimal("3.25"), body.at("/order/freight").decimalValue());
+    assertEquals(mode, body.at("/order/freightMode").asText());
+    var shipping = body.withObject("order").putObject("approvalDraft").put("creditFulfillment", true)
+        .put("shopId", "15").put("shopName", "测试店铺").put("warehouseId", "5").put("warehouseName", "测试仓")
+        .put("recipientName", "测试收件人").put("recipientPhone", "00000000000").put("recipientAddress", "广东省深圳市龙岗区测试路10号");
+    body.set("approval", shipping.deepCopy());
+    editorWithWarehouse.submit(id, body, writer);
+    editorWithWarehouse.submit(id, body, writer);
+    assertEquals(1, count("feishu_order_approvals")); assertEquals(1, count("jst_credit_pushes"));
+    var approval = db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_approvals", String.class));
+    var task = db.parse(jdbc.queryForObject("SELECT payload FROM jst_credit_pushes", String.class));
+    assertEquals("QUEUED", task.path("status").asText(), task.path("message").asText());
+    assertEquals(new BigDecimal("3.25"), approval.at("/orderSnapshot/freight").decimalValue());
+    assertEquals(mode, approval.at("/orderSnapshot/freightMode").asText());
+    assertEquals(mode, task.at("/orderSnapshot/freightMode").asText());
+    assertTrue(approval.path("form").toString().contains("运费：3.25"));
+    var payload = JushuitanOrderMapper.buildSubmittedCredit(mapper, task.path("orderSnapshot"), task.path("products"),
+        task.path("input"), task.path("soId").asText(), true);
+    assertEquals("SEPARATE".equals(mode) ? 3.25 : 0, payload.path("freight").asDouble());
+    assertEquals(new BigDecimal("27.25"), payload.path("pay_amount").decimalValue());
+    assertEquals("ALLOCATED".equals(mode) ? 27.25 : 24, payload.at("/items/0/amount").asDouble());
+    if ("PRODUCT".equals(mode)) {
+      assertEquals(FreightMode.SKU, payload.at("/items/1/sku_id").asText());
+      assertEquals(3.25, payload.at("/items/1/amount").asDouble());
+    }
+    assertEquals(0, persisted(id).path("paid").asInt()); assertEquals(0, count("receipts"));
+    var changedMode = body.deepCopy(); changedMode.withObject("order").put("freightMode", "PRODUCT".equals(mode) ? "ALLOCATED" : "PRODUCT");
+    assertEquals(409, assertThrows(ApiException.class, () -> editorWithWarehouse.submit(id, changedMode, writer)).status());
+    var changed = body.deepCopy(); changed.withObject("order").put("freight", 0).put("total", 24);
+    assertEquals(409, assertThrows(ApiException.class, () -> editorWithWarehouse.submit(id, changed, writer)).status());
+  }
+
+  @Test void shippingCanBeClearedOrRemovedWhenTheDraftChangesType() throws Exception {
+    String id = number("editor-number-freight02");
+    var draft = input(id, "editor-freight-draft02", "销售订单");
+    draft.withObject("order").put("freight", 8).put("total", 32);
+    editor.draft(id, draft, writer);
+    var clear = input(id, "editor-freight-clear02", "销售订单");
+    clear.withObject("order").put("freight", 0).put("total", 24);
+    editor.draft(id, clear, writer);
+    assertEquals(0, persisted(id).path("freight").asInt(-1));
+    var again = input(id, "editor-freight-again02", "销售订单");
+    again.withObject("order").put("freight", 7).put("total", 31);
+    editor.draft(id, again, writer);
+    var other = input(id, "editor-freight-other02", "海外提货单");
+    other.withObject("order").put("total", 24).remove("freight");
+    editor.draft(id, other, writer);
+    assertFalse(persisted(id).has("freight"));
   }
 
   @Test void submissionDispatchRunsAfterTheTrueOutermostLedgerAndIntentCommit() throws Exception {
@@ -231,11 +336,17 @@ class OrderEditorDatabaseTest {
     String id = number("editor-tax-direct-number");
     var body = input(id, "editor-tax-direct-submit", "销售订单");
     body.withObject("order").put("customer", "客户端旧名称").put("taxDeclaration", true);
-    body.putObject("approval");
+    body.withObject("order").putObject("approvalDraft").put("warehouseId", "15136229").put("warehouseName", "旧仓库");
+    body.putObject("approval").put("warehouseId", "5");
     var expected = state().path("customers").get(0).path("name").asText();
     editor.submit(id, body, overseas);
     assertEquals(expected, persisted(id).path("customer").asText());
     assertEquals(expected, jdbc.queryForObject("SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.orderSnapshot.customer')) FROM feishu_order_approvals WHERE order_id=?", String.class, id));
+    assertEquals("16181624", persisted(id).at("/approvalDraft/warehouseId").asText());
+    assertEquals("亿觅国际贸易有限公司", persisted(id).at("/approvalDraft/warehouseName").asText());
+    assertEquals("16181624", editor.submit(id, body, overseas).at("/order/approvalDraft/warehouseId").asText());
+    assertEquals(1, count("feishu_order_approvals"));
+    assertEquals(0, count("jst_credit_pushes"));
   }
 
   @Test void switchingAPrepaymentDraftToSalesDropsOnlyObsoletePaymentDetails() throws Exception {
@@ -357,7 +468,9 @@ class OrderEditorDatabaseTest {
     modify(s -> ((ObjectNode) s.path("orders").get(0)).put("status", "已批准").put("source", "authoritative-source"));
     var context = editor.context(id, writer); var notes = mapper.createObjectNode().put("requestId", "editor-approved-notes");
     notes.putObject("order").put("id", id).put("note", "备注更新"); notes.set("baseOrderEtag", context.path("orderEtag"));
-    var refs = notes.putObject("references"); refs.putNull("customer"); refs.putArray("products"); editor.draft(id, notes, writer);
+    var refs = notes.putObject("references"); refs.putNull("customer"); refs.putArray("products");
+    assertTrue(assertThrows(ApiException.class, () -> editor.draft(id, notes, writer)).getMessage().contains("飞书变更审批"));
+    assertNotEquals("备注更新", persisted(id).path("note").asText());
     assertEquals("已批准", persisted(id).path("status").asText()); assertEquals("authoritative-source", persisted(id).path("source").asText());
   }
 

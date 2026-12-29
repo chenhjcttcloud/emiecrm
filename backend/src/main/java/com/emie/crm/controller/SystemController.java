@@ -39,8 +39,9 @@ public class SystemController {
 
   @GetMapping("/meta")
   public Object meta(HttpServletRequest req) {
-    actor(req);
+    var current = actor(req);
     return Map.of(
+        "canManageOrderScope", "管理员".equals(current.role()),
         "permissions",
         SystemService.PERMISSIONS.entrySet().stream()
             .map(e -> Map.of("key", e.getKey(), "label", e.getValue()))
@@ -53,6 +54,12 @@ public class SystemController {
   public Object users(HttpServletRequest req) {
     actor(req);
     return service.users();
+  }
+
+  @GetMapping("/member-names")
+  public Object memberNames(HttpServletRequest req) {
+    auth.actor(req).require("business.read");
+    return service.memberNames();
   }
 
   @PostMapping("/users")

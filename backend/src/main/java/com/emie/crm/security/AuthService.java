@@ -13,22 +13,32 @@ import java.util.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.web.servlet.HandlerMapping;
+import org.springframework.web.util.UriUtils;
 
 @Service
 public class AuthService {
   public static final long SESSION_MAX_AGE_SECONDS = 30L * 86400;
   private static final SecureRandom RANDOM = new SecureRandom();
   private static final String USER = "SELECT u.name,u.role,u.salt,u.password,COALESCE(p.status,'启用') AS status,"
-      + " d.name AS active_department FROM users u LEFT JOIN user_profiles p ON p.name=u.name"
+      + " d.name AS active_department,d.id AS active_department_id FROM users u LEFT JOIN user_profiles p ON p.name=u.name"
       + " LEFT JOIN departments d ON d.id=p.department_id AND d.status='启用' WHERE u.name=?";
   private final CrmRepository db;
   private final PasswordCodec passwords;
   private final boolean loginRequired;
+  private final boolean feishuEnabled;
   private final Clock clock;
-  private record Session(String name, String role, long expiresAt, boolean canDeclareOverseasTax) {
+  private static final String VIEW_HEADER = "X-CRM-View-As";
+  // These queries take a request body. Match only the handler selected by Spring.
+  private static final Set<String> VIEW_QUERIES = Set.of("/api/jst/inventory",
+      "/api/jst/settlements/candidates", "/api/jst/settlements/preview",
+      "/api/customers/import/parse", "/api/customers/import/preview");
+  private String viewAppId = "", viewOpenId = "";
+  @Autowired private com.emie.crm.service.OrderScopeService scopes;
+  private record Session(String name, String role, long expiresAt, boolean canDeclareOverseasTax, String department) {
     Session(Map<String, Object> user, long expiresAt) {
       this(user.get("name").toString(), user.get("role").toString(), expiresAt,
-          "海外事业部".equals(user.get("active_department")));
+          "海外事业部".equals(user.get("active_department")), Objects.toString(user.get("active_department_id"), ""));
     }
   }
 
@@ -42,8 +52,17 @@ public class AuthService {
   AuthService(CrmRepository db, PasswordCodec passwords, String mode, String feishuEnabled, Clock clock) {
     this.db = db;
     this.passwords = passwords;
-    this.loginRequired = "1".equals(mode) || "1".equals(feishuEnabled);
+    this.feishuEnabled = "1".equals(feishuEnabled);
+    this.loginRequired = "1".equals(mode) || this.feishuEnabled;
     this.clock = clock;
+  }
+
+  @Autowired
+  void configurePersonView(@Value("${CRM_FEISHU_APP_ID:}") String appId,
+      @Value("${CRM_VIEW_AS_OPEN_ID:}") String openId,
+      @Value("${CRM_PASSWORD_LOGIN_ENABLED:0}") String passwordLogin) {
+    viewAppId = appId;
+    viewOpenId = feishuEnabled && "0".equals(passwordLogin) ? openId : "";
   }
 
   public boolean loginRequired() {
@@ -58,14 +77,70 @@ public class AuthService {
     return result;
   }
 
+  // Always check the original Bearer account. Neither role nor display name grants access.
+  private boolean canSwitchView(String name, String role) {
+    if (viewOpenId.isBlank() || viewAppId.isBlank() || "待授权".equals(role)) return false;
+    var bindings = db.rows("SELECT app_id,open_id,user_name FROM feishu_identities WHERE app_id=? AND open_id=?",
+        viewAppId, viewOpenId);
+    if (bindings.size() != 1) return false;
+    var binding = bindings.getFirst();
+    return viewAppId.equals(binding.get("app_id")) && viewOpenId.equals(binding.get("open_id"))
+        && name.equals(binding.get("user_name"));
+  }
+
+  private void requireViewer(Session session) {
+    if (session == null) throw new ApiException(401, "请先登录");
+    if (!canSwitchView(session.name(), session.role())) throw new ApiException(403, "无权切换人员视角");
+  }
+
+  public List<Map<String, Object>> viewUsers(HttpServletRequest req) {
+    var login = session(bearer(req));
+    requireViewer(login);
+    return db.rows("""
+        SELECT u.name,COALESCE(p.display_name,u.name) AS displayName,u.role,COALESCE(d.name,'') AS department
+        FROM users u LEFT JOIN user_profiles p ON p.name=u.name
+        LEFT JOIN departments d ON d.id=p.department_id AND d.status='启用'
+        WHERE u.name<>? AND COALESCE(p.status,'启用')='启用' AND u.role<>'待授权'
+        ORDER BY displayName,u.name
+        """, login.name());
+  }
+
+  private Session viewTarget(Session login, String encoded) {
+    requireViewer(login);
+    String name;
+    try {
+      name = UriUtils.decode(encoded, StandardCharsets.UTF_8);
+    } catch (IllegalArgumentException invalid) {
+      throw new ApiException(400, "人员视角参数无效");
+    }
+    if (name.isBlank() || name.length() > 191 || name.equals(login.name()))
+      throw new ApiException(403, "请选择其他已授权的人员");
+    var rows = db.rows(USER, name);
+    if (rows.size() != 1 || !active(rows.getFirst()) || !name.equals(rows.getFirst().get("name"))
+        || "待授权".equals(rows.getFirst().get("role")))
+      throw new ApiException(403, "该人员已停用或未授权，请返回本人视角");
+    // Request-local identity only. No target credential is issued or persisted.
+    return new Session(rows.getFirst(), login.expiresAt());
+  }
+
   public Actor actor(HttpServletRequest req) {
     // Business requests remain Bearer-only. A remember-login cookie is never read here.
     var session = session(bearer(req));
+    String target = req.getHeader(VIEW_HEADER);
+    if (target != null) {
+      session = viewTarget(session, target);
+      boolean query = "POST".equals(req.getMethod())
+          && req.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE) instanceof String pattern
+          && VIEW_QUERIES.contains(pattern);
+      if (!"GET".equals(req.getMethod()) && !"HEAD".equals(req.getMethod()) && !query)
+        throw new ApiException(403, "人员视角为只读，请返回本人后操作");
+    }
     if (session == null) {
       if (!loginRequired) return new Actor("本地工作台", "管理员", permissions("管理员"));
       throw new ApiException(401, "请先登录");
     }
-    return new Actor(session.name(), session.role(), permissions(session.role()), session.canDeclareOverseasTax());
+    var scope = scopes == null ? ShopScope.unrestricted() : scopes.resolve(session.name(), session.role(), session.department());
+    return new Actor(session.name(), session.role(), permissions(session.role()), session.canDeclareOverseasTax(), scope, session.department());
   }
 
   public Map<String, Object> login(JsonNode body) {
@@ -82,10 +157,23 @@ public class AuthService {
 
   public Map<String, Object> currentUser(HttpServletRequest req) {
     var actor = actor(req);
+    boolean viewingAs = req.getHeader(VIEW_HEADER) != null;
     var rows = db.rows("SELECT display_name FROM user_profiles WHERE name=?", actor.name());
-    return Map.of("name", actor.name(), "displayName", rows.isEmpty() ? actor.name() : rows.getFirst().get("display_name"),
-        "role", actor.role(), "permissions", actor.permissions(), "pending", "待授权".equals(actor.role()),
-        "canDeclareOverseasTax", actor.canDeclareOverseasTax());
+    return Map.ofEntries(
+        Map.entry("name", actor.name()),
+        Map.entry("canSwitchView", viewingAs || canSwitchView(actor.name(), actor.role())),
+        Map.entry("viewingAs", viewingAs),
+        Map.entry("departmentId", actor.departmentId()),
+        Map.entry("displayName", rows.isEmpty() ? actor.name() : rows.getFirst().get("display_name")),
+        Map.entry("role", actor.role()), Map.entry("permissions", actor.permissions()),
+        Map.entry("pending", "待授权".equals(actor.role())),
+        Map.entry("canDeclareOverseasTax", actor.canDeclareOverseasTax()),
+        Map.entry("canViewOverseasTax", actor.canViewOverseasTax()),
+        Map.entry("shopRestricted", actor.shopRestricted()),
+        Map.entry("orderScopeRevision", actor.scope().revision()),
+        Map.entry("orderAssignmentKey", actor.scope().assignmentKey()),
+        Map.entry("orderShops", actor.scope().choices()),
+        Map.entry("orderScopeEnabled", actor.scope().enabled()));
   }
 
   public Map<String, Object> createSession(String name) {

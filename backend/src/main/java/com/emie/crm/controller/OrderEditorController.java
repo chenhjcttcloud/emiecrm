@@ -15,9 +15,15 @@ public class OrderEditorController {
   public OrderEditorController(AuthService auth, OrderEditorService editor) { this.auth = auth; this.editor = editor; }
 
   @GetMapping("/editor-context")
-  public ResponseEntity<?> context(@RequestParam(required = false) String orderId, HttpServletRequest request) {
-    return response(editor.context(orderId, auth.actor(request)));
+  public ResponseEntity<?> context(@RequestParam(required = false) String orderId,
+      @RequestParam(required = false) String knownReferences, HttpServletRequest request) {
+    return response(editor.context(orderId, knownReferences, auth.actor(request)));
   }
+  @GetMapping("/recent-recipient")
+  public ResponseEntity<?> recentRecipient(@RequestParam String customerId, HttpServletRequest request) {
+    return response(editor.recentRecipient(customerId, auth.actor(request)));
+  }
+
   @PostMapping("/{id}/editor-draft")
   public ResponseEntity<?> draft(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest request) {
     return response(editor.draft(id, body, auth.actor(request)));

@@ -57,3 +57,9 @@ test('legacy receipt CSV leaves new trace columns empty and preserves signed amo
   assert.equal(line[5],'旧退款渠道');assert.equal(line[6],'-20');assert.equal(line[10],'');
   assert.deepEqual(line.slice(15),['','']);
 });
+
+test('补录流水导出标明聚水潭商品来源，不推算成交价',()=>{
+  const csv=receiptLedgerCsv([{orderNumber:'N001',amount:120,itemsSource:'settlement',
+    items:[{name:'音箱',sku:'SKU-8',soId:'SO-2026',qty:'2'}]}]);
+  for(const value of ['聚水潭关联销售单','SO-2026','SKU-8','数量：2','单价：—','小计：—'])assert.ok(csv.includes(value));
+});

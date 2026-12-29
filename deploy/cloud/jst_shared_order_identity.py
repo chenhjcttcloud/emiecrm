@@ -15,12 +15,34 @@ import re
 ORDER_ID_LINE = r"ORDER_ID = re.compile(r'CRM-[0-9a-f]{32}\Z')"
 LEGACY_PATTERN = r"CRM-[0-9a-f]{32}\Z"
 HELPER_NAME = "valid_crm_order_identity"
-HELPER = '''# CRM_EXTERNAL_ORDER_IDENTITY_V1
+HELPER_V1 = '''# CRM_EXTERNAL_ORDER_IDENTITY_V1
 def valid_crm_order_identity(value):
     if not isinstance(value, str):
         return False
     if ORDER_ID.fullmatch(value):
         return True
+    if len(value) > 32 or re.fullmatch(r'N[0-9]{6}[0-9]{4,}', value) is None:
+        return False
+    try:
+        from datetime import date
+        date(2000 + int(value[1:3]), int(value[3:5]), int(value[5:7]))
+        return 0 < int(value[7:]) <= 9223372036854775807
+    except ValueError:
+        return False
+
+
+'''
+HELPER = '''# CRM_EXTERNAL_ORDER_IDENTITY_V2
+def valid_crm_order_identity(value):
+    if not isinstance(value, str):
+        return False
+    if ORDER_ID.fullmatch(value):
+        return True
+    if len(value) > 41:
+        return False
+    value, separator, revision = value.partition('-R')
+    if separator and (not re.fullmatch(r'[1-9][0-9]{0,9}', revision) or int(revision) > 2147483647):
+        return False
     if len(value) > 32 or re.fullmatch(r'N[0-9]{6}[0-9]{4,}', value) is None:
         return False
     try:
@@ -109,7 +131,7 @@ def _shape(text):
         if any(isinstance(node, ast.Name) and node.id == HELPER_NAME
                and isinstance(node.ctx, ast.Store) for node in ast.walk(tree)):
             raise PatchError("Existing identity helper is reassigned")
-    elif HELPER_NAME in text or "CRM_EXTERNAL_ORDER_IDENTITY_V1" in text:
+    elif HELPER_NAME in text or "CRM_EXTERNAL_ORDER_IDENTITY_" in text:
         raise PatchError("Unexpected partial identity patch")
     targets = []
     for name, expression in TARGET_ARGUMENTS.items():
@@ -143,7 +165,11 @@ def _offset(text, line, column):
 
 
 def patch_source(text):
-    """Return the known original with exactly one helper and two call changes."""
+    """Install the validator on the original or upgrade an exact V1 helper in place."""
+    if isinstance(text, str) and "CRM_EXTERNAL_ORDER_IDENTITY_V1" in text:
+        if text.count(HELPER_V1) != 1 or text.count("CRM_EXTERNAL_ORDER_IDENTITY_") != 1:
+            raise PatchError("Existing V1 identity helper is not the supported version")
+        text = text.replace(HELPER_V1, HELPER)
     _, functions, calls, patched = _shape(text)
     if patched:
         return text

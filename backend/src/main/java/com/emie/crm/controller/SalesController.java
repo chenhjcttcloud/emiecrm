@@ -26,6 +26,14 @@ public class SalesController {
     return privateReport(service.items(page, pageSize, q, month, owner, customerId, auth.actor(request)));
   }
 
+  @GetMapping("/items/export.xlsx")
+  public ResponseEntity<byte[]> exportItems(@RequestParam(defaultValue = "") String q,
+      @RequestParam(defaultValue = "") String month, @RequestParam(defaultValue = "") String owner,
+      @RequestParam(defaultValue = "") String customerId, @RequestParam(defaultValue = "false") boolean costs,
+      HttpServletRequest request) {
+    return OrderListController.excel(service.exportItems(q, month, owner, customerId, costs, auth.actor(request)), "sales-items");
+  }
+
   @GetMapping("/receipts")
   public ResponseEntity<?> receipts(@RequestParam(defaultValue = "1") int page,
       @RequestParam(defaultValue = "20") int pageSize, @RequestParam(defaultValue = "") String q,

@@ -40,7 +40,7 @@ public class BusinessController {
       catch (NumberFormatException e) { throw new ApiException("业务数据版本无效"); }
     }
     return ResponseEntity.ok().header("Cache-Control", "private, no-store")
-        .body(TaxOrderAccess.visibleState(service.state(revision), actor));
+        .body(TaxOrderAccess.visibleState(service.state(actor.shopRestricted() ? null : revision), actor));
   }
 
   @PostMapping("/state")

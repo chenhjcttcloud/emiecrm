@@ -26,6 +26,29 @@ public class OrderListController {
         new OrderListService.Filters(q, type, customer, status, owner, updatedFrom, updatedTo, sort), actor));
   }
 
+  @GetMapping("/{id}/detail")
+  public ResponseEntity<?> detail(@PathVariable String id, HttpServletRequest request) {
+    return ResponseEntity.ok().header("Cache-Control", "private, no-store").body(service.detail(id, auth.actor(request)));
+  }
+
+  @GetMapping("/export.xlsx")
+  public ResponseEntity<byte[]> workbook(@RequestParam(defaultValue = "false") boolean details,
+      @RequestParam(defaultValue = "") String q,
+      @RequestParam(defaultValue = "销售订单") String type, @RequestParam(defaultValue = "") String customer,
+      @RequestParam(defaultValue = "") String status, @RequestParam(defaultValue = "") String owner,
+      @RequestParam(defaultValue = "") String updatedFrom, @RequestParam(defaultValue = "") String updatedTo,
+      @RequestParam(defaultValue = "desc") String sort, HttpServletRequest request) {
+    var filters = new OrderListService.Filters(q, type, customer, status, owner, updatedFrom, updatedTo, sort);
+    return excel(service.workbook(filters, details, auth.actor(request)), details ? "order-items" : "orders");
+  }
+
+  static ResponseEntity<byte[]> excel(byte[] content, String filename) {
+    return ResponseEntity.ok().header("Cache-Control", "private, no-store")
+        .header("Content-Disposition", "attachment; filename=" + filename + ".xlsx")
+        .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
+        .body(content);
+  }
+
   @GetMapping("/export")
   public ResponseEntity<String> export(@RequestParam(defaultValue = "") String q,
       @RequestParam(defaultValue = "销售订单") String type, @RequestParam(defaultValue = "") String customer,

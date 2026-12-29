@@ -1,0 +1,8 @@
+.order-excel{display:flex;align-items:center;gap:7px;flex-wrap:wrap;max-width:100%}
+.order-excel .secondary{display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap;font-size:12px;min-height:34px;padding:0 11px;color:#3157c7}
+.order-excel .secondary:disabled{cursor:default;opacity:.55}
+.order-excel-error{flex-basis:100%;max-width:260px;color:#b42318;line-height:1.5;font-size:12px;overflow-wrap:anywhere}
+@media(max-width:700px){
+ .sales-order-toolbar .toolbar-actions .order-excel{flex:1 0 100%;width:100%}
+ .order-excel .secondary{flex:1;min-height:38px}
+}

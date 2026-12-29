@@ -13,6 +13,7 @@ const taxAccounts = {
   'tax-unassigned': {},
 };
 const editableScenarios = ['draft', 'read-only'];
+const approvedScenarios = ['approved','missing-customer','missing-product'];
 const scenarios = [...editableScenarios, 'pending', 'approved', 'erp', 'credit-task', 'missing-customer', 'missing-product', ...Object.keys(taxAccounts)];
 const warehouses = [
   {id: '101', name: '慢响应仓'}, {id: '102', name: '甲仓'},
@@ -32,8 +33,9 @@ function fixture() {
       {id: 'p3', name: '停用商品', source: 'jushuitan', enabled: false, jstSku: 'DISABLED', price: 10},
       {id: 'p4', name: '历史商品', source: 'jushuitan', enabled: true, historicalOnly: true, jstSku: 'OLD', price: 11},
     ],
-    orders: [{id: 'fixture-order', type: '销售订单', status: ['approved','missing-customer','missing-product'].includes(scenario) ? '已批准' : '草稿',
+    orders: [{id: 'fixture-order', type: '销售订单', status: approvedScenarios.includes(scenario) ? '已批准' : '草稿',
       ...(scenario==='missing-customer'?{}:{customerId:'c1'}), customer: '测试客户', owner: '测试员', total: 100, paid: 0,
+      ...(scenario==='read-only'?{freight:15.6,total:115.6}:{}),
       items: [{product:scenario==='missing-product'?'missing-sku':'p1', qty: 1, price: 100}], note: '原备注', attachments: [],
       approvalDraft: {creditFulfillment: true,
         ...(editableScenarios.includes(scenario) ? {recipientName: '测试收件人', recipientPhone: '00000000000',
@@ -44,7 +46,7 @@ function fixture() {
 function approval() {
   if (scenario === 'credit-task') return {orderId: 'fixture-order', status: 'FAILED',
     creditPush: {status: 'FAILED', soId: 'fixture-original'}};
-  return ['pending', 'approved'].includes(scenario) ? {orderId: 'fixture-order',
+  return ['pending', ...approvedScenarios].includes(scenario) ? {orderId: 'fixture-order',
     status: scenario === 'pending' ? 'PENDING' : 'APPROVED', instanceCode: 'fixture-instance'} : null;
 }
 function shipment() {
@@ -63,7 +65,15 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
         res.end(JSON.stringify(data));
       };
       if (req.method !== 'GET') {
-        if (req.method === 'POST' && path === 'orders/fixture-order/editor-draft' && [...editableScenarios,'erp','credit-task','missing-customer','missing-product'].includes(scenario)) {
+        if (req.method === 'POST' && path === 'orders/fixture-order/notes-approval' && approvedScenarios.includes(scenario)) {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const body = JSON.parse(Buffer.concat(chunks).toString());
+          if (body.confirmed!==true || body.reason!=='核实补充信息' || body.note!=='输入验证' || !body.requestId || !body.baseOrderEtag)
+            return respond(400,{error:'备注审批信息不完整'});
+          return respond(200,{id:'synthetic-approval',status:'PENDING',canSubmit:false});
+        }
+        if (req.method === 'POST' && path === 'orders/fixture-order/editor-draft' && [...editableScenarios,'erp','credit-task'].includes(scenario)) {
           const chunks = [];
           for await (const chunk of req) chunks.push(chunk);
           const body = JSON.parse(Buffer.concat(chunks).toString());
@@ -79,9 +89,11 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
       else if (path === 'me') data = {name: 'fixture', displayName: '测试员', role: '管理员', ...taxAccounts[scenario],
         ...(reassigned ? {canDeclareOverseasTax: false} : {}),
         permissions: ['business.read', 'business.write', 'payment.write', 'order.approve']};
-      else if(path==='orders/editor-context')data=fixtureEditorContext(stored,{orderId:url.searchParams.get('orderId')||undefined,approval:record,shipment:ship});
+      else if(path==='orders/editor-context')data={...fixtureEditorContext(stored,{orderId:url.searchParams.get('orderId')||undefined,approval:record,shipment:ship}),submitterName:'建单乙'};
       else if (path === 'state') data = stored;
-      else if (path === 'orders/list') data = {displayOnly: true, rows: stored.orders,
+      else if (path === 'orders/fixture-order/notes-approval' && approvedScenarios.includes(scenario))
+        data = {status:'NONE',canSubmit:true,signerName:'测试员'};
+      else if (path === 'orders/list') data = {displayOnly: true, rows: stored.orders.map(row=>({...row,submitterName:'建单乙'})),
         total: 1, page: 1, pageSize: 20, summary: {orderCount: 1, pendingCount: 0, total: '100.00'},
         options: {customers: ['测试客户'], owners: ['测试员'], statuses: ['草稿', '已批准']},
         shipments: ship ? {[ship.orderId]: ship} : {}};
@@ -97,14 +109,13 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
         : {enabled: false, mode: 'CREDIT', shops: [], warehouses: []};
       else if (path === 'jst/warehouse-products' && scenario === 'read-only' && url.searchParams.get('warehouseId') === '123')
         data = {warehouseId: '123', items: [{skuId: 'TEST', qty: 4}]};
+      else if (path === 'jst/warehouse-products' && scenario === 'tax-overseas' && url.searchParams.get('warehouseId') === '16181624')
+        data = {warehouseId: '16181624', warehouseName:'亿觅国际贸易有限公司', items: [{skuId:'TEST', qty:4}]};
       else if (path.endsWith('/revisions')) data = {canReopen: false, reason: '', activeRevision: null, rows: []};
       else if (path.endsWith('/history')) data = {entries: []};
       else if (path.endsWith('/flow')) data = {nodes: [], timeline: []};
       else if (['auth/feishu/config', 'feishu/receipt-approvals/config', 'tax-transfers/config'].includes(path)) data = {enabled: false};
-      else if (path === 'system/users') data = [
-        {name: 'overseas', displayName: '海外签单人', department: '海外事业部', status: '启用'},
-        {name: 'domestic', displayName: '国内签单人', department: '国内事业部', status: '启用'},
-      ];
+      else if (path === 'system/member-names') data = ['海外签单人', '国内签单人'];
       else if (path === 'jst/warehouses') data = [{id: '123', name: '测试仓库'}];
       else if (['system/payment-methods', 'feishu/receipt-approvals', 'tax-transfers',
         'jst/logistics-companies'].includes(path)) data = [];
@@ -221,6 +232,8 @@ async function checkWarehouseProducts(page, dialog, quantity, price) {
   assert.equal(stored.orders[0].status, '草稿');
   assert.equal(stored.orders[0].approvalDraft.warehouseId, '105');
   assert.deepEqual(stored.orders[0].items, [{product: 'p2', qty: '3', price: '18.75'}]);
+  assert.equal(stored.orders[0].freight, 12.35);
+  assert.equal(stored.orders[0].total, 68.6);
 }
 
 async function checkReadOnlyWarehouse(page, dialog) {
@@ -239,6 +252,8 @@ async function checkReadOnlyWarehouse(page, dialog) {
   assert.equal(stored.orders[0].status, '草稿');
   assert.equal(stored.orders[0].approvalDraft.warehouseId, '123');
   assert.equal(stored.orders[0].approvalDraft.warehouseName, '测试仓库');
+  assert.equal(stored.orders[0].freight, 0);
+  assert.equal(stored.orders[0].total, 100);
 }
 
 async function checkNewOrder(page, allowed) {
@@ -248,10 +263,16 @@ async function checkNewOrder(page, allowed) {
   const checkbox = dialog.getByRole('checkbox', {name: /海外退税订单/});
   const owner = dialog.getByRole('button', {name: /^签单人，/});
   await owner.waitFor();
+  const submitter = dialog.locator('[data-order-submitter] p');
+  assert.equal(await submitter.innerText(), '测试员');
+  const freight = dialog.getByRole('spinbutton', {name: '运费', exact: true});
+  assert.equal(await freight.inputValue(), '0');
+  await freight.fill('20');
   assert.equal(await option.count(), allowed ? 1 : 0);
   const otherOwner = allowed ? '国内签单人' : '海外签单人';
   await owner.click();
   await page.getByRole('listbox', {name: '签单人'}).getByRole('option', {name: otherOwner, exact: true}).click();
+  assert.equal(await submitter.innerText(), '测试员');
   assert.equal(await owner.innerText(), otherOwner);
   assert.equal(await option.count(), allowed ? 1 : 0, 'Changing the signer must not change account access');
   if (!allowed) {
@@ -262,12 +283,23 @@ async function checkNewOrder(page, allowed) {
   assert.equal(await checkbox.isChecked(), false);
   await checkbox.check();
   assert.equal(await checkbox.isChecked(), true);
+  assert.equal(await freight.count(), 0);
   await owner.click();
   await page.getByRole('listbox', {name: '签单人'}).getByRole('option', {name: '海外签单人', exact: true}).click();
   assert.equal(await checkbox.isChecked(), true);
   const warehouse = dialog.locator('.order-warehouse-picker');
+  await warehouse.getByText('亿觅国际贸易有限公司（编号 16181624）').waitFor();
+  await dialog.getByText('亿觅国际贸易有限公司 · 1 种商品有库存记录').waitFor();
+  assert.equal(await warehouse.getByRole('button', {name: /^发货仓库，/}).count(), 0);
+  await checkbox.uncheck();
+  assert.equal(await freight.inputValue(), '0');
   await warehouse.getByRole('button', {name: /^发货仓库，/}).waitFor();
-  await warehouse.getByText('仓库选填，实际发货仓库由海外确认。').waitFor();
+  assert.equal(await warehouse.locator('input[name="warehouseId"]').inputValue(), '');
+  await page.route('**/api/jst/warehouse-products?warehouseId=16181624',route=>route.fulfill({status:503,json:{error:'未配置网关'}}),{times:1});
+  await checkbox.check();
+  await warehouse.getByText('亿觅国际贸易有限公司（编号 16181624）').waitFor();
+  await dialog.getByText(/国内未接入聚水潭/).waitFor();
+  assert(await dialog.getByRole('button', {name: '添加产品明细'}).isEnabled());
   for (const width of [1440, 390]) {
     await page.setViewportSize({width, height: 900});
     const card = await option.boundingBox(), picker = await warehouse.boundingBox();
@@ -303,6 +335,7 @@ try {
       const ordinary = page.getByRole('button', {name:'查看订单 fixture-order', exact:true});
       const tax = page.getByRole('button', {name:'查看订单 fixture-tax', exact:true});
       await ordinary.waitFor();
+      assert.equal(await page.locator('.sales-orders-table td.order-submitter').first().innerText(), '建单乙');
       assert.equal(await tax.count(), allowed ? 1 : 0);
       await checkNewOrder(page, allowed);
       if (allowed) {
@@ -310,7 +343,9 @@ try {
         await page.locator('.dialog-layer').waitFor({state:'detached'});
         await tax.click();
         const detail = page.getByRole('dialog', {name:'订单详情'});
+        await detail.getByText('建单乙', {exact:true}).waitFor();
         await detail.getByText('海外退税订单', {exact:true}).waitFor();
+        await detail.getByText('亿觅国际贸易有限公司（编号 16181624）').waitFor();
         reassigned = true;
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         await detail.waitFor({state:'detached'});
@@ -328,20 +363,45 @@ try {
     await page.getByRole('group', {name: '订单操作', exact: true}).getByRole('button', {name: menuLabel, exact: true}).click();
     const dialog = page.getByRole('dialog', {name: '订单与收款表单', exact: true});
     await dialog.waitFor();
+    assert.equal(await dialog.locator('[data-order-submitter] p').innerText(), '建单乙');
     assert.equal(await dialog.locator('h2').innerText(), editable ? '编辑订单' : '修改订单备注和附件');
     const quantity = dialog.getByRole('spinbutton', {name: '数量', exact: true});
     const price = dialog.getByRole('spinbutton', {name: '销售价', exact: true});
+    const freight = dialog.getByRole('spinbutton', {name: '运费', exact: true});
+    const freightMode = dialog.getByRole('combobox', {name: '聚水潭运费处理方式'});
+    assert.equal(await freightMode.isDisabled(), !editable);
+    assert.equal(await freightMode.inputValue(), 'SEPARATE');
+    assert.equal(await freight.isDisabled(), !editable);
     assert.equal(await quantity.isDisabled(), !editable);
     assert.equal(await price.isDisabled(), !editable);
-    const note = dialog.getByLabel('备注', {exact: true});
+    const approved=approvedScenarios.includes(scenario);
+    const note = dialog.getByLabel(approved?'修改后备注':'备注', {exact: true});
     await note.fill('输入验证');
     assert.equal(await note.inputValue(), '输入验证');
     if (scenario === 'draft') {
       await quantity.fill('2'); await price.fill('42.8333');
       assert.equal(await quantity.inputValue(), '2'); assert.equal(await price.inputValue(), '42.8333');
+      for (const invalid of ['-1', '0.005']) {
+        await freight.fill(invalid);
+        await dialog.getByRole('button', {name: '保存草稿', exact: true}).click();
+        await dialog.getByRole('alert').filter({hasText:'运费须为非负金额'}).waitFor();
+      }
+      await freight.fill('12.35');
+      for (const mode of ['SEPARATE','PRODUCT','ALLOCATED']){
+        await freightMode.selectOption(mode);
+        assert.equal(await freightMode.inputValue(),mode);
+        await dialog.getByText('¥ 98.02', {exact:true}).waitFor();
+      }
+      for(const width of [390,1440]){
+        await page.setViewportSize({width,height:1100});
+        assert(await dialog.locator('.order-editor-amounts').evaluate(node=>node.scrollWidth<=node.clientWidth));
+      }
       await checkWarehouseProducts(page, dialog, quantity, price);
+      assert.equal(stored.orders[0].freightMode,'ALLOCATED');
       assert.deepEqual(stored.products, before.products);
     } else if (scenario === 'read-only') {
+      assert.equal(await freight.inputValue(),'15.6');
+      await freight.clear();
       await checkReadOnlyWarehouse(page, dialog);
       assert.deepEqual(stored.orders[0].items, before.orders[0].items);
       assert.deepEqual(stored.products, before.products);
@@ -349,7 +409,14 @@ try {
       assert.equal(requests.some(request => request.scenario === scenario && request.path === 'jst/warehouse-products'), false,
         'A locked order with an existing warehouse must not request a new product catalog');
     }
-    if (['erp','credit-task','missing-customer','missing-product'].includes(scenario)) {
+    if (approved) {
+      assert.equal(await dialog.getByRole('button',{name:'保存备注和附件',exact:true}).count(),0);
+      await dialog.getByLabel(/变更原因/).fill('核实补充信息');
+      await dialog.getByRole('button',{name:'预览变更审批',exact:true}).click();
+      await page.getByRole('dialog',{name:'确认变更审批'}).getByRole('button',{name:'确认提交飞书审批'}).click();
+      await dialog.waitFor({state:'detached'});
+      assert.deepEqual(stored,before,'等待审批时保留原单、客户与商品');
+    } else if (['erp','credit-task'].includes(scenario)) {
       if(['erp','credit-task'].includes(scenario)){assert.match(await dialog.locator('.approval-lock-note').innerText(),/聚水潭推送任务，核心信息暂时锁定/);assert(await dialog.getByRole('button',{name:'重新发起飞书审批',exact:true}).isDisabled())}
       const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/orders/fixture-order/editor-draft' && response.request().method() === 'POST');
       await dialog.getByRole('button', {name: '保存备注和附件', exact: true}).click();
@@ -364,10 +431,10 @@ try {
   }
   assert.deepEqual(errors, []); assert.deepEqual(unexpected, []);
   const writes = requests.filter(request => request.method !== 'GET');
-  assert.deepEqual(writes.map(request => request.scenario), [...editableScenarios,'erp','credit-task','missing-customer','missing-product']);
-  assert(writes.every(request=>request.path==='orders/fixture-order/editor-draft'));
+  assert.deepEqual(writes.map(request => request.scenario), [...editableScenarios,'approved','erp','credit-task','missing-customer','missing-product']);
+  assert(writes.every(request=>request.path==='orders/fixture-order/'+(approvedScenarios.includes(request.scenario)?'notes-approval':'editor-draft')));
   assert.equal(requests.some(request=>request.path==='state'&&request.method==='POST'),false);
-  console.log(JSON.stringify({passed: true, reports, syntheticAnnotationSaves: 4, syntheticDraftSaves: 2, approvalOrErpWrites: 0}, null, 2));
+  console.log(JSON.stringify({passed: true, reports, syntheticAnnotationSaves: 2, syntheticNotesRequests: 3, syntheticDraftSaves: 2, externalWrites: 0}, null, 2));
 } finally {
   await browser?.close(); await server.close();
 }

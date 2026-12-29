@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -57,6 +58,10 @@ public class FeishuSalesApprovalService {
   private final OverseasTaxTransferService taxTransfers;
   @Value("${CRM_JST_ENV:sandbox}")
   private String jstEnvironment = "sandbox";
+  @Value("${CRM_FEISHU_NATIVE_SYNC_SINCE:}")
+  private String nativeSyncSince = "";
+  @Value("${CRM_JST_READ_ONLY:false}")
+  private boolean jstReadOnly;
   private final Map<String, Readiness> readiness = new java.util.concurrent.ConcurrentHashMap<>();
 
   public FeishuSalesApprovalService(CrmRepository db, FeishuApprovalClient client, ObjectMapper mapper,
@@ -179,11 +184,12 @@ public class FeishuSalesApprovalService {
     requireNotTransferred(orderId);
     requireSubmissionVersion(existing, input.path("approval"), false);
     var requestedOrder = approvalOrder(input.path("data"), orderId);
+    if (actor.shopRestricted()) TaxOrderAccess.requireVisible(requestedOrder, actor);
     var requestId = requestedOrder.path("approvalRequestId");
     require(requestId.isTextual() && !requestId.asText().isBlank() && requestId.asText().length() <= 128,
         "审批提交请求编号缺失，请刷新订单后重新提交");
     String orderType = requestedOrder.path("type").asText();
-    var warehouse = OrderWarehouse.resolve(requestedOrder, input.path("approval"), warehouseDirectory);
+    var warehouse = resolveShipping(requestedOrder, input.path("approval"), actor);
     ObjectNode submissionInput = input.deepCopy();
     OrderWarehouse.apply(approvalOrder(submissionInput.path("data"), orderId), warehouse);
     submissionInput.set("approval", OrderWarehouse.approval(input.path("approval"), warehouse));
@@ -231,13 +237,23 @@ public class FeishuSalesApprovalService {
 
   record EditorPreparation(String openId, String approvalCode, JsonNode definition, OrderWarehouse.Selection warehouse) {}
 
+  private OrderWarehouse.Selection resolveShipping(JsonNode order, JsonNode input, Actor actor) {
+    if (actor.scope().enabled() && JushuitanCreditPushPolicy.optedIn(order) && !LegacyHistoryPolicy.imported(order)) {
+      String shopId = JushuitanCreditPushPolicy.identifier(order.at("/approvalDraft/shopId"));
+      require(!shopId.isEmpty(), "请选择可推送的聚水潭店铺，或先保存草稿");
+      actor.scope().requireShop(shopId);
+      if (warehouseDirectory != null && !jstReadOnly) warehouseDirectory.checkPlannedUploadShop(shopId);
+    }
+    return OrderWarehouse.resolve(order, input, warehouseDirectory);
+  }
+
   EditorPreparation prepareEditor(JsonNode order, JsonNode input, Actor actor) {
     String openId = submissionOpenId(actor);
     var previous = load(order.path("id").asText(), false);
     requireVisibleApproval(order, previous, actor);
     requireNotTransferred(order.path("id").asText());
     requireSubmissionVersion(previous, input, false);
-    var warehouse = OrderWarehouse.resolve(order, input, warehouseDirectory);
+    var warehouse = resolveShipping(order, input, actor);
     String code = configuredCode(order.path("type").asText());
     return new EditorPreparation(openId, code, client.definition(code), warehouse);
   }
@@ -319,7 +335,10 @@ public class FeishuSalesApprovalService {
   }
 
   ObjectNode existingSettlement(String orderId, String requestId, Actor actor) {
-    return existingSettlement(db.state(false), orderId, requestId, submissionOpenId(actor));
+    var state = db.state(false);
+    var order = findOrder(state, orderId);
+    if (order != null) TaxOrderAccess.requireVisible(order, actor);
+    return existingSettlement(state, orderId, requestId, submissionOpenId(actor));
   }
 
   ObjectNode existingSettlement(JsonNode state, String orderId, String requestId, String openId) {
@@ -343,13 +362,15 @@ public class FeishuSalesApprovalService {
   }
 
   private void requireSameCreation(JsonNode state, JsonNode approval, JsonNode input, String openId, String orderId) {
-    String requestedId = "", persistedId = "";
-    for (var order : input.path("data").path("orders"))
-      if (orderId.equals(order.path("id").asText())) requestedId = order.path("approvalRequestId").asText();
+    var requested = findOrder(input.path("data"), orderId);
+    String requestedId = requested == null ? "" : requested.path("approvalRequestId").asText(), persistedId = "";
     for (var order : state.path("orders"))
       if (orderId.equals(order.path("id").asText())) persistedId = order.path("approvalRequestId").asText();
     if (requestedId.isBlank() || !requestedId.equals(persistedId) || !openId.equals(approval.path("openId").asText()))
       throw new ApiException(409, "订单编号已被另一笔提交使用，请刷新订单后重新提交");
+    if (!JushuitanCreditPushPolicy.sameFreight(requested, approval.path("orderSnapshot"))
+        || !FreightMode.same(requested, approval.path("orderSnapshot")))
+      throw new ApiException(409, "运费与原审批请求不一致，请核对原订单");
   }
 
   private ObjectNode result(JsonNode state, JsonNode approval) {
@@ -391,7 +412,7 @@ public class FeishuSalesApprovalService {
       definition = null;
     } else {
       requireSubmissionVersion(existing, input, retryOriginal);
-      if (!retryOriginal) warehouse = OrderWarehouse.resolve(requestedOrder, input, warehouseDirectory);
+      if (!retryOriginal) warehouse = resolveShipping(requestedOrder, input, actor);
       approvalCode = retryOriginal ? null : configuredCode(orderType);
       definition = retryOriginal ? null : client.definition(approvalCode);
     }
@@ -419,8 +440,13 @@ public class FeishuSalesApprovalService {
       require(!input.has("orderUpdated") || (input.path("orderUpdated").isTextual()
           && input.path("orderUpdated").asText().equals(order.path("updated").asText())),
           "订单内容已更新，请刷新后重新填写审批信息");
-      require(selectedWarehouse != null && OrderWarehouse.planned(order).id().equals(selectedWarehouse.id()),
+      // A legacy tax draft may still have an old warehouse. Check the original choice before applying the fixed route.
+      require(selectedWarehouse != null && BusinessService.isTaxDeclaration(order) == BusinessService.isTaxDeclaration(requestedOrder)
+          && OrderWarehouse.planned(order).id().equals(OrderWarehouse.planned(requestedOrder).id()),
           "订单中的计划发货仓库已变化，请刷新后重新提交");
+      require(order.at("/approvalDraft/shopId").equals(requestedOrder.at("/approvalDraft/shopId"))
+          && JushuitanCreditPushPolicy.optedIn(order) == JushuitanCreditPushPolicy.optedIn(requestedOrder),
+          "订单中的推送店铺或推送方式已变化，请刷新后重新提交");
       if (selectedWarehouse.selected() && !OrderWarehouse.planned(order).equals(selectedWarehouse)) {
         OrderWarehouse.apply(order, selectedWarehouse);
         order.put("updated", LocalDateTime.now(SHANGHAI).format(ORDER_TIME));
@@ -442,6 +468,8 @@ public class FeishuSalesApprovalService {
     LegacyHistoryPolicy.requireApprovalReady(db, order);
     requireNotTransferred(order.path("id").asText());
     JsonNode products = state.path("products");
+    FreightMode.validate(order, products);
+    if (FreightMode.needsProduct(order)) FreightMode.product(products, jstEnvironment);
     String orderId = order.path("id").asText();
     JsonNode approval = input;
     if ("预收款订单".equals(order.path("type").asText())) {
@@ -671,9 +699,208 @@ public class FeishuSalesApprovalService {
   public ObjectNode sync(String orderId, Actor actor) {
     actor.require("business.read");
     var record = load(orderId, false);
-    requireVisibleApproval(approvalOrder(db.state(false), orderId), record, actor);
+    var order = approvalOrder(db.state(false), orderId);
+    requireVisibleApproval(order, record, actor);
     require(record != null, "该订单尚未发起飞书审批");
+    if (canCheckModification(record) && JushuitanCreditPushPolicy.optedIn(order)
+        && "已批准".equals(order.path("status").asText()))
+      return publicRecord(syncModification(record, actor.permissions().containsAll(Set.of("business.write", "order.approve"))));
     return publicRecord(recoverable(record) ? recover(record) : refresh(record));
+  }
+
+  private boolean canCheckModification(JsonNode record) {
+    return warehouseDirectory != null && "APPROVED".equals(record.path("status").asText())
+        && hasInstance(record) && JushuitanCreditPushPolicy.optedIn(record.path("orderSnapshot"))
+        && record.path("orderId").equals(record.at("/orderSnapshot/id"))
+        && !record.path("openId").asText().isBlank() && !record.path("approvalCode").asText().isBlank();
+  }
+
+  // Production needs an explicit activation time. A deployment must never rewrite old orders en masse.
+  private boolean autoSyncEnabled(Instant approvedAt) {
+    if (jstReadOnly) return false;
+    if (nativeSyncSince.isBlank()) return "sandbox".equals(jstEnvironment);
+    try { return !approvedAt.isBefore(Instant.parse(nativeSyncSince)); }
+    catch (java.time.format.DateTimeParseException invalid) { return false; }
+  }
+
+  private record Observation(JsonNode shipment, boolean changesEnabled, String problem) {
+    boolean matches(ObjectNode current) {
+      return current != null && shipment != null && shipment.path("updatedAt").equals(current.path("updatedAt"))
+          && shipment.path("editVersion").equals(current.path("editVersion"))
+          && sameModification(shipment.path("lastExternalObservation"), current.path("lastExternalObservation"));
+    }
+  }
+  private record SyncResult(ObjectNode approval, String dispatchId) {}
+
+  private static boolean sameModification(JsonNode left, JsonNode right) {
+    // JSON persistence can turn an exact decimal into another numeric node type.
+    return left.equals((a, b) -> a.isNumber() && b.isNumber()
+        ? a.decimalValue().compareTo(b.decimalValue()) : a.equals(b) ? 0 : 1, right);
+  }
+
+  private ObjectNode syncModification(ObjectNode record, boolean authorized) {
+    var edit = FeishuNativeModification.verify(client, mapper, record, matchingInstance(record));
+    if (edit == null) return record;
+    String orderId = record.path("orderId").asText();
+    boolean automatic = "APPROVED".equals(edit.summary().path("status").asText())
+        && authorized && autoSyncEnabled(Instant.parse(edit.summary().path("approvedAt").asText()));
+    var observed = automatic ? observeNativeEdit(orderId, edit, true) : null;
+    var result = recordModification(record, edit, observed);
+    if (result.dispatchId() == null) return result.approval();
+
+    // The mutation ID and target are committed before the only network write. A timeout is
+    // resolved by observation on this or a later pass, never by another submission.
+    warehouseDirectory.dispatchNativeChange(orderId, result.dispatchId());
+    return recordModification(result.approval(), edit, observeNativeEdit(orderId, edit, false)).approval();
+  }
+
+  private Observation observeNativeEdit(String orderId, FeishuNativeModification.Verified edit, boolean mayWrite) {
+    var shipment = warehouseDirectory.externalApprovalRecord(orderId, false);
+    if (shipment == null || NativeModificationSync.closed(shipment) || shipment.hasNonNull("executionApproval")
+        || !edit.summary().path("total").isNumber() || edit.summary().path("subtotalMismatch").asBoolean()
+        || !jstEnvironment.equals(shipment.path("environment").asText()) || !shipment.path("creditFulfillment").asBoolean())
+      return null;
+    try {
+      var refreshed = warehouseDirectory.syncNativeModification(orderId);
+      boolean writable = mayWrite && !refreshed.hasNonNull("externalDifference")
+          && !refreshed.hasNonNull("syncError") && warehouseDirectory.nativeChangesEnabled();
+      return new Observation(refreshed, writable, "");
+    } catch (ApiException blocked) {
+      return new Observation(null, false, blocked.getMessage());
+    }
+  }
+
+  private SyncResult recordModification(ObjectNode record, FeishuNativeModification.Verified edit, Observation observed) {
+    String orderId = record.path("orderId").asText();
+    var summary = edit.summary().deepCopy();
+    return tx.execute(transaction -> {
+      var state = (ObjectNode) db.state(true);
+      var order = approvalOrder(state, orderId);
+      var current = load(orderId, true);
+      require(current != null && canCheckModification(current) && JushuitanCreditPushPolicy.optedIn(order)
+          && "已批准".equals(order.path("status").asText())
+          && current.path("uuid").equals(record.path("uuid"))
+          && current.path("instanceCode").equals(record.path("instanceCode"))
+          && current.path("approvalCode").equals(record.path("approvalCode"))
+          && current.path("orderSnapshot").equals(record.path("orderSnapshot"))
+          && current.path("openId").equals(record.path("openId")), SUBMISSION_CHANGED);
+      var previous = current.path("nativeModification");
+      var pending = current.path("nativeModificationPending");
+      if (!sameModification(previous, record.path("nativeModification"))
+          || !sameModification(pending, record.path("nativeModificationPending"))) return new SyncResult(current, null);
+      // Leave the original approval and any earlier edit's execution/review status untouched.
+      String status = summary.path("status").asText();
+      if (!"APPROVED".equals(status)) {
+        if ("PENDING".equals(status)) {
+          if (sameModification(summary, pending)) return new SyncResult(current, null);
+          current.set("nativeModificationPending", summary);
+        } else {
+          require(Set.of("REJECTED", "CANCELED", "DELETED").contains(status), "飞书修改审批状态尚未核实");
+          if (!summary.path("instanceCode").equals(pending.path("instanceCode"))) return new SyncResult(current, null);
+          current.remove("nativeModificationPending");
+        }
+        storeModification(current, order, summary);
+        return new SyncResult(current, null);
+      }
+      if (pending.isObject()) {
+        require(summary.path("instanceCode").equals(pending.path("instanceCode")), SUBMISSION_CHANGED);
+        current.remove("nativeModificationPending");
+      }
+      var shipment = warehouseDirectory.externalApprovalRecord(orderId, true);
+      require(shipment == null || jstEnvironment.equals(shipment.path("environment").asText()),
+          "聚水潭记录与当前环境不一致，请核对");
+      FeishuNativeModification.reconcile(summary, shipment, order);
+      String dispatchId = null;
+      if (observed != null && "REVIEW".equals(summary.path("applicationStatus").asText())) {
+        NativeModificationSync.Decision decision = null;
+        try {
+          require(observed.problem().isBlank(), observed.problem());
+          require(observed.matches(shipment),
+              "核对期间订单状态有更新，请稍后同步");
+          warehouseDirectory.requireNoPendingReceipt(orderId);
+          var plan = NativeModificationSync.evaluate(mapper, jstEnvironment, state, order, current, shipment, edit);
+          require(plan.mutation() == null || observed.changesEnabled(), "聚水潭变更接口未启用，请核对收件信息或发货备注");
+          decision = plan;
+        } catch (ApiException blocked) {
+          summary.put("message", "飞书修改已通过，应收暂未变更。" + blocked.getMessage());
+          if (shipment != null && !NativeModificationSync.closed(shipment)
+              && summary.path("instanceCode").equals(shipment.at("/change/nativeInstanceCode"))
+              && Set.of("UNKNOWN","PENDING").contains(shipment.at("/change/status").asText())
+              && System.currentTimeMillis() - shipment.path("startedAt").asLong() < SUBMISSION_LEASE_MS)
+            summary.put("applicationStatus", "SYNCING").put("message", "已发起聚水潭变更，正在核对实际结果，不会重复发送。");
+        }
+        // Persistence errors must roll back the entire transaction, never become a review message.
+        if (decision != null && decision.mutation() != null) {
+          var change = decision.mutation();
+          shipment.put("busy", true).put("startedAt", System.currentTimeMillis()).set("change", change);
+          warehouseDirectory.storeExternalApproval(shipment);
+          dispatchId = change.path("id").asText();
+          summary.put("applicationStatus", "SYNCING").put("message", "飞书修改已通过，正在同步并核对聚水潭。");
+        } else if (decision != null) {
+          warehouseDirectory.commitCreditExecution(state, shipment, order, decision.effective(), decision.marker(),
+              "飞书审批自动同步", "飞书已批准修改 " + summary.path("serialNumber").asText());
+          FeishuNativeModification.reconcile(summary, shipment, order);
+          require("APPLIED".equals(summary.path("applicationStatus").asText()), "飞书修改执行核验失败");
+        }
+      } else if (!pending.isObject() && observed == null && shipment != null && !NativeModificationSync.closed(shipment)
+          && !shipment.hasNonNull("executionApproval") && summary.path("instanceCode").equals(previous.path("instanceCode"))
+          && Set.of("SYNCING", "REVIEW").contains(previous.path("applicationStatus").asText())
+          && !"MATCHED".equals(summary.path("applicationStatus").asText()) && !summary.path("subtotalMismatch").asBoolean()) {
+        return new SyncResult(current, null);
+      }
+      if (!pending.isObject() && sameModification(summary, previous)) return new SyncResult(current, dispatchId);
+      current.set("nativeModification", summary);
+      storeModification(current, order, summary);
+      return new SyncResult(current, dispatchId);
+    });
+  }
+
+  private void storeModification(ObjectNode current, JsonNode order, ObjectNode summary) {
+    store(current);
+    var detail = db.object().put("type", "FEISHU_NATIVE_MODIFICATION").put("orderId", order.path("id").asText())
+        .put("originalInstanceCode", current.path("instanceCode").asText());
+    detail.set("modification", summary);
+    db.audit("飞书审批", "同步飞书销售订单修改审批：" + OrderNumbers.display(order), detail);
+  }
+
+  private String modificationCursor = "";
+  private String discoveryCursor = "";
+
+  /** Keep the existing discrepancy queue independent of discovery of Feishu-first edits. */
+  @Scheduled(initialDelay = 90000, fixedDelay = 300000)
+  void pollModifications() {
+    if (warehouseDirectory == null || !client.identityReady()) return;
+    var checked = new java.util.HashSet<String>();
+    modificationCursor = scanModifications(modificationCursor, false, checked);
+    if (autoSyncEnabled(Instant.now())) discoveryCursor = scanModifications(discoveryCursor, true, checked);
+  }
+
+  private String scanModifications(String cursor, boolean discover, Set<String> checked) {
+    String filter = discover ? """
+          AND JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.status')) IN ('ACCEPTED','EXCEPTION')
+        """ : """
+          AND (JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.externalDifference.kind'))='CONTENT'
+            OR JSON_UNQUOTE(JSON_EXTRACT(a.payload,'$.nativeModificationPending.status'))='PENDING'
+            OR JSON_UNQUOTE(JSON_EXTRACT(a.payload,'$.nativeModification.applicationStatus'))='SYNCING'
+            OR (JSON_UNQUOTE(JSON_EXTRACT(a.payload,'$.nativeModification.applicationStatus'))='REVIEW'
+              AND JSON_EXTRACT(s.payload,'$.executionApproval') IS NOT NULL))
+        """;
+    for (var row : db.rows("""
+        SELECT a.payload FROM feishu_order_approvals a LEFT JOIN jst_shipments s ON s.order_id=a.order_id
+        WHERE a.status='APPROVED' AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(s.payload,'$.environment')),
+              JSON_UNQUOTE(JSON_EXTRACT(a.payload,'$.creditPushEnvironment')))=?
+          AND (JSON_EXTRACT(s.payload,'$.creditFulfillment')=TRUE OR (s.order_id IS NULL
+              AND JSON_UNQUOTE(JSON_EXTRACT(a.payload,'$.nativeModificationPending.status'))='PENDING'))
+        """ + filter + " ORDER BY (a.order_id > ?) DESC, a.order_id LIMIT 3", jstEnvironment, cursor)) {
+      var record = (ObjectNode) db.parse(row.get("payload").toString());
+      cursor = record.path("orderId").asText();
+      if (!checked.add(cursor) || !canCheckModification(record)) continue;
+      try { syncModification(record, true); }
+      catch (ApiException failure) {
+        LOG.warn("Unable to reconcile Feishu modification for order {}: {}", cursor, failure.status());
+      }
+    }
+    return cursor;
   }
 
   public ObjectNode flow(String orderId, Actor actor) {
@@ -1007,6 +1234,8 @@ public class FeishuSalesApprovalService {
     order.put("status", status).put("updated", LocalDateTime.now(SHANGHAI).format(ORDER_TIME));
     ((ObjectNode) state).put("revision", state.path("revision").asLong() + 1);
     db.state(state);
+    if (DashboardService.reportableSale(before) || DashboardService.reportableSale(order))
+      db.publish(new SalesTargetUpdates.Changed());
     var detail = db.object().put("type", "ORDER_CHANGE").put("source", "FEISHU_APPROVAL")
         .put("orderId", order.path("id").asText()).put("recordId", order.path("id").asText());
     detail.set("before", before);
@@ -1029,7 +1258,7 @@ public class FeishuSalesApprovalService {
   private ObjectNode publicRecord(JsonNode record) {
     String status = expired(record) ? "UNKNOWN" : record.path("status").asText();
     var result = db.object().put("orderId", record.path("orderId").asText()).put("status", status);
-    for (var field : List.of("instanceCode", "message", "createdAt", "updatedAt", "history"))
+    for (var field : List.of("instanceCode", "message", "createdAt", "updatedAt", "history", "nativeModification", "nativeModificationPending"))
       if (record.hasNonNull(field)) result.set(field, record.path(field));
     var latestPush = JushuitanCreditPushService.summary(db, record.path("orderId").asText());
     if (latestPush != null) result.set("creditPush", latestPush);

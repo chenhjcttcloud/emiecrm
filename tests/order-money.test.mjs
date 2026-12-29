@@ -1,11 +1,26 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {orderTotal,moneyCents,unitPriceMoney} from '../src/orderMoney.js';
+import {orderAmounts,orderTotal,moneyCents,unitPriceMoney} from '../src/orderMoney.js';
 import {customerOptions} from '../src/customerOptions.js';
 test('金额按十进制汇总后四舍五入，避免浮点误差',()=>{
  assert.equal(orderTotal([{qty:'1.005',price:'1.00'}]),1.01);
  assert.equal(orderTotal([{qty:'1',price:'0.10'},{qty:'1',price:'0.20'}]),0.3);
  assert.equal(orderTotal([{qty:'0.005',price:'1.00'},{qty:'0.005',price:'1.00'}]),0.01);
+});
+test('商品合计只舍入一次，另加客户承担的运费，旧单和清空运费均按零计算',()=>{
+ const items=[{qty:1,price:'0.054999'},{qty:1,price:'0.045001'}];
+ assert.deepEqual(orderAmounts(items,'0.20'),{goods:0.1,freight:0.2,total:0.3});
+ assert.deepEqual(orderAmounts(items),{goods:0.1,freight:0,total:0.1});
+ assert.deepEqual(orderAmounts(items,''),orderAmounts(items));
+ assert.equal(orderAmounts([{qty:30,price:42.8333}],15.25).total,1300.25);
+});
+test('运费为非负两位金额，商品合计加运费后也不可超限',()=>{
+ const items=[{qty:1,price:1}];
+ for(const fee of ['-1','0.001','1e2','NaN','1000000000000']){
+  assert.deepEqual(orderAmounts(items,fee),{goods:1,freight:null,total:null});
+ }
+ assert.equal(orderAmounts(items,'999999999998.99').total,999999999999.99);
+ assert.equal(orderAmounts(items,'999999999999').total,null);
 });
 test('拒绝超过精度、负数、非数字和超限金额',()=>{
  for(const item of [{qty:'1',price:'0.0000001'},{qty:'1.0000001',price:'1'},{qty:'-1',price:'1'},{qty:'1',price:'-1'},{qty:'NaN',price:'1'},{qty:'1e3',price:'1'},{qty:'1000000001',price:'1'},{qty:'1',price:'1000000000000'}])assert.equal(orderTotal([item]),null);

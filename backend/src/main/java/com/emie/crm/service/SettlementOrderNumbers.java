@@ -45,7 +45,13 @@ final class SettlementOrderNumbers {
         continue;
       }
       if (number.startsWith("N")) {
-        require(number.length() <= 191 && OrderNumberService.isShortNumber(number), "订单短编号格式无效");
+        String base = JushuitanOrderIdentity.baseNumber(number);
+        require(OrderNumberService.isShortNumber(base), "订单短编号格式无效");
+        if (!base.equals(number)) {
+          require(JushuitanCreditPushPolicy.ordinary(order)
+              && (base.equals(id) || OrderNumbers.aliases(order).contains(base)), "修订订单编号与原订单不一致");
+          reserve(used, base, order);
+        }
         reserve(used, number, order);
         continue;
       }

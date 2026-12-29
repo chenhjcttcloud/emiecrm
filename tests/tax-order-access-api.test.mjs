@@ -29,6 +29,14 @@ test('海外退税单按登录账号部门隔离，普通保存保留隐藏记�
     });
     assert.equal(response.status,expected,path+' HTTP '+response.status+
       (response.ok?'':' '+await response.clone().text()));
+    if(response.ok&&path.includes('/export.xlsx')){
+      assert.match(response.headers.get('content-type'),/spreadsheetml.sheet/);
+      assert.match(response.headers.get('cache-control'),/no-store/);
+      assert.match(response.headers.get('content-disposition'),/attachment;.*xlsx/);
+      const file=Buffer.from(await response.arrayBuffer());
+      assert.equal(file.subarray(0,2).toString(),'PK');
+      return file;
+    }
     if(response.ok&&path.startsWith('assets/')) return Buffer.from(await response.arrayBuffer());
     return path.startsWith('orders/export')?response.text():response.json();
   };
@@ -36,11 +44,13 @@ test('海外退税单按登录账号部门隔离，普通保存保留隐藏记�
   const login=async name=>(await request(null,'login',{name,password})).token;
   const inScope=order=>order.id.startsWith(tag);
   const ids=orders=>orders.filter(inScope).map(row=>row.id).sort();
-  let original;
+  let original,originalScope;
+  const financeName=tag+'-finance';
   try{
     const [[actual]]=await db.query('SELECT DATABASE() AS name');
     assert.equal(actual.name,database);
     const [[saved]]=await db.query('SELECT payload FROM state WHERE id=1');
+    [[originalScope]]=await db.query('SELECT revision,payload FROM order_shop_scope WHERE id=1');
     original=saved.payload;
     const fixture=JSON.parse(original)??{orders:[],customers:[],products:[]};
     fixture.revision=Date.now();
@@ -132,9 +142,88 @@ test('海外退税单按登录账号部门隔离，普通保存保留隐藏记�
     assert.equal(restored.orders.find(row=>row.id===ordinaryId).note,'非海外账号保存普通订单');
     assert.deepEqual(await request(member,'assets/'+imageId),image);
 
-    // Even an old linked receipt must not reveal a hidden order, its amount or its payment method.
+    // A company finance grant adds inquiry only. Neither a disabled switch nor
+    // admin/global access by itself authorizes tax declaration.
+    await request(admin,'system/users',{action:'create',name:financeName,displayName:financeName,role:'财务',
+      status:'启用',departmentId:otherId,password});
+    const finance=await login(financeName);
+    assert.equal((await request(finance,'me')).canViewOverseasTax,false);
+    assert.deepEqual((await request(finance,'me')).permissions.sort(),['order.items.read','order.read','payment.read']);
+    await request(finance,'state',undefined,403);
+    assert.deepEqual(ids((await request(finance,'orders/list?q='+tag)).rows),[ordinaryId]);
+    await request(finance,'orders/'+draftId+'/detail',undefined,404);
+    await request(finance,'assets/'+imageId,undefined,404);
+    const config=await request(admin,'system/order-scope');
+    const active=await request(admin,'system/order-scope',{...config,enabled:true,departments:[],members:[
+      {name:financeName,departmentId:otherId,mode:'company',shopIds:[]},
+      {name:memberName,departmentId:overseasId,mode:'company',shopIds:[]}
+    ]});
+    const me=await request(finance,'me');
+    assert.equal(me.canViewOverseasTax,true);
+    assert.equal(me.canDeclareOverseasTax,false);
+    assert.equal((await request(admin,'me')).canViewOverseasTax,false);
+    const financeView=structuredClone(restored);
+    for(const id of [ordinaryId,draftId,approvedId]){
+      const detail=await request(finance,'orders/'+id+'/detail');
+      assert.equal(detail.order.id,id);
+      assert.equal(detail.displayOnly,true);
+      assert.ok(!detail.customers&&!detail.orders&&!detail.state);
+    }
+    assert.deepEqual(ids((await request(finance,'orders/list?q='+tag)).rows),ids(restored.orders));
+    const exported=await request(finance,'orders/export?q='+tag);
+    assert.ok(exported.includes(draftId)&&exported.includes(approvedId));
+    assert.deepEqual(await request(finance,'assets/'+imageId),image);
+    for(const path of ['orders/editor-context?orderId='+draftId,'orders/'+draftId+'/history','receipts','jst/shipments','system/users'])
+      await request(finance,path,undefined,403);
+    for(const path of ['orders/'+draftId+'/delete','feishu/approvals/orders/'+draftId+'/submit','tax-transfers/orders/'+approvedId+'/retry',
+        'orders/number-reservations','feishu/receipt-approvals','jst/products/sync'])
+      await request(finance,path,{},403);
+    financeView.orders.find(row=>row.id===draftId).note='财务不能修改';
+    await save(finance,financeView,403);
+    const changed=structuredClone(restored);
+    changed.orders.find(row=>row.id===ordinaryId).note='财务不能修改普通订单';
+    await save(finance,changed,403);
+    assert.deepEqual((await request(member,'state')).orders,restored.orders);
     const receipt={id:tag,order:approvedId,customerId:tag,customer:tag,method:tag,amount:20,time:'2026-12-01'};
     await db.query('INSERT INTO receipts(id,payload) VALUES(?,?)',[tag,JSON.stringify(receipt)]);
+    const lines=await request(finance,'sales/items?q='+tag);
+    assert.deepEqual(lines.rows.map(row=>row.orderId).sort(),[ordinaryId,draftId,approvedId].sort());
+    assert.ok(lines.rows.every(row=>!('unitCost' in row)&&!('profit' in row)));
+    for(const report of ['sales/receipts','sales/receipts/export']){
+      const ledger=await request(finance,report+'?q='+tag);
+      assert.equal(ledger.rows[0].orderId,approvedId);
+      assert.equal(ledger.rows[0].amount,'20.00');
+    }
+    const settleId=tag+'-settle';
+    const [[current]]=await db.query('SELECT payload FROM state WHERE id=1');
+    const settlement=JSON.parse(current.payload);
+    settlement.orders.push({...ordinary,id:settleId,items:[],source:'jushuitan-settlement',
+      settlement:{environment:'sandbox',cycle:'day',shopIds:['1']}});
+    await db.query('UPDATE state SET payload=? WHERE id=1',[JSON.stringify(settlement)]);
+    await db.query('INSERT INTO jst_document_sales(environment,order_id,shop_id,o_id,so_id,sale_metadata) VALUES(?,?,?,?,?,?)',
+      ['sandbox',settleId,'1',tag.slice(-15),tag,JSON.stringify({items:[{sku:'SKU-'+tag,name:'补录商品',quantity:2}]})]);
+    const projected=await request(finance,'orders/'+settleId+'/detail');
+    assert.equal(projected.order.settlementItems[0].name,'补录商品');
+    const linked=await request(finance,'sales/items?q=SKU-'+tag);
+    assert.equal(linked.rows[0].qty,'2');
+    assert.equal(linked.summary.amount,null);
+    for(const url of ['orders/export.xlsx?details=false&type=all','orders/export.xlsx?details=true&type=all',
+      'sales/items/export.xlsx?costs=true']){
+      await request(null,url+'&q='+tag,undefined,401);
+      await request(finance,url+'&q='+tag);
+    }
+    const revoked=await request(admin,'system/order-scope',{...active,members:active.members.filter(m=>m.name!==financeName)});
+    assert.equal((await request(finance,'me')).canViewOverseasTax,false);
+    assert.deepEqual(ids((await request(finance,'orders/list?q='+tag)).rows),[]);
+    await request(finance,'orders/'+ordinaryId+'/detail',undefined,404);
+    await request(finance,'orders/'+approvedId+'/detail',undefined,404);
+    await request(finance,'assets/'+imageId,undefined,404);
+    for(const report of ['sales/items','sales/receipts','sales/receipts/export'])
+      assert.deepEqual((await request(finance,report+'?q='+tag)).rows,[]);
+    await request(finance,'orders/'+settleId+'/detail',undefined,404);
+    await request(admin,'system/order-scope',{...revoked,enabled:false,members:[]});
+
+    // Even an old linked receipt must not reveal a hidden order, its amount or its payment method.
     for(const [token,allowed] of [[member,true],[admin,false]]){
       assert.equal((await request(token,'receipts')).some(row=>row.order===approvedId),allowed);
       const page=await request(token,'receipts?page=1&q='+tag);
@@ -148,11 +237,14 @@ test('海外退税单按登录账号部门隔离，普通保存保留隐藏记�
       if(original!==undefined){
         await db.beginTransaction();
         await db.query('UPDATE state SET payload=? WHERE id=1',[original]);
+        await db.query('UPDATE order_shop_scope SET revision=?,payload=? WHERE id=1',[originalScope.revision,
+          typeof originalScope.payload==='string'?originalScope.payload:JSON.stringify(originalScope.payload)]);
         await db.query('DELETE FROM overseas_tax_transfers WHERE order_id=?',[approvedId]);
         await db.query('DELETE FROM feishu_order_approvals WHERE order_id=?',[approvedId]);
+        await db.query('DELETE FROM jst_document_sales WHERE order_id=?',[tag+'-settle']);
         await db.query('DELETE FROM receipts WHERE id=?',[tag]);
         await db.query('DELETE FROM assets WHERE id=?',[imageId]);
-        const users=[memberName,adminName];
+        const users=[memberName,adminName,financeName];
         await db.query("DELETE FROM audit WHERE JSON_UNQUOTE(JSON_EXTRACT(payload,'$.user')) IN (?)",[users]);
         await db.query('DELETE FROM auth_sessions WHERE user_name IN (?)',[users]);
         await db.query('DELETE FROM user_profiles WHERE name IN (?)',[users]);

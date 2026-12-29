@@ -24,6 +24,23 @@ test('新单使用null base、缺失选中引用不能静默省略或复用其�
  assert.throws(()=>buildOrderEditorCommand(c,{...base(),customerId:'missing'},'request'),/客户/);
  assert.throws(()=>buildOrderEditorCommand(c,{...base(),items:[{product:'missing'}]},'request'),/商品/);
 });
+test('仅国内销售订单传送独立运费，清空明确传零，备注命令不能修改运费',()=>{
+ const sales={...base(),freight:20.25,total:22.25};
+ for(const fee of [0,20.25])assert.equal(buildOrderEditorCommand(context(),{...sales,freight:fee},'request').order.freight,fee);
+ for(const other of [{taxDeclaration:true},{type:'预收款订单'},{type:'海外提货单'},{source:'jushuitan-settlement'}]){
+  assert.equal(Object.hasOwn(buildOrderEditorCommand(context(),{...sales,...other},'request').order,'freight'),false);
+ }
+ assert.equal(Object.hasOwn(buildOrderEditorCommand(context(),sales,'request',undefined,{notesOnly:true}).order,'freight'),false);
+});
+test('运费按分核对冲突，独立于商品合并，切换退税不能夹带运费',()=>{
+ const b=base(),mine={...b,freight:'20.00'},latest={...b,freight:15};
+ assert.deepEqual(mergeOrderEditorDraft(b,mine,latest).conflicts.map(row=>row.label),['运费']);
+ assert.equal(mergeOrderEditorDraft(b,mine,latest,{freight:'mine'}).draft.freight,20);
+ assert.equal(mergeOrderEditorDraft(b,mine,latest,{freight:'latest'}).draft.freight,15);
+ assert.deepEqual(mergeOrderEditorDraft(b,mine,{...b,freight:20}).conflicts,[]);
+ assert.equal(mergeOrderEditorDraft(latest,{...latest,freight:''},{...latest,items:[]}).draft.freight,0);
+ assert.equal(mergeOrderEditorDraft(b,mine,{...b,taxDeclaration:true}).draft.freight,undefined);
+});
 test('冻结重试支持compact和旧预收款体，外部draft修改不进入原请求',()=>{
  const body=buildOrderEditorCommand(context(),base(),'request');const attempt={orderId:'o',body};
  const frozen=frozenAttemptOrder(attempt);assert.strictEqual(frozen,body.order);
@@ -64,4 +81,13 @@ test('历史缺客户或SKU可用严格notes-only命令，不携带任何核心�
  }
  assert.throws(()=>buildOrderEditorCommand({...context(),order:null},base(),'request',undefined,{notesOnly:true}));
  const display=base(),attempt={displayOrder:display,body:{order:{id:'o',note:'note',attachments:[]}}};assert.strictEqual(frozenAttemptOrder(attempt),display);
+});
+
+test('运费方式随草稿及提交保存，和运费作为一组冲突核对',()=>{
+ const b={...base(),freight:30},mine={...b,freightMode:'PRODUCT'},latest={...b,freight:40,freightMode:'ALLOCATED'};
+ assert.equal(buildOrderEditorCommand(context(),mine,'mode-request').order.freightMode,'PRODUCT');
+ assert.equal(buildOrderEditorCommand(context(),{...mine,taxDeclaration:true},'mode-request').order.freightMode,undefined);
+ assert.deepEqual(mergeOrderEditorDraft(b,mine,latest).conflicts.map(row=>row.key),['freight']);
+ const kept=mergeOrderEditorDraft(b,mine,latest,{freight:'mine'}).draft;
+ assert.equal(kept.freight,30);assert.equal(kept.freightMode,'PRODUCT');
 });

@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -72,9 +73,11 @@ class FeishuSettlementApprovalDatabaseTest {
     when(erp.query(eq(JushuitanDocumentService.SALES), anyMap())).thenReturn(mapper.readTree("""
         {"code":0,"data":{"orders":[
           {"shop_id":7,"o_id":11,"so_id":"fixture-so-11","status":"Sent","send_date":"2026-11-01 10:00:00",
-           "pay_amount":24,"wms_co_id":4,"items":[{"sku_id":"FIXTURE-SKU","name":"已发货商品","qty":2}]},
+           "shop_buyer_id":"隔离测试客户","pay_amount":24,"wms_co_id":4,"items":[{"sku_id":"FIXTURE-SKU","name":"已发货商品","qty":2}]},
           {"shop_id":7,"o_id":12,"so_id":"fixture-so-12","status":"Sent","send_date":"2026-11-01 11:00:00",
-           "pay_amount":24,"wms_co_id":4,"items":[{"sku_id":"OTHER-SKU","name":"另一张已发货商品","qty":1}]}
+           "shop_buyer_id":"隔离测试客户","pay_amount":24,"wms_co_id":4,"items":[{"sku_id":"OTHER-SKU","name":"另一张已发货商品","qty":1}]},
+          {"shop_id":7,"o_id":13,"so_id":"fixture-so-13","status":"Sent","send_date":"2026-11-01 10:00:00",
+           "shop_buyer_id":"隔离测试客户二部","pay_amount":24,"wms_co_id":4,"items":[{"sku_id":"FIXTURE-SKU","name":"已发货商品","qty":2}]}
         ]}}
         """));
     documents = new JushuitanDocumentService(db, erp, manager, "sandbox");
@@ -92,6 +95,46 @@ class FeishuSettlementApprovalDatabaseTest {
     settlements = new JushuitanSettlementService(db, documents, manager, approvals);
   }
 
+  @Test void sameShopAndShipmentDayStillRequireTheSelectedCustomerForEverySale() throws Exception {
+    var state = FeishuApprovalFixtures.state();
+    state.withArray("customers").addObject().put("id", "c2").put("name", "隔离测试客户二部").put("balance", 0);
+    db.state(state);
+    var query = mapper.createObjectNode().put("cycle", "day").put("periodStart", "2026-11-01")
+        .put("periodEnd", "2026-11-01").put("shopId", "7");
+    assertEquals(List.of("11", "12"), settlements.candidates(query.put("customerId", "c1"), writer)
+        .stream().map(JushuitanDocumentService.Sale::id).toList());
+    assertEquals(List.of("13"), settlements.candidates(query.put("customerId", "c2"), writer)
+        .stream().map(JushuitanDocumentService.Sale::id).toList());
+    assertEquals("11", settlements.preview(request(), writer).sales().getFirst().id());
+
+    var mixed = request().put("total", "48").put("expectedErpAmount", 48);
+    mixed.withArray("sales").addObject().put("shopId", "7").put("oId", "13").put("shop_buyer_id", "隔离测试客户");
+    assertThrows(ApiException.class, () -> settlements.preview(mixed, writer));
+    assertThrows(ApiException.class, () -> settlements.create(mixed, writer));
+    assertEquals(state, db.state(false));
+    assertEquals(0, count("jst_document_sales"));
+    assertEquals(0, count("feishu_order_approvals"));
+    assertEquals(0, count("audit"));
+    assertTrue(workers.isEmpty());
+  }
+
+  @Test void customerRenamedDuringErpLookupMustBeCheckedAgainBeforeSaving() throws Exception {
+    var renamed = FeishuApprovalFixtures.state();
+    ((ObjectNode) renamed.path("customers").get(0)).put("name", "新客户名");
+    var reply = mapper.readTree("""
+        {"code":0,"data":{"orders":[{"shop_id":7,"o_id":11,"so_id":"fixture-so-11","status":"Sent",
+         "send_date":"2026-11-01","shop_buyer_id":"隔离测试客户","pay_amount":24}]}}
+        """);
+    when(erp.query(eq(JushuitanDocumentService.SALES), anyMap())).thenAnswer(call -> {
+      db.state(renamed);
+      return reply;
+    });
+    assertEquals(409, assertThrows(ApiException.class, () -> settlements.create(request(), writer)).status());
+    assertEquals(renamed, db.state(false));
+    assertEquals(0, count("jst_document_sales"));
+    assertEquals(0, count("feishu_order_approvals"));
+  }
+
   @Test void settlementLinksAndApprovalQueueCommitTogetherBeforeExternalCreation() throws Exception {
     var response = settlements.create(request(), writer);
     String orderId = response.path("approval").path("orderId").asText();
@@ -99,6 +142,7 @@ class FeishuSettlementApprovalDatabaseTest {
     assertEquals("QUEUED", response.path("approval").path("status").asText());
     assertEquals("审批中", currentOrder().path("status").asText());
     assertEquals("jushuitan-settlement", currentOrder().path("source").asText());
+    assertEquals("销售员", currentOrder().path("owner").asText());
     assertEquals(shortPrefix()+"0001", currentOrder().path("orderNumber").asText());
     assertEquals(orderId, currentOrder().path("id").asText());
     assertTrue(currentOrder().path("items").isEmpty());
@@ -113,6 +157,44 @@ class FeishuSettlementApprovalDatabaseTest {
     runWorkers();
     assertEquals("PENDING", record(orderId).path("status").asText());
     verify(client).create(eq("fixture-template"), eq("ou_sales"), eq(record.path("uuid").asText()), any(ArrayNode.class));
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"input", "contact"})
+  void selectedSignerIsSavedAndSentToFeishuWhileCreatorRemainsTheSubmitter(String widgetType) throws Exception {
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('other-sales','代录的签单人')");
+    jdbc.update("INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES('fixture-app','ou_other','other-sales')");
+    var definition = FeishuDomesticApprovalTemplateTest.definition("sales");
+    for (var widget : definition.path("form"))
+      if (widget.path("name").asText().equals("签单人")) ((ObjectNode) widget).put("type", widgetType);
+    when(client.definition("fixture-template")).thenReturn(definition);
+    var input = request().put("owner", "代录的签单人");
+    var response = settlements.create(input, writer);
+    String id = response.path("approval").path("orderId").asText();
+    var saved = record(id);
+    assertEquals("代录的签单人", currentOrder().path("owner").asText());
+    assertEquals("代录的签单人", saved.path("orderSnapshot").path("owner").asText());
+    assertEquals("ou_sales", saved.path("openId").asText());
+    assertEquals(new OrderSubmitter("sales", "销售员"), OrderSubmitter.load(db, List.of(id)).get(id));
+    for (var field : saved.path("form")) {
+      if (field.path("id").asText().equals("fixture-field-2")) {
+        if (widgetType.equals("contact")) assertEquals("ou_other", field.path("open_ids").get(0).asText());
+        else assertEquals("代录的签单人", field.path("value").asText());
+      }
+    }
+    assertTrue(saved.path("form").toString().contains(widgetType.equals("contact") ? "ou_other" : "代录的签单人"));
+    runWorkers();
+    verify(client).create(eq("fixture-template"), eq("ou_sales"), eq(saved.path("uuid").asText()), any(ArrayNode.class));
+    assertEquals("代录的签单人", settlements.create(input, writer).path("state").path("orders").get(0).path("owner").asText());
+    assertEquals(1, db.state(false).path("orders").size());
+  }
+
+  @Test void explicitlyBlankSignerCannotCreateSettlement() throws Exception {
+    var before = db.state(false).deepCopy();
+    assertThrows(ApiException.class, () -> settlements.create(request().put("owner", " "), writer));
+    assertEquals(before, db.state(false));
+    assertEquals(0, count("jst_document_sales"));
+    assertEquals(0, count("feishu_order_approvals"));
+    assertTrue(workers.isEmpty());
   }
 
   @Test void approvalSnapshotDoesNotMixSalesFromAnotherErpEnvironment() throws Exception {
@@ -131,7 +213,7 @@ class FeishuSettlementApprovalDatabaseTest {
   @Test void originalLogisticsPersistInSettlementLinksApprovalSnapshotAndBackupWithoutCreatingShipments() throws Exception {
     when(erp.query(eq(JushuitanDocumentService.SALES),anyMap())).thenReturn(mapper.readTree("""
       {"code":0,"data":{"orders":[{"shop_id":7,"o_id":11,"so_id":"fixture-so-11","status":"Sent",
-       "send_date":"2026-11-01 10:00:00","pay_amount":24,"wms_co_id":4,"logistics_company":"原始已发货物流",
+       "shop_buyer_id":"隔离测试客户","send_date":"2026-11-01 10:00:00","pay_amount":24,"wms_co_id":4,"logistics_company":"原始已发货物流",
        "l_id":"000012345ABC","items":[{"sku_id":"FIXTURE-SKU","name":"已发货商品","qty":2}]}]}}
       """));
     var input=request().put("logisticsCompany","不得使用的前端值").put("trackingNumber","FAKE");

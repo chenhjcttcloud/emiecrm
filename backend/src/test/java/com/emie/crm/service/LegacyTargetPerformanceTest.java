@@ -50,7 +50,7 @@ class LegacyTargetPerformanceTest {
   }
 
   private LegacyTargetPerformance.Result resolve(String month) {
-    return LegacyTargetPerformance.resolve(db, state, YearMonth.parse(month), new SalesTargetScopeService(db).snapshot(), current);
+    return LegacyTargetPerformance.resolve(db, state, YearMonth.parse(month), new SalesTargetScopeService(db).snapshot()::includes, current);
   }
 
   private void assertCurrent(String month) {
@@ -98,10 +98,11 @@ class LegacyTargetPerformanceTest {
     assertEquals("2026-11-15", resolve("2026-10").historicalAsOf());
   }
 
-  @Test void blankTargetStillContributesAsInTheSourceCard() {
+  @Test void archivedAmountsFollowTheEligibleRosterEvenWhenTheArchivedGoalDiffers() {
     archive(values("2026-02-01", "赖俊宇", "6,006.90").putNull("本月目标"));
-    archive(values("2026-02-01", "钟武鹏", "15,958.00"));
-    assertEquals(new BigDecimal("21964.90"), resolve("2026-02").achievedAmount());
+    archive(values("2026-02-01", "钟武鹏", "15,958.00").put("本月目标", "20000"));
+    var result = LegacyTargetPerformance.resolve(db, state, YearMonth.of(2026, 2), "赖俊宇"::equals, current);
+    assertEquals(new BigDecimal("6006.90"), result.achievedAmount());
   }
 
   @Test void selectedDepartmentScopeAppliesWithoutGuessingHistoricalIdentity() {

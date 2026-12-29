@@ -137,6 +137,9 @@ final class FeishuReceiptApprovalForm {
         for (var part : ReceiptPaymentDetails.parts(batch, allocation)) appendPayment(text, part, "分配");
       }
       appendProducts(text, allocation.path("items"));
+      var execution = allocation.path("executionSnapshot");
+      var freight = BusinessService.freight(execution);
+      if (freight.signum() > 0) text.append("\n订单运费：").append(freight.toPlainString()).append(" 元");
     }
     if (amount.compareTo(allocated) != 0) throw invalid("实际收款金额与订单分配合计不一致");
     return text.toString();

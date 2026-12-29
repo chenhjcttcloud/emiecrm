@@ -112,6 +112,21 @@ CREATE TABLE IF NOT EXISTS feishu_order_approvals(
   UNIQUE KEY feishu_approval_instance(instance_code)
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS feishu_order_notes_approvals(
+  seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  id VARCHAR(64) NOT NULL UNIQUE,
+  order_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  actor_name VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  request_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  status VARCHAR(16) NOT NULL,
+  instance_code VARCHAR(191) NULL UNIQUE,
+  payload LONGTEXT NOT NULL,
+  updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  UNIQUE KEY notes_request(actor_name,request_id),
+  KEY notes_order(order_id,seq),
+  KEY notes_poll(status,updated_at)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS feishu_receipt_approvals(
   id VARCHAR(64) PRIMARY KEY,
   status VARCHAR(16) NOT NULL,
@@ -128,6 +143,12 @@ CREATE TABLE IF NOT EXISTS overseas_tax_transfers(
   payload LONGTEXT NOT NULL,
   updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   KEY overseas_tax_transfer_poll(status,updated_at)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS overseas_tax_polls(
+  order_id VARCHAR(191) PRIMARY KEY,
+  claim_id VARCHAR(36) NULL,
+  next_attempt_at BIGINT NOT NULL
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS legacy_history_batches(
@@ -157,6 +178,20 @@ SET @legacy_history_target_lookup_migration = IF(@legacy_history_has_target_look
 PREPARE legacy_history_target_lookup_stmt FROM @legacy_history_target_lookup_migration;
 EXECUTE legacy_history_target_lookup_stmt;
 DEALLOCATE PREPARE legacy_history_target_lookup_stmt;
+-- Original prepayment details are read-only evidence. Keep the image bytes
+-- outside /api/assets so an image can only be served through its own order.
+CREATE TABLE IF NOT EXISTS legacy_prepayment_sources(
+  record_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  order_number VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL UNIQUE,
+  payload LONGTEXT NOT NULL
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS legacy_prepayment_files(
+  record_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  line_no INT NOT NULL,
+  content MEDIUMBLOB NOT NULL,
+  PRIMARY KEY(record_id,line_no),
+  FOREIGN KEY(record_id) REFERENCES legacy_prepayment_sources(record_id)
+) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS legacy_history_receipts(
   id VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
   base_token VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -179,3 +214,58 @@ CREATE TABLE IF NOT EXISTS order_revisions(
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY order_revision_number(order_id,revision_no)
 ) ENGINE=InnoDB;
+
+-- Department shop assignments are system configuration, independent of business JSON restore.
+CREATE TABLE IF NOT EXISTS order_shop_scope (
+  id TINYINT PRIMARY KEY, revision BIGINT NOT NULL, payload JSON NOT NULL, CHECK(id=1)
+) ENGINE=InnoDB;
+INSERT IGNORE INTO order_shop_scope(id,revision,payload)
+  VALUES(1,0,JSON_OBJECT('enabled',FALSE,'departments',JSON_ARRAY(),'members',JSON_ARRAY()));
+CREATE TABLE IF NOT EXISTS order_shop_assignments (
+  environment VARCHAR(16) NOT NULL,order_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  shop_id VARCHAR(19) NOT NULL,PRIMARY KEY(environment,order_id)
+) ENGINE=InnoDB;
+
+-- Retail is a read-only projection of ERP documents. It never participates in CRM state replacement.
+CREATE TABLE IF NOT EXISTS retail_shops (
+  environment VARCHAR(16) NOT NULL, shop_id VARCHAR(19) NOT NULL,
+  name VARCHAR(191) NOT NULL, site VARCHAR(100) NOT NULL, owner VARCHAR(100) NOT NULL DEFAULT '',
+  enabled TINYINT NOT NULL DEFAULT 0, revision BIGINT NOT NULL DEFAULT 1,
+  sale_statuses JSON NULL, market_mode VARCHAR(16) NOT NULL DEFAULT 'AUTO',
+  sync_payload JSON NULL, next_sync BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY(environment,shop_id), KEY retail_schedule(environment,enabled,next_sync,shop_id)
+) ENGINE=InnoDB;
+SET @retail_has_sale_statuses = EXISTS(
+  SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE()
+    AND table_name='retail_shops' AND column_name='sale_statuses'
+);
+SET @retail_status_migration = IF(@retail_has_sale_statuses, 'DO 0',
+  'ALTER TABLE retail_shops ADD COLUMN sale_statuses JSON NULL'
+);
+PREPARE retail_status_migration_stmt FROM @retail_status_migration;
+EXECUTE retail_status_migration_stmt;
+DEALLOCATE PREPARE retail_status_migration_stmt;
+SET @retail_has_market_mode = EXISTS(
+  SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE()
+    AND table_name='retail_shops' AND column_name='market_mode'
+);
+SET @retail_market_migration = IF(@retail_has_market_mode, 'DO 0',
+  'ALTER TABLE retail_shops ADD COLUMN market_mode VARCHAR(16) NOT NULL DEFAULT ''AUTO'''
+);
+PREPARE retail_market_migration_stmt FROM @retail_market_migration;
+EXECUTE retail_market_migration_stmt;
+DEALLOCATE PREPARE retail_market_migration_stmt;
+CREATE TABLE IF NOT EXISTS retail_orders (
+  environment VARCHAR(16) NOT NULL, shop_id VARCHAR(19) NOT NULL, o_id VARCHAR(19) NOT NULL,
+  so_id VARCHAR(191) NOT NULL, order_date DATE NOT NULL, modified_at VARCHAR(19) NOT NULL,
+  modified_ts BIGINT NOT NULL, payload JSON NOT NULL,
+  ship_date VARCHAR(10) GENERATED ALWAYS AS (LEFT(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.shipDate')),'null'),10)) STORED,
+  PRIMARY KEY(environment,shop_id,o_id),
+  KEY retail_by_order(environment,shop_id,order_date),
+  KEY retail_by_shipment(environment,shop_id,ship_date),
+  KEY retail_by_online_id(environment,shop_id,so_id)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS retail_identity_secret (
+  id TINYINT PRIMARY KEY, secret BINARY(32) NOT NULL, CHECK(id=1)
+) ENGINE=InnoDB;
+INSERT IGNORE INTO retail_identity_secret(id,secret) VALUES(1,RANDOM_BYTES(32));

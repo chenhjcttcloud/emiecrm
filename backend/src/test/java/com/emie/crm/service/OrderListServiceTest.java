@@ -10,6 +10,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -32,7 +34,8 @@ class OrderListServiceTest {
     db = mock(CrmRepository.class); business = mock(BusinessService.class); jushuitan = mock(JushuitanService.class);
     shipments = new ArrayList<>();
     when(business.state()).thenAnswer(call -> state.deepCopy());
-    when(jushuitan.list()).thenAnswer(call -> List.copyOf(shipments));
+    when(business.state(anyLong())).thenAnswer(call -> state.deepCopy());
+    when(jushuitan.orderListRecords()).thenAnswer(call -> List.copyOf(shipments));
     when(db.object()).thenAnswer(call -> mapper.createObjectNode());
     when(db.tree(any())).thenAnswer(call -> mapper.valueToTree(call.getArgument(0)));
     when(db.encode(any())).thenAnswer(call -> mapper.writeValueAsString(call.getArgument(0)));
@@ -52,6 +55,102 @@ class OrderListServiceTest {
   }
   private List<String> ids(JsonNode response) {
     var ids = new ArrayList<String>(); response.path("rows").forEach(row -> ids.add(row.path("id").asText())); return ids;
+  }
+
+  @Test void workbookIncludesEveryFilteredOrderWithoutRepeatingPayments() throws Exception {
+    var actor = new Actor("finance","财务",Set.of("order.read","order.items.read","payment.read"),false,
+        new com.emie.crm.security.ShopScope("sandbox",Set.of("1")));
+    state.withArray("products").addObject().put("id","p1").put("name","=1+1").put("code","00123").put("jstSku","000456");
+    for (int i=0; i<110; i++) {
+      var o = order("N"+i,"已批准","36").put("accessShopId","1").put("paid","7").put("freight","6")
+          .put("created","2026-12-09");
+      o.withArray("items").addObject().put("product","p1").put("qty","2").put("price","10");
+      o.withArray("items").addObject().put("product","p1").put("qty","1").put("price","10");
+    }
+    order("private","已批准","888").put("accessShopId","2");
+    order("draft","草稿","1").put("accessShopId","1");
+    order("tax","已批准","1").put("accessShopId","1").put("taxDeclaration",true);
+    order("deleted","已批准","1").put("accessShopId","1").put("deletedAt","2026-01-01");
+    var filter = filters("","all","","已批准","张三","2026-12-11","2026-12-11","asc");
+    try (var book = org.apache.poi.ss.usermodel.WorkbookFactory.create(new java.io.ByteArrayInputStream(service.workbook(filter,true,actor)))) {
+      var lines = book.getSheet("订单明细");
+      var summary = book.getSheet("订单汇总");
+      assertEquals(220, lines.getLastRowNum());
+      assertEquals(110, summary.getLastRowNum());
+      assertEquals("2026-12-09", summary.getRow(1).getCell(5).getStringCellValue());
+      assertEquals("2026-12-11 00:00:00", summary.getRow(1).getCell(6).getStringCellValue());
+      assertEquals(36, summary.getRow(1).getCell(7).getNumericCellValue());
+      assertEquals(6, summary.getRow(1).getCell(8).getNumericCellValue());
+      assertEquals(29, summary.getRow(1).getCell(10).getNumericCellValue());
+      assertEquals("=1+1",lines.getRow(1).getCell(6).getStringCellValue());
+      assertEquals("000456",lines.getRow(1).getCell(7).getStringCellValue());
+      assertEquals("00123",lines.getRow(1).getCell(8).getStringCellValue());
+      assertEquals(20,lines.getRow(1).getCell(14).getNumericCellValue());
+      assertEquals(10,lines.getRow(2).getCell(14).getNumericCellValue());
+      assertEquals(7,lines.getRow(1).getCell(20).getNumericCellValue());
+      assertNull(lines.getRow(2).getCell(20));
+      assertEquals(23,lines.getRow(0).getLastCellNum());
+    }
+    var ordersOnly = new Actor("o","只读",Set.of("order.read"));
+    assertThrows(ApiException.class,()->service.workbook(filter,true,ordersOnly));
+    assertThrows(ApiException.class,()->service.workbook(filter,false,new Actor("r","流水",Set.of("payment.read"))));
+    try (var book = org.apache.poi.ss.usermodel.WorkbookFactory.create(new java.io.ByteArrayInputStream(service.workbook(filter,false,actor)))) {
+      assertEquals(1,book.getNumberOfSheets());
+      assertEquals(110,book.getSheet("订单汇总").getLastRowNum());
+    }
+  }
+
+  @Test void workbookUsesExecutionLinesAndExcludesCreditTenderFromPaid() throws Exception {
+    var order = order("exec","已批准","90").put("paid",5);
+    order.withArray("items").addObject().put("product","old").put("qty","1").put("price","90");
+    var shipment=mapper.createObjectNode().put("orderId","exec").put("creditFulfillment",true);
+    shipment.putObject("effectiveOrder").put("total",50).put("paid",50).putArray("items")
+        .addObject().put("product","new").put("name","执行商品").put("qty",1).put("price",50);
+    shipments.add(shipment);
+    order("empty","草稿","0");
+    try (var book = org.apache.poi.ss.usermodel.WorkbookFactory.create(new java.io.ByteArrayInputStream(service.workbook(defaults(),true,reader)))) {
+      assertEquals(2,book.getSheet("订单汇总").getLastRowNum());
+      var lines=book.getSheet("订单明细");
+      assertEquals(1,lines.getLastRowNum());
+      var row=lines.getRow(1);
+      assertEquals("执行商品",row.getCell(6).getStringCellValue());
+      assertEquals(50,row.getCell(19).getNumericCellValue());
+      assertEquals(5,row.getCell(20).getNumericCellValue());
+      assertEquals(45,row.getCell(21).getNumericCellValue());
+    }
+  }
+
+  @Test void orderReaderOnlyGetsVisibleOrdersAndReferencedItems() {
+    var finance = new Actor("viewer", "财务", Set.of("order.read"), false,
+        new com.emie.crm.security.ShopScope("sandbox", Set.of("27")));
+    var visible = order("visible", "已批准", "10").put("accessShopId", "27");
+    visible.putArray("items").addObject().put("product", "p1").put("qty", 1).put("price", 10);
+    order("foreign", "草稿", "20").put("accessShopId", "28").put("customer", "不可见客户");
+    order("deleted", "已取消", "30").put("accessShopId", "27").put("deletedAt", "deleted").put("owner", "不可见人员");
+    order("tax", "草稿", "40").put("accessShopId", "27").put("taxDeclaration", true);
+    state.withArray("products").addObject().put("id", "p1").put("name", "商品").put("cost", "不可见成本");
+    state.withArray("products").addObject().put("id", "p2").put("name", "不可见商品");
+    state.withArray("customers").addObject().put("id", "c2").put("name", "不可见其他客户");
+    var list = service.list(1, 20, defaults(), finance);
+    assertEquals(List.of("visible"), ids(list));
+    assertFalse(list.toString().contains("不可见"));
+    assertEquals(2, service.export(defaults(), finance).lines().count());
+    var shipment = mapper.createObjectNode().put("orderId", "visible");
+    shipment.putObject("effectiveOrder").put("total", 15).putArray("items").addObject().put("product", "p1").put("qty", 2);
+    shipment.putObject("request").put("secret", "不可见请求");
+    when(jushuitan.orderShipment("visible", finance)).thenReturn(shipment);
+    var detail = service.detail("visible", finance);
+    assertEquals(15, detail.at("/shipment/effectiveOrder/total").asInt());
+    assertEquals(2, detail.at("/shipment/effectiveOrder/items/0/qty").asInt());
+    assertEquals("商品", detail.at("/products/0/name").asText());
+    assertFalse(detail.toString().contains("不可见"));
+    assertFalse(detail.has("customers"));
+    for (String id : List.of("foreign", "deleted", "tax", "missing"))
+      assertEquals(404, assertThrows(ApiException.class, () -> service.detail(id, finance)).status());
+    var none = new Actor("none", "财务", Set.of());
+    assertEquals(403, assertThrows(ApiException.class, () -> service.detail("visible", none)).status());
+    assertEquals(403, assertThrows(ApiException.class, () -> service.list(1, 20, defaults(), none)).status());
+    assertEquals(403, assertThrows(ApiException.class, () -> service.export(defaults(), none)).status());
   }
 
   @Test void listIsPageScopedDisplayOnlyAndNeverLeaksTheSaveSnapshotOrLargeDetails() {
@@ -85,7 +184,70 @@ class OrderListServiceTest {
     assertFalse(result.at("/shipments/one").has("request")); assertFalse(result.at("/shipments/one").has("events"));
     assertFalse(result.has("products")); assertFalse(result.has("customers"));
     assertEquals(before, state); verify(business).state(); verify(db, never()).state(anyBoolean());
-    verify(db, never()).state(any(JsonNode.class)); verify(jushuitan).list(); verifyNoMoreInteractions(jushuitan);
+    verify(db, never()).state(any(JsonNode.class)); verify(jushuitan).orderListRecords(); verifyNoMoreInteractions(jushuitan);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"QUEUED,PENDING", "SUBMITTING,PENDING", "PENDING,PENDING", "UNKNOWN,PENDING",
+      "FAILED,PENDING", "APPROVED,APPLY_BLOCKED"})
+  void externalApprovalOnlyExposesTheTwoDisplayStatuses(String status, String applicationStatus) {
+    order("one", "已批准", "100");
+    var shipment = mapper.createObjectNode().put("orderId", "one");
+    shipment.putObject("externalDifference").put("id", "current").put("fingerprint", "fp")
+        .putObject("after").put("receiver_address", "private address");
+    shipment.putObject("externalApproval").put("id", "approval").put("changeId", "current").put("fingerprint", "fp")
+        .put("status", status).put("applicationStatus", applicationStatus).put("requestedBy", "private name")
+        .put("instanceCode", "private code").put("reason", "private reason").putArray("form").add("private form");
+    shipment.putArray("externalApprovalHistory").add("private history");
+    shipments.add(shipment);
+    var before = shipment.deepCopy();
+    var row = service.list(1, 1, defaults(), reader).at("/shipments/one");
+    assertEquals(mapper.createObjectNode().put("present", true), row.path("externalDifference"));
+    assertEquals(mapper.createObjectNode().put("status", status).put("applicationStatus", applicationStatus),
+        row.path("externalApproval"));
+    assertFalse(row.has("externalApprovalHistory"));
+    assertEquals(before, shipment);
+  }
+
+  @Test void financeCanFindOverpaymentsWithoutExposingErpDetailsOrChangingTheApprovedStatus() {
+    var order = order("one", "已批准", "1000").put("paid", 950);
+    order("two", "已批准", "500");
+    var shipment = mapper.createObjectNode().put("orderId", "one").put("creditFulfillment", true).put("externalReadVerified", true);
+    shipment.putObject("externalDifference").put("kind", "CONTENT").put("coreChanged", true)
+        .putObject("after").put("pay_amount", "900").put("receiver_address", "private address");
+    shipments.add(shipment);
+    var filter = filters("", "销售订单", "", "超收待财务核对", "", "", "", "desc");
+    var result = service.list(1, 15, filter, reader);
+    assertEquals(List.of("one"), ids(result));
+    assertEquals("已批准", result.at("/rows/0/status").asText());
+    assertTrue(result.at("/options/statuses").toString().contains("超收待财务核对"));
+    assertEquals(mapper.createObjectNode().put("present", true).put("financeReview", true),
+        result.at("/shipments/one/externalDifference"));
+    assertFalse(result.toString().contains("private address"));
+    shipment.putObject("effectiveOrder").put("paid", 700).put("total", 1000);
+    var csv = service.export(filter, reader);
+    assertTrue(csv.contains("\"1000\",\"950\""));
+    assertFalse(csv.contains("two"));
+    order.put("paid", 900);
+    assertTrue(ids(service.list(1, 15, filter, reader)).isEmpty());
+  }
+
+  @Test void aKnownChangeIdOrFingerprintMismatchHidesOnlyThePreviousApproval() {
+    order("one", "已批准", "100");
+    var shipment = mapper.createObjectNode().put("orderId", "one");
+    shipments.add(shipment);
+    var difference = shipment.putObject("externalDifference").put("id", "current").put("fingerprint", "fp");
+    var approval = shipment.putObject("externalApproval").put("status", "PENDING");
+    assertEquals("PENDING", service.list(1, 1, defaults(), reader).at("/shipments/one/externalApproval/status").asText());
+    approval.put("changeId", "old").put("fingerprint", "fp");
+    var row = service.list(1, 1, defaults(), reader).at("/shipments/one");
+    assertFalse(row.has("externalApproval"));
+    assertTrue(row.at("/externalDifference/present").asBoolean());
+    approval.put("changeId", "current");
+    difference.put("fingerprint", "new");
+    assertFalse(service.list(1, 1, defaults(), reader).at("/shipments/one").has("externalApproval"));
+    difference.remove("fingerprint");
+    assertEquals("PENDING", service.list(1, 1, defaults(), reader).at("/shipments/one/externalApproval/status").asText());
   }
 
   @Test void paginationSortsBeforeSlicingClampsLargePagesAndKeepsDeletedRecordsHidden() {
@@ -140,6 +302,7 @@ class OrderListServiceTest {
   @Test void listPreservesLegacyWorkflowCompletionAndBaselineWithoutRawHistory() {
     var source = order("completed", "已批准", "100").put("paid", "100").put("created", "2026-12-09").putObject("legacySource")
         .put("system", "legacy-feishu-crm").put("workflowCompleted", true)
+        .put("originalAppApprovalStatus", "已批准").put("originalCollectionStatus", "已回款")
         .put("paidBaseline", "100.00").put("cutoffDate", "2026-12-09").put("reportingExcluded", false)
         .put("raw", "large original source".repeat(5000));
     source.putObject("fields").put("original", "large original field".repeat(5000));
@@ -155,6 +318,8 @@ class OrderListServiceTest {
     JsonNode completed = rows.get(0), displayedSource = completed.path("legacySource");
     assertTrue(displayedSource.path("workflowCompleted").isBoolean());
     assertTrue(LegacyHistoryPolicy.completed(completed));
+    assertEquals("已批准", displayedSource.path("originalAppApprovalStatus").asText());
+    assertEquals("已回款", displayedSource.path("originalCollectionStatus").asText());
     assertEquals("100.00", displayedSource.path("paidBaseline").asText());
     assertEquals("2026-12-09", displayedSource.path("cutoffDate").asText());
     assertFalse(displayedSource.path("reportingExcluded").asBoolean());
@@ -179,6 +344,46 @@ class OrderListServiceTest {
       assertEquals(List.of("nested"), ids(service.list(1, 20, filters(query, "all", "", "", "", "", "", "asc"), reader)), query);
     assertTrue(ids(service.list(1, 20, filters("\"floating\":1.0", "all", "", "", "", "", "", "asc"), reader)).isEmpty());
     assertFalse(service.list(1, 20, defaults(), reader).path("rows").get(0).has("items"));
+  }
+
+  @Test void cachedStateAndSearchUseCurrentRevisionAndDoNotCachePermissionsOrShipments() {
+    var first = order("one", "草稿", "10").put("accessShopId","1").put("note","original-search");
+    order("two","草稿","20").put("accessShopId","2").put("note","other-search");
+    var firstActor = new Actor("reader","销售",Set.of("business.read"),false,
+        new com.emie.crm.security.ShopScope("sandbox",Set.of("1")));
+    var secondActor = new Actor("other","销售",Set.of("business.read"),false,
+        new com.emie.crm.security.ShopScope("sandbox",Set.of("2")));
+    when(business.state(anyLong())).thenAnswer(call -> call.<Long>getArgument(0) == state.path("revision").asLong()
+        ? mapper.createObjectNode().put("unchanged",true).put("revision",state.path("revision").asLong()) : state.deepCopy());
+    var original = filters("original-search","all","","","","","","asc");
+    assertEquals(List.of("one"),ids(service.list(1,15,original,firstActor)));
+    assertTrue(ids(service.list(1,15,original,secondActor)).isEmpty());
+    var shipment = mapper.createObjectNode().put("orderId","one").put("status","ACCEPTED");
+    shipment.putObject("effectiveOrder").put("total","15");
+    shipments.add(shipment);
+    assertEquals("15",service.list(1,15,original,firstActor).at("/shipments/one/effectiveOrder/total").asText());
+    verify(business,times(1)).state();
+    first.put("note","updated-search");
+    state.put("revision",92);
+    assertTrue(ids(service.list(1,15,original,firstActor)).isEmpty());
+    assertEquals(List.of("one"),ids(service.list(1,15,filters("updated-search","all","","","","","","asc"),firstActor)));
+    assertEquals(92,service.list(1,15,defaults(),firstActor).path("revision").asLong());
+  }
+
+  @Test void historicalRejectionIsSearchableBySourceAndSupersededNumbers() {
+    var rejected = order("history-order-a", "已驳回", "60").put("orderNumber", "N2612090015")
+        .put("created", "2026-12-09T22:31:00.123+08:00");
+    rejected.putArray("previousOrderNumbers").add("2026-12-00014880").add("N2612100002");
+    rejected.putObject("legacySource").put("system", "legacy-feishu-crm").put("reportingExcluded", true)
+        .put("workflowCompleted", true).put("originalAppApprovalStatus", "已驳回").put("originalCollectionStatus", "待回款");
+    for (var number : List.of("2026-12-00014880", "N2612100002", "N2612090015")) {
+      var page = service.list(1, 20, filters(number, "all", "", "已驳回", "", "", "", "asc"), reader);
+      assertEquals(List.of("history-order-a"), ids(page));
+      var row = page.path("rows").get(0);
+      assertEquals("N2612090015", row.path("orderNumber").asText());
+      assertEquals("已驳回", row.path("legacySource").path("originalAppApprovalStatus").asText());
+      assertTrue(row.path("legacySource").path("reportingExcluded").asBoolean());
+    }
   }
 
   @Test void fieldFiltersIntersectKeywordTypeAndInclusiveBeijingDates() {

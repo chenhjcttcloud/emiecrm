@@ -64,6 +64,34 @@ class JushuitanOrderIdentityTest {
     assertFalse(JushuitanOrderIdentity.isBusinessNumber("N2611269223372036854775808"));
   }
 
+  @Test void revisionUsesDisplayNumberAndCanonicalPositiveRevisionOnly() {
+    var original = order("internal").put("orderNumber", NUMBER);
+    for (int n : List.of(1, 2, 10, Integer.MAX_VALUE)) {
+      String so = NUMBER + "-R" + n;
+      assertEquals(so, JushuitanOrderIdentity.createRevision(original, n));
+      assertTrue(JushuitanOrderIdentity.valid(so, original));
+      assertTrue(JushuitanOrderIdentity.validRevision(so, original, n));
+      assertFalse(JushuitanOrderIdentity.valid(so, order(NUMBER + "0")));
+      assertFalse(JushuitanOrderIdentity.isBusinessNumber(so));
+    }
+    for (String invalid : List.of("-R", "-R0", "-R-1", "-R01", "-R１", "-R2147483648", "-R1-R2", "-r1", "-R1 ")) {
+      assertFalse(JushuitanOrderIdentity.valid(NUMBER + invalid, original));
+      fails(request(NUMBER + invalid), 400);
+    }
+    assertFalse(JushuitanOrderIdentity.isRevision("N2602290001-R1"));
+    assertThrows(ApiException.class, () -> JushuitanOrderIdentity.createRevision(original, 0));
+    assertTrue(JushuitanOrderIdentity.createRevision(order("legacy"), 1).matches("CRM-[a-f0-9]{32}"));
+    verifyNoInteractions(client);
+  }
+
+  @Test void revisionCollisionIsCheckedOnTheExactSuffixedNumber() {
+    var response = page(false);
+    response.withObject("data").withArray("orders").addObject().put("so_id", NUMBER + "-R2");
+    when(client.query(anyString(), any())).thenReturn(response);
+    fails(request(NUMBER + "-R2"), 409);
+    verify(client).query(eq("/open/orders/single/query"), argThat(q -> (NUMBER + "-R2").equals(((JsonNode) q).at("/so_ids/0").asText())));
+  }
+
   @Test void legacyPreflightDoesNotPerformAnyAdditionalReadOrWrite() {
     JushuitanOrderIdentity.requireUnused(client, mapper, request(LEGACY).removeAll().put("so_id", LEGACY));
     verifyNoInteractions(client);

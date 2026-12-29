@@ -187,13 +187,15 @@ public class OrderNumberUnificationService {
       require(validText(number) && (!supplied.isTextual() || supplied.asText().isEmpty() || number.equals(supplied.asText())), "订单原业务编号无效");
       register(used, number, id);
       previousNumbers(order);
-      for (String possible : new String[]{id, number}) if (possible.startsWith("N")) {
+      String base = OrderNumberService.revisionBase(db, order, number);
+      register(used, base, id);
+      for (String possible : new String[]{id, base}) if (possible.startsWith("N")) {
         LocalDate day = numberDay(possible); long sequence = sequence(possible);
         String owner = reservationOwners.get(possible);
         require(owner == null || owner.equals(id), "订单N编号已被其他预留占用");
         maximum.merge(day, sequence, Math::max);
       }
-      if (id.startsWith("N")) require(id.equals(number), "同一订单的内部N编号与业务编号不一致");
+      if (id.startsWith("N")) require(id.equals(base), "同一订单的内部N编号与业务编号不一致");
       if (number.startsWith("N")) {
         for (var alias : previousNumbers(order)) require(!number.equals(alias.asText()), "原订单编号不能包含当前N编号");
         preserved++; continue;

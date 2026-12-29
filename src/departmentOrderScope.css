@@ -1,0 +1,99 @@
+.order-scope-bar,.order-scope-actions,.scope-heading,.scope-search,.scope-shop-options button,.scope-tags button,.scope-grant label {
+  display:flex; align-items:center; gap:8px;
+}
+.order-scope-bar {
+  justify-content:space-between; flex-wrap:wrap; gap:12px; background:white; border:1px solid var(--line);
+  border-radius:12px; padding:17px 22px; margin-bottom:16px;
+}
+.order-scope-bar h2,.order-scope-modal h3 {font-size:14px; font-weight:600; color:var(--ink); margin:0}
+.order-scope-bar h2 {display:flex; align-items:center; gap:14px}
+.order-scope-bar small,.order-scope-modal small {font-size:11px; color:#7988a2; font-weight:400}
+.order-scope-bar .state-pill.enabled {color:#248367}
+.order-scope-bar .state-pill.disabled {color:#74829b}
+.order-scope-bar p,.order-scope-modal p {margin:6px 0 0; color:#667893; font-size:12px; line-height:1.7}
+.order-scope-actions {flex-wrap:wrap}
+.order-scope-actions .link-btn {padding-left:0}
+.order-scope-modal.modal {width:min(850px,calc(100vw - 28px)); max-height:calc(100dvh - 48px); color:#536581}
+.order-scope-modal.scope-confirm {width:min(510px,calc(100vw - 28px))}
+.order-scope-modal .modal-title {min-height:64px; gap:12px}
+.order-scope-modal .modal-title h2 {font-size:16px; overflow-wrap:anywhere}
+.order-scope-modal .modal-title button {flex-shrink:0}
+.order-scope-modal .modal-body {padding-block:18px}
+.order-scope-modal fieldset {padding:0; margin:0; min-width:0; border:0}
+.order-scope-modal .system-error {margin:0 22px 10px; gap:12px}
+.order-scope-modal .system-error button {flex-shrink:0}
+.scope-context {color:#435fa8; background:#f2f6ff; border-radius:7px; padding:10px 12px; font-size:12px; line-height:1.6; margin-bottom:16px}
+.scope-toggle p {margin:12px 0; font-size:13px}
+.scope-toggle details {font-size:12px; overflow-wrap:anywhere}
+.scope-toggle summary {color:var(--blue); cursor:pointer}
+.scope-heading,.scope-shop-options button {justify-content:space-between}
+.scope-shops {margin-bottom:24px}
+.order-scope-modal small {margin-left:6px}
+.order-scope-modal input,.scope-member select {
+  min-width:0; padding:8px 10px; font-size:12px; border:1px solid #dfe5ef; border-radius:7px; background:#fff; color:var(--ink);
+}
+.order-scope-modal :is(button,input,select):focus-visible {outline:2px solid var(--blue); outline-offset:1px}
+.order-scope-modal :disabled {cursor:not-allowed; opacity:.65}
+.scope-manual {display:flex; gap:8px; margin-top:10px; flex-wrap:wrap}
+.scope-manual input {flex:1 1 150px}
+.scope-manual span {flex-basis:100%; font-size:12px; color:#af3c31}
+.scope-tags {display:flex; flex-wrap:wrap; gap:6px; margin-top:10px}
+.scope-tags button {min-width:0; max-width:100%; overflow-wrap:anywhere; background:#f0f4ff; border:1px solid #d9e2fa; color:#3159b6; font-size:12px; padding:6px 8px; border-radius:7px}
+.scope-tags button small {margin:0; color:#516fa9}
+.scope-tags button:hover {background:#e8efff}
+.scope-tags svg,.scope-shop-options svg {flex-shrink:0}
+.scope-catalog {margin-top:12px; border:1px solid var(--line); border-radius:9px}
+.scope-catalog p {padding:10px 12px; margin:0}
+.scope-search {padding:3px 12px; color:var(--muted); border-bottom:1px solid var(--line)}
+.scope-search input {width:100%; border:0; padding-inline:0}
+.scope-shop-options {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); max-height:125px; overflow:auto; padding:4px; scrollbar-width:thin}
+.scope-shop-options button {padding:9px 10px; text-align:left; border:0; border-radius:5px; background:white; color:#465976; font-size:12px; overflow-wrap:anywhere}
+.scope-shop-options button:not(:disabled):hover {background:#f2f6ff; color:#305bc9}
+.scope-shop-options button>small {max-width:50%}
+.scope-members>p {margin-bottom:12px}
+.scope-member {display:grid; grid-template-columns:minmax(120px,1fr) 128px minmax(0,2.6fr); gap:18px; align-items:center; border-top:1px solid var(--line); padding:12px 2px; font-size:12px; overflow-wrap:anywhere}
+.scope-member strong {color:#304260; font-weight:500; font-size:13px}
+.scope-identity {margin-top:4px; font-size:11px; color:#7888a3}
+.scope-grant {display:flex; flex-wrap:wrap; gap:8px 16px}
+.scope-grant label {cursor:pointer; min-width:0; gap:6px}
+.scope-grant input {flex-shrink:0; width:15px; height:15px; margin:0; accent-color:var(--blue)}
+.order-scope-modal .scope-caution {color:#925800}
+@media(max-width:680px) {
+  .order-scope-bar {padding:15px}
+  .order-scope-modal .modal-body,.order-scope-modal .modal-title,.order-scope-modal .modal-footer {padding-inline:15px}
+  .order-scope-modal .modal-footer {min-height:auto; padding-block:12px}
+  .scope-shop-options {grid-template-columns:1fr}
+  .scope-member {grid-template-columns:minmax(0,1fr) 118px; gap:8px}
+  .scope-grant {grid-column:1/-1}
+  .scope-manual input {flex-basis:100%}
+}
+
+.scope-review.modal {width:min(940px,calc(100vw - 28px))}
+.scope-review-tools,.scope-review-tools form,.scope-pagination,.scope-review-tools>div {display:flex; align-items:center; gap:8px}
+.scope-review-tools,.scope-pagination {justify-content:space-between; flex-wrap:wrap; font-size:12px}
+.scope-review-tools {margin-bottom:14px}
+.scope-review-tools>div {padding:3px; background:#f2f5fb; border-radius:8px; gap:2px}
+.scope-review-tools>div button {padding:7px 10px; color:#5d6e8b; background:transparent; border:0; border-radius:6px}
+.scope-review-tools button[aria-pressed=true] {color:var(--blue); background:#fff; box-shadow:0 1px 4px #1a324a14}
+.scope-review-tools form {width:min(100%,300px)}
+.scope-review-tools form input {flex:1}
+.scope-review .table-scroll {max-height:42dvh; scrollbar-width:thin}
+.scope-review table {border-collapse:collapse; width:100%; min-width:630px; font-size:12px}
+.scope-review tr.chosen {background:#f3f6ff}
+.scope-review th,.scope-review td {text-align:left; padding:11px 12px; border-bottom:1px solid var(--line); line-height:1.5; overflow-wrap:anywhere}
+.scope-review th {white-space:nowrap; font-weight:500; background:#f7f9fd; position:sticky; top:0}
+.scope-review th:first-child {width:36px}
+.scope-review th:nth-child(2) {width:150px}
+.scope-review td small {display:block; margin:2px 0 0}
+.scope-review input[type=checkbox] {height:15px; width:15px; margin:0; accent-color:var(--blue); cursor:pointer}
+.scope-pagination {margin-top:12px}
+.scope-review .scope-review-empty {padding:34px 0; text-align:center; background:#f8faff; border-radius:8px}
+.scope-review .scope-review-success {margin:0 24px 14px; color:#18755b}
+.scope-review-target {margin-right:auto; width:min(410px,55%)}
+.scope-review-target select {width:100%; height:36px; padding:0 8px; font-size:13px; color:var(--ink); border:1px solid #dfe5ef; background:#fff; border-radius:8px}
+.scope-review-target small {display:block; margin:6px 0 0; color:#925800}
+@media(max-width:680px) {
+  .scope-review .modal-footer {flex-wrap:wrap}
+  .scope-review-target {width:100%}
+  .scope-review .table-scroll {max-height:36dvh}
+}

@@ -11,6 +11,21 @@ test('report keys keep month, owner and customer filters separate and URL encode
  assert.notEqual(key,dashboardReportKey({month:'2026-11'}));
 });
 
+test('excluded customer names remain separate across requests, caches and old servers',async()=>{
+ const filters={month:'2026-12',excludeSam:true,excludeCustomerNames:['华东,华南','甲 & 乙']};
+ const filteredKey=dashboardReportKey(filters),params=new URLSearchParams(filteredKey);
+ assert.equal(params.get('excludeSam'),'true');
+ assert.deepEqual(params.getAll('excludeCustomerName'),filters.excludeCustomerNames);
+ assert.notEqual(filteredKey,dashboardReportKey({...filters,excludeSam:false}));
+ assert.notEqual(filteredKey,dashboardReportKey({...filters,excludeCustomerNames:['华东','华南','甲 & 乙']}));
+ const cache=createDashboardReportCache(),api=async()=>report('unfiltered');
+ await cache.read(api,key);
+ assert.equal(cache.peek(api,filteredKey),null);
+ await assert.rejects(cache.read(api,filteredKey),/未应用排除条件/);
+ assert.equal(cache.peek(api,filteredKey),null);
+ assert.equal(cache.peek(api,key).data.summary.id,'unfiltered');
+});
+
 test('fresh reports reuse only the same API and login/data scope',async()=>{
  const cache=createDashboardReportCache();let first=0,second=0;
  const a=async()=>report(++first),b=async()=>report(++second);
@@ -39,6 +54,11 @@ test('failed or malformed responses preserve the last valid report and its origi
  const initial=await cache.read(api,key);clock=50;outcome=Error('offline');
  await assert.rejects(cache.read(api,key,{force:true}),/offline/);assert.strictEqual(cache.peek(api,key).data,initial);
  outcome={summary:{},target:{},orders:[]};await assert.rejects(cache.read(api,key,{force:true}),/看板数据格式无效/);
+ for(const departmentTarget of [{},{rows:[null]}]){
+  outcome={...report(2),departmentTarget};
+  await assert.rejects(cache.read(api,key,{force:true}),/看板数据格式无效/);
+  assert.strictEqual(cache.peek(api,key).data,initial);
+ }
  clock=100;assert.equal(cache.peek(api,key).fresh,false);
  assert.equal(cache.peek(async()=>report(9),key),null);
 });

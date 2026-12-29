@@ -21,6 +21,10 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public class JushuitanCatalogJob {
   static final DateTimeFormatter FORMAT=DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+  private static final Duration INTERVAL = Duration.ofMinutes(10);
+  // Old checkpoints stored only the gateway's user-facing message, without a status code.
+  private static final Set<String> LEGACY_TRANSIENT_ERRORS = Set.of(
+      "聚水潭查询服务暂不可用，请稍后重试", "聚水潭查询连接失败，请检查网络后重试");
   private final CrmRepository db;
   private final JushuitanClient client;
   private final ObjectMapper mapper;
@@ -93,12 +97,12 @@ public class JushuitanCatalogJob {
         .put("mode",mode).put("status","RUNNING").put("phase","READ").put("from",FORMAT.format(from))
         .put("until",FORMAT.format(until)).put("cursor",FORMAT.format(mode.equals("FULL")?until:from)).put("page",1).put("processedRows",0)
         .put("verifyIndex",0).put("operator",operator).put("startedAt",clock.instant().toString()).put("leaseUntil",0);
-    if(previous!=null)for(String key:List.of("watermark","lastFullCompletedAt","lastVerifiedAt"))if(previous.has(key))job.set(key,previous.path(key));
+    if(previous!=null)for(String key:List.of("watermark","lastFullCompletedAt","lastVerifiedAt","catalogRevision"))if(previous.has(key))job.set(key,previous.path(key));
     var verify=job.putArray("verifySkus");
     boolean verifyNeeded=mode.equals("FULL")||previous==null||clock.millis()-previous.path("lastVerifiedAt").asLong()>86400000L;
     if(verifyNeeded) {
       var skus=new TreeSet<String>();
-      for(var p:db.state(false).path("products"))if(p.path("source").asText().equals("jushuitan")&&p.path("jstEnvironment").asText().equals(environment))skus.add(p.path("jstSku").asText());
+      for(var p:db.products())if(p.path("source").asText().equals("jushuitan")&&p.path("jstEnvironment").asText().equals(environment))skus.add(p.path("jstSku").asText());
       skus.forEach(verify::add);
       job.put("willVerify",true);
     }
@@ -108,19 +112,53 @@ public class JushuitanCatalogJob {
     actor.require("business.write");
     tx.executeWithoutResult(s->{
       var job=load(true);require(job!=null,"暂无商品同步任务");
-      if(action.equals("pause")) {require(job.path("status").asText().equals("RUNNING"),"当前任务未在运行");job.put("status","PAUSED");}
-      else if(action.equals("resume")) {require(Set.of("PAUSED","FAILED").contains(job.path("status").asText()),"当前任务无需继续");job.put("status","RUNNING");job.remove("error");}
+      if(action.equals("pause")) {
+        require(job.path("status").asText().equals("RUNNING") || awaitingRetry(job),"当前任务未在运行");
+        job.put("status","PAUSED");
+      }
+      else if(action.equals("resume")) {require(Set.of("PAUSED","FAILED").contains(job.path("status").asText()),"当前任务无需继续");job.put("status","RUNNING");}
       else throw new ApiException("同步操作无效");
+      clearFailure(job);
       job.put("leaseUntil",0);job.remove("owner");store(job);
     });return status();
   }
+
+  private static boolean awaitingRetry(JsonNode job) {
+    return "FAILED".equals(job.path("status").asText()) &&
+        (job.hasNonNull("nextRetryAt") || LEGACY_TRANSIENT_ERRORS.contains(job.path("error").asText()));
+  }
+
+  private static void clearFailure(ObjectNode job) {
+    job.remove(List.of("error", "retryCount", "nextRetryAt"));
+  }
+
+  private void recordFailure(ObjectNode job, Exception error) {
+    int previous = job.path("retryCount").asInt();
+    clearFailure(job);
+    job.put("status", "FAILED").put("error", error instanceof ApiException ? error.getMessage() : "同步暂未完成，断点已保留，请继续同步");
+    // The query client maps transport failures to 502, and configuration or authorization errors to 503.
+    if (error instanceof ApiException api && (api.status() == 502 || api.status() == 429 || api.status() == 504)) {
+      long minutes = Math.min(INTERVAL.toMinutes(), 1L << Math.min(previous, 4));
+      job.put("retryCount", previous + 1).put("nextRetryAt", clock.millis() + Duration.ofMinutes(minutes).toMillis());
+    }
+  }
+
   private ObjectNode claim() {
     return tx.execute(s->{
       var job=load(true);if(job==null)return null;
-      if(job.path("status").asText().equals("COMPLETE")&&clock.millis()-job.path("completedMillis").asLong()>=600000L) {
-        job=newJob("INCREMENTAL",LocalDateTime.parse(job.path("watermark").asText(),FORMAT).minusMinutes(5),now(),"系统自动同步",job);
+      if (job.path("leaseUntil").asLong() > clock.millis()) return null;
+      if ("COMPLETE".equals(job.path("status").asText())) {
+        // A resumed job can finish an old time range today. Catch up from its watermark immediately.
+        var watermark = LocalDateTime.parse(job.path("watermark").asText(), FORMAT);
+        var end = now();
+        if (watermark.plus(INTERVAL).isAfter(end)) return null;
+        job=newJob("INCREMENTAL",watermark.minusMinutes(5),end,"系统自动同步",job);
+      } else if (awaitingRetry(job)) {
+        if (job.path("nextRetryAt").asLong() > clock.millis()) return null;
+        job.put("status", "RUNNING");
+        job.remove(List.of("nextRetryAt", "error"));
       }
-      if(!job.path("status").asText().equals("RUNNING")||job.path("leaseUntil").asLong()>clock.millis())return null;
+      if(!job.path("status").asText().equals("RUNNING"))return null;
       job.put("owner",owner).put("claim",UUID.randomUUID().toString()).put("leaseUntil",clock.millis()+120000L);store(job);return job.deepCopy();
     });
   }
@@ -143,27 +181,67 @@ public class JushuitanCatalogJob {
         boolean verify=claimed.path("phase").asText().equals("VERIFY");
         require(!verify||!data.path("has_next").asBoolean(),"SKU核对返回额外分页，已保留断点");
         if(!rows.isEmpty()||verify) {
-          var state=db.state(true);require(state.isObject(),"CRM业务数据未初始化");
-          ObjectNode next=state.deepCopy();var scope=new HashSet<String>();
+          var scope=new HashSet<String>();
           if(verify)for(String sku:params.get("sku_ids").toString().split(","))scope.add(sku);
           else for(var row:rows)scope.add(row.path("sku_id").asText());
-          next.set("products",JushuitanCatalog.merge(mapper,next.path("products"),rows,environment,scope));
-          next.put("productSource","jushuitan").put("productsSyncedAt",clock.instant().toString()).put("revision",state.path("revision").asLong()+1);
-          db.state(next);current.put("catalogRevision",next.path("revision").asLong());
+          if (verify) for (var row : rows)
+            require(scope.contains(row.path("sku_id").asText()), "SKU核对返回了未请求的商品，已保留断点");
+          syncPage(current, rows, scope);
         }
         advance(current,data.path("has_next").asBoolean(),rows.size(),clock);
+        clearFailure(current);
         current.put("leaseUntil",0);current.remove("owner");store(current);
       });
     } catch(Exception error) {
       boolean interrupted=Thread.interrupted();
       try {
         tx.executeWithoutResult(s->{var current=load(true);if(!sameLease(current,claimed))return;
-          if(!interrupted) current.put("status","FAILED").put("error",error instanceof ApiException?error.getMessage():"同步暂未完成，断点已保留，请继续同步");
+          if(!interrupted) recordFailure(current, error);
           // A normal service shutdown is resumable work, not a permanent failed job.
           current.put("leaseUntil",0);current.remove("owner");store(current);});
       } finally {if(interrupted)Thread.currentThread().interrupt();}
     }
   }
+
+  private void syncPage(ObjectNode job, ArrayNode rows, Set<String> scope) {
+    // Keep the comparison and any subsequent write under the same lock. Unchanged verification
+    // batches should not load order history, invalidate editors or rewrite the entire business state.
+    db.lockState();
+    var products = db.products();
+    require(products.isArray(), "CRM 商品目录暂不可用，已保留断点");
+    var projected = JushuitanCatalog.merge(mapper, products, rows, environment, scope);
+    if (sameProducts(products, projected)) return;
+
+    // Merge against the original JSON, preserving the representation of fields outside this page.
+    var state = db.state(true);
+    require(state.isObject(), "CRM业务数据未初始化");
+    var next = (ObjectNode) state;
+    next.set("products", JushuitanCatalog.merge(mapper, state.path("products"), rows, environment, scope));
+    next.put("productSource", "jushuitan").put("productsSyncedAt", clock.instant().toString())
+        .put("revision", state.path("revision").asLong() + 1);
+    db.state(next);
+    job.put("catalogRevision", next.path("revision").asLong());
+  }
+
+  private static boolean sameProducts(JsonNode previous, ArrayNode projected) {
+    if (previous.size() != projected.size()) return false;
+    var byId = new HashMap<String, JsonNode>();
+    for (var product : previous) {
+      String id = product.path("id").asText("");
+      if (id.isBlank() || byId.put(id, product) != null) return false;
+    }
+    for (var product : projected) {
+      var old = byId.remove(product.path("id").asText());
+      if (old == null) return false;
+      // The merge moves refreshed rows to the front and stamps them even when nothing changed.
+      var candidate = (ObjectNode) product;
+      if (old.has("syncedAt")) candidate.set("syncedAt", old.get("syncedAt"));
+      else candidate.remove("syncedAt");
+      if (!candidate.equals(old)) return false;
+    }
+    return true;
+  }
+
   static Map<String,Object> parameters(JsonNode job) {
     if(job.path("phase").asText().equals("VERIFY")) {
       var skus=new ArrayList<String>();int start=job.path("verifyIndex").asInt();

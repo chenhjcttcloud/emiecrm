@@ -23,7 +23,7 @@ public final class FeishuSalesApprovalForm {
       Map.entry("订单编号", "id"), Map.entry("CRM订单编号", "id"), Map.entry("订单类型", "type"),
       Map.entry("签单人", "owner"), Map.entry("客户名称", "customer"), Map.entry("客户", "customer"),
       Map.entry("订单总额", "total"), Map.entry("订单总金额", "total"), Map.entry("总金额", "total"),
-      Map.entry("预收款金额", "total"), Map.entry("应付金额", "total"), Map.entry("备注", "note"),
+      Map.entry("预收款金额", "total"), Map.entry("应付金额", "total"), Map.entry("运费", "freight"), Map.entry("备注", "note"),
       Map.entry("订单产品明细", "items"), Map.entry("产品明细", "items"), Map.entry("商品清单", "items"),
       Map.entry("收货人", "recipientName"), Map.entry("收货电话", "recipientPhone"), Map.entry("收货地址", "recipientAddress"));
   private static final Map<String, String> LINE_FIELDS = Map.ofEntries(
@@ -35,14 +35,102 @@ public final class FeishuSalesApprovalForm {
 
   private FeishuSalesApprovalForm() {}
 
-  /** A separate amendment of an existing credit contract; never a new shipping instruction. */
+  /** A signer-initiated proposal can precede any matching change in the warehouse system. */
+  static ArrayNode buildOrderEdit(ObjectMapper mapper, JsonNode definition, JsonNode before, JsonNode candidate,
+      JsonNode products, String reason, String ownerOpenId, boolean erpBound) {
+    require(JushuitanCreditPushPolicy.ordinary(candidate) && before.path("id").equals(candidate.path("id")),
+        "请核对原销售订单及修改内容");
+    require(!reason.isBlank() && reason.length() <= 200, "请填写变更原因（不超过200字）");
+    var total = decimal(candidate.path("total"), "修改后应付金额", MAX_MONEY, 2);
+    var freight = BusinessService.freight(candidate);
+    var discount = candidate.has("freeAmount") ? decimal(candidate.path("freeAmount"), "订单优惠", MAX_MONEY, 2)
+        : BigDecimal.ZERO;
+    // The original sales template validates goods + freight. Show the order-level discount separately.
+    ObjectNode sale = candidate.deepCopy();
+    sale.remove("freeAmount");
+    sale.put("total", total.add(discount));
+    ObjectNode input = sale.path("approvalDraft").isObject() ? sale.path("approvalDraft").deepCopy() : mapper.createObjectNode();
+    var discounts = input.putArray("discounts");
+    sale.path("items").forEach(ignored -> discounts.add(0));
+    var form = build(mapper, definition, sale, products, input, ownerOpenId);
+    var catalog = new HashMap<String, JsonNode>();
+    products.forEach(product -> catalog.put(product.path("id").asText(), product));
+    String note = "CRM 销售订单修改审批 · " + OrderNumbers.display(before)
+        + "\n原订单审批和实际收款记录保留。"
+        + (erpBound ? "审批通过且聚水潭订单核对一致后，更新执行明细和应收。不会自动取消或重推订单。"
+            : "审批通过并核对原单后，更新商品明细和应收。不会自动发货。")
+        + "\n修改原因：" + reason
+        + "\n修改前商品" + orderEditLines(before, catalog)
+        + "\n原运费 " + BusinessService.freight(before).toPlainString() + " 元，原应付 "
+        + decimal(before.path("total"), "原应付金额", MAX_MONEY, 2).toPlainString() + " 元"
+        + "\n修改后商品" + orderEditLines(candidate, catalog)
+        + "\n商品小计 " + total.add(discount).subtract(freight).toPlainString() + " 元，运费 " + freight.toPlainString()
+        + " 元，订单优惠不变 " + discount.toPlainString() + " 元"
+        + "\n修改后应付 " + total.toPlainString() + " 元，实际已收 "
+        + decimal(candidate.path("paid"), "实际已收金额", MAX_MONEY, 2).toPlainString() + " 元";
+    require(note.length() <= 5000, "商品修改对照超过飞书备注长度，请核对明细及修改原因");
+    boolean noted = false;
+    for (var widget : widgets(mapper, definition)) {
+      String key = FIELDS.get(widget.path("name").asText().strip());
+      for (var field : form) if (widget.path("id").equals(field.path("id"))) {
+        if ("total".equals(key)) ((ObjectNode) field).put("value", total);
+        if ("note".equals(key)) {
+          ((ObjectNode) field).put("value", note);
+          noted = true;
+        }
+      }
+    }
+    require(noted, "飞书审批模板须包含备注以展示订单修改前后明细");
+    return form;
+  }
+
+  private static String orderEditLines(JsonNode order, Map<String, JsonNode> catalog) {
+    var lines = new StringBuilder();
+    for (var line : order.path("items")) {
+      String id = line.path("product").asText();
+      var product = catalog.getOrDefault(id, line);
+      lines.append("\n").append(product.path("name").asText(id)).append("（")
+          .append(product.path("jstSku").asText(line.path("sku").asText(id))).append("） × ")
+          .append(decimal(line.path("qty"), "数量", MAX_QUANTITY, 6).toPlainString()).append("，单价 ")
+          .append(decimal(line.path("price"), "商品单价", MAX_MONEY, 6).toPlainString()).append(" 元");
+    }
+    require(!lines.isEmpty(), "订单缺少可核对的商品明细");
+    return lines.toString();
+  }
+
+  /** Displays an ERP observation or a proposed CRM action without dispatching a shipping instruction. */
   public static ArrayNode buildExternalChange(ObjectMapper mapper, JsonNode definition, JsonNode beforeOrder,
       JsonNode effectiveOrder, JsonNode products, JsonNode change, String ownerOpenId) {
-    require("销售订单".equals(effectiveOrder.path("type").asText())
-        && effectiveOrder.path("approvalDraft").path("creditFulfillment").asBoolean(), "仅账期销售订单可发起变更审批");
+    String mode = change.path("approvalMode").asText("EXECUTION");
+    boolean credit = effectiveOrder.at("/approvalDraft/creditFulfillment").asBoolean();
+    boolean shipmentAction = "SHIPMENT_ACTION".equals(mode);
+    var before = change.path("before");
+    var after = change.path("after");
+    require(JushuitanCreditPushPolicy.ordinary(effectiveOrder)
+        && !mode.equals(credit ? "FULL_PAYMENT" : "EXECUTION"), "变更审批方式与原销售订单不一致");
+    String effect = switch (mode) {
+      case "EXECUTION" -> "审批通过后只更新CRM当前执行内容与应收。实收不变，不登记补收，不再次推送聚水潭。";
+      case "FULL_PAYMENT" -> "审批通过后仍须在 CRM 确认采纳变更。如有差额，须先实际补收或退款并登记流水。审批不自动更改实收。";
+      case "REMARK_ONLY" -> "订单已有出库记录。审批通过后仅采纳发货备注，商品、收货资料、应收和实收均不变。";
+      case "REVIEW_ONLY" -> "订单已有出库记录。审批通过仅记录核对结果，不自动修改执行内容、应收或实收。请与仓库和财务核实发货、售后及退款事项。";
+      case "SHIPMENT_ACTION" -> {
+        String label = change.path("actionLabel").asText("").strip();
+        require(!label.isBlank() && before.path("wms_co_id").asLong() > 0 && after.path("wms_co_id").asLong() > 0,
+            "发货变更申请缺少操作或仓库编号");
+        yield label + "\n此申请由 CRM 发起，审批通过后仍需在发货详情执行，不自动修改实际收款。"
+            + "\n变更前仓库 " + before.path("wms_co_id").asText() + "，变更后仓库 " + after.path("wms_co_id").asText();
+      }
+      default -> throw new ApiException("无法识别变更审批方式，请重新核对");
+    };
     var total = decimal(effectiveOrder.path("total"), "变更后应付金额", MAX_MONEY, 2);
-    var freight = decimal(effectiveOrder.path("freight"), "运费", MAX_MONEY, 2);
-    var discount = decimal(effectiveOrder.path("freeAmount"), "订单优惠", MAX_MONEY, 2);
+    var paid = decimal(effectiveOrder.path("paid"), "实际已收金额", MAX_MONEY, 2);
+    // Original contracts may omit freight and discount fields. Preserve the contract in these modes.
+    var costs = shipmentAction || mode.equals("REMARK_ONLY") ? after : effectiveOrder;
+    var freight = shipmentAction && !costs.has("freight") ? BigDecimal.ZERO
+        : decimal(costs.path("freight"), "运费", MAX_MONEY, 2);
+    String discountField = costs == after ? "free_amount" : "freeAmount";
+    var discount = shipmentAction && !costs.has(discountField) ? BigDecimal.ZERO
+        : decimal(costs.path(discountField), "订单优惠", MAX_MONEY, 2);
     BigDecimal subtotal = BigDecimal.ZERO;
     for (var line : effectiveOrder.path("items"))
       subtotal = subtotal.add(decimal(line.path("qty"), "商品数量", MAX_QUANTITY, 6)
@@ -56,40 +144,73 @@ public final class FeishuSalesApprovalForm {
 
     // Reuse the validated product widgets without inventing an inventory SKU for freight.
     ObjectNode merchandise = effectiveOrder.deepCopy();
+    merchandise.remove(List.of("freight", "freeAmount"));
     merchandise.put("total", subtotal);
     merchandise.withObject("approvalDraft").put("creditFulfillment", false);
-    ObjectNode input = effectiveOrder.path("approvalDraft").deepCopy();
-    input.put("recipientAddress", JushuitanCreditPushPolicy.fullAddress(effectiveOrder.path("approvalDraft")));
+    ObjectNode input = merchandise.withObject("approvalDraft").deepCopy();
+    // Manual shipment data may only exist in the ERP request. Fill approval widgets without editing the contract.
+    if (!credit || shipmentAction || "REMARK_ONLY".equals(mode)) ExternalCreditChange.copyRecipient(input, after);
+    String recipientAddress = JushuitanCreditPushPolicy.fullAddress(input);
+    input.put("recipientAddress", recipientAddress);
     var discounts = input.putArray("discounts");
     effectiveOrder.path("items").forEach(ignored -> discounts.add(BigDecimal.ZERO));
     var form = build(mapper, definition, merchandise, products, input, ownerOpenId);
-    String note = "账期订单变更审批（原订单审批和真实收款记录保留）\nCRM 订单：" + OrderNumbers.display(effectiveOrder)
+    String note = (credit ? "账期" : "全款") + "订单变更审批（原订单审批和真实收款记录保留）\n" + effect
+        + "\nCRM 订单：" + OrderNumbers.display(effectiveOrder)
         + "\n变更编号：" + change.path("id").asText() + "\n差异版本：" + change.path("fingerprint").asText()
         + "\n变更前应付：" + beforeOrder.path("total").asText() + " 元；变更后应付：" + total.toPlainString() + " 元"
+        + "\n实际已收 " + paid.toPlainString() + " 元"
+        + "\n变更前商品" + changeItems(before)
+        + "\n变更后商品" + changeItems(after)
         + "\n商品小计：" + subtotal.toPlainString() + " 元；运费：" + freight.toPlainString()
         + " 元；订单优惠：" + discount.toPlainString() + " 元"
         + "\n原运费：" + change.path("before").path("freight").asText("0")
         + " 元；原订单优惠：" + change.path("before").path("free_amount").asText("0") + " 元"
         + "\n原收货人：" + change.path("before").path("receiver_name").asText()
-        + "；现收货人：" + effectiveOrder.path("approvalDraft").path("recipientName").asText()
-        + "\n现收货电话：" + effectiveOrder.path("approvalDraft").path("recipientPhone").asText()
+        + "；现收货人：" + input.path("recipientName").asText()
+        + "\n原收货电话 " + phone(before)
+        + "\n现收货电话：" + input.path("recipientPhone").asText()
+        + (!before.path("receiver_phone").equals(after.path("receiver_phone"))
+            ? "\n原固定电话 " + textOrEmpty(before.path("receiver_phone")) + "，现固定电话 " + textOrEmpty(after.path("receiver_phone")) : "")
         + "\n原收货地址：" + change.path("before").path("receiver_state").asText()
         + change.path("before").path("receiver_city").asText() + change.path("before").path("receiver_district").asText()
         + change.path("before").path("receiver_address").asText()
-        + "\n现收货地址：" + JushuitanCreditPushPolicy.fullAddress(effectiveOrder.path("approvalDraft"))
+        + "\n现收货地址：" + recipientAddress
+        + "\n原发货备注 " + textOrEmpty(before.path("remark"))
+        + "\n现发货备注 " + textOrEmpty(after.path("remark"))
         + "\n申请说明：" + change.path("reason").asText()
-        + "\n审批通过后只更新CRM当前执行内容与应收；实收不变，不登记补收，不再次推送聚水潭。"
-        + "\n商品单价为聚水潭当前执行价，运费和订单优惠独立列示。"
-        + (effectiveOrder.path("note").asText().isBlank() ? "" : "\n聚水潭当前备注：" + effectiveOrder.path("note").asText());
+        + (shipmentAction ? "\n变更后商品和收货资料为申请内容，以审批通过后的执行结果为准。"
+            : "\n商品单价为聚水潭当前执行价，运费和订单优惠独立列示。");
     require(note.length() <= 5000, "变更说明过长，请先核对收货信息或备注");
     for (var widget : widgets(mapper, definition)) {
       String key = FIELDS.get(widget.path("name").asText().strip());
       for (var value : form) if (widget.path("id").equals(value.path("id"))) {
         if ("total".equals(key)) ((ObjectNode) value).put("value", total);
+        if ("freight".equals(key)) ((ObjectNode) value).put("value", freight);
         if ("note".equals(key)) ((ObjectNode) value).put("value", note);
       }
     }
     return form;
+  }
+
+  private static String changeItems(JsonNode side) {
+    var lines = new StringBuilder();
+    for (var item : side.path("items")) {
+      lines.append("\n").append(item.path("sku_id").asText()).append(" × ").append(item.path("qty").asText())
+          .append("，单价 ").append(item.path("price").asText()).append(" 元，金额 ")
+          .append(item.path("amount").asText()).append(" 元");
+    }
+    require(!lines.isEmpty(), "变更审批缺少商品对照明细，请重新核对");
+    return lines.toString();
+  }
+
+  private static String phone(JsonNode info) {
+    return info.path("receiver_mobile").asText().isBlank()
+        ? info.path("receiver_phone").asText() : info.path("receiver_mobile").asText();
+  }
+
+  private static String textOrEmpty(JsonNode field) {
+    return field.asText("").isBlank() ? "（空）" : field.asText();
   }
 
   static boolean usesDedicatedPrepaymentForm(ObjectMapper mapper, JsonNode definition) {
@@ -109,6 +230,10 @@ public final class FeishuSalesApprovalForm {
 
   private static ArrayNode build(ObjectMapper mapper, JsonNode definition, JsonNode order, JsonNode products,
       JsonNode input, String ownerOpenId, boolean settlementSummary) {
+    boolean domesticSale = !settlementSummary && JushuitanCreditPushPolicy.ordinary(order);
+    var freight = BusinessService.freight(order);
+    require(domesticSale || freight.signum() == 0, "仅普通国内销售订单可填写运费");
+    if (domesticSale) require(!order.hasNonNull("freeAmount"), "聚水潭执行版本的订单优惠须通过变更审批核对");
     if (JushuitanDocumentService.isSettlement(order))
       return buildSettlement(mapper, definition, order, ownerOpenId);
     boolean prepayment = "预收款订单".equals(order.path("type").asText());
@@ -146,6 +271,8 @@ public final class FeishuSalesApprovalForm {
     if (logistics != null && logistics.carrier())
       require(mapped.contains("note"), "所选计划物流需在飞书审批备注中展示，请管理员核对模板");
     var total = decimal(order.path("total"), "订单金额", MAX_MONEY, 2);
+    if (freight.signum() > 0)
+      require(mapped.contains("freight") || mapped.contains("note"), "飞书审批模板须包含运费或备注，以展示客户承担的运费");
     var lines = order.path("items");
     require(lines.isArray() && (prepayment || !lines.isEmpty()), "订单产品明细无效");
     var catalog = new HashMap<String, JsonNode>();
@@ -157,7 +284,8 @@ public final class FeishuSalesApprovalForm {
       require(qty.signum() > 0, "商品数量必须大于零");
       sum = sum.add(qty.multiply(decimal(line.path("price"), "销售价", MAX_MONEY, 6)));
     }
-    if (!prepayment) require(sum.setScale(2, RoundingMode.HALF_UP).compareTo(total) == 0, "订单总额与商品小计不一致");
+    var subtotal = sum.setScale(2, RoundingMode.HALF_UP);
+    if (!prepayment) require(subtotal.add(freight).compareTo(total) == 0, "订单总额与商品小计加运费不一致");
     var form = mapper.createArrayNode();
     for (var widget : widgets) {
       String key = FIELDS.get(widget.path("name").asText().strip());
@@ -210,6 +338,10 @@ public final class FeishuSalesApprovalForm {
           value(form, widget).set("value", details);
         }
         case "total" -> writeNumber(form, widget, total);
+        case "freight" -> {
+          if (domesticSale) writeNumber(form, widget, freight);
+          else requireOptional(widget);
+        }
         case "type" -> {
           if ("radioV2".equals(widget.path("type").asText())) {
             String selected = null;
@@ -231,6 +363,9 @@ public final class FeishuSalesApprovalForm {
         case "id" -> writeText(form, widget, OrderNumbers.display(order));
         case "note" -> writeText(form, widget, "CRM 订单：" + OrderNumbers.display(order)
             + (OrderNumbers.display(order).equals(order.path("id").asText()) ? "" : "\n内部记录ID：" + order.path("id").asText())
+            + (freight.signum() > 0 ? "\n商品小计：" + subtotal.toPlainString() + " 元；运费：" + freight.toPlainString()
+                + " 元；应付金额：" + total.toPlainString() + " 元"
+                + "\n聚水潭运费处理：" + FreightMode.label(order) : "")
             + (warehouse.selected() ? "\n计划发货仓库：" + warehouse.name() + "（" + warehouse.id() + "）" : "")
             + (logisticsPlan ? "\n计划物流：" + (logistics.carrier() ? logistics.company() + "（" + logistics.code() + "）" : "由仓库安排") : "")
             + (credit ? "\n聚水潭推送店铺：" + order.path("approvalDraft").path("shopName").asText("未选择")

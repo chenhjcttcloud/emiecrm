@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeDashboardFilters,shiftDashboardMonth,targetProgress,dashboardTargetAchievedAmount,validTargetAmount,dashboardMoney,dashboardDetailRows,currentDashboardMonth,sumDashboardMoney,summarizeSalesTargets} from '../src/dashboardModel.js';
+import {normalizeDashboardExclusions,normalizeDashboardFilters,shiftDashboardMonth,targetProgress,dashboardTargetAchievedAmount,validTargetAmount,dashboardMoney,dashboardDetailRows,currentDashboardMonth,sumDashboardMoney,summarizeSalesTargets} from '../src/dashboardModel.js';
 
 test('month shortcuts cross years and stop at the supported bounds',()=>{
   assert.equal(shiftDashboardMonth('2026-01',-1),'2025-12');
@@ -15,6 +15,16 @@ test('stored filters are validated and do not accept arbitrary month formats',()
   for(const month of ['2026-13','2026-1','1999-12','2026-11-01',42])assert.equal(normalizeDashboardFilters({month}).month,currentDashboardMonth());
   assert.deepEqual(normalizeDashboardFilters({month:'2026-11',owner:'小王',customerId:'c1'}),{month:'2026-11',owner:'小王',customerId:'c1'});
   assert.equal(normalizeDashboardFilters({owner:'x'.repeat(500)}).owner.length,191);
+});
+
+test('local exclusion preferences are opt-in and preserve literal customer name fragments',()=>{
+ const empty={excludeSam:false,excludeCustomerNames:[]};
+ assert.deepEqual(normalizeDashboardExclusions(null),empty);
+ assert.deepEqual(normalizeDashboardExclusions({excludeSam:'true',excludeCustomerNames:'客户'}),empty);
+ const names=['  ＡＢＣ  ','abc','Sam‘s',"sam's",'华东,华南','',null,{},'a'.repeat(49)];
+ assert.deepEqual(normalizeDashboardExclusions({excludeSam:true,excludeCustomerNames:names}),
+  {excludeSam:true,excludeCustomerNames:['ＡＢＣ','Sam‘s','华东,华南']});
+ assert.equal(normalizeDashboardExclusions({excludeCustomerNames:Array.from({length:20},(_,i)=>String(i))}).excludeCustomerNames.length,12);
 });
 
 test('target distinguishes missing, explicit zero, filtered and exceeded goals',()=>{

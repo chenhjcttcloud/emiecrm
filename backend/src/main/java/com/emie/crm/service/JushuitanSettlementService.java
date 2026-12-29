@@ -5,6 +5,7 @@ import static com.emie.crm.common.exception.ApiException.require;
 import com.emie.crm.common.exception.ApiException;
 import com.emie.crm.repository.CrmRepository;
 import com.emie.crm.security.Actor;
+import com.emie.crm.service.JushuitanDocumentService.SettlementBuyer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
@@ -38,6 +39,7 @@ public class JushuitanSettlementService {
   public List<JushuitanDocumentService.Sale> candidates(JsonNode body, Actor actor) {
     actor.require("business.read");
     actor.require("business.write");
+    documents.requireShop(JushuitanDocumentService.shopIdentifier(body.path("shopId")), actor);
     var period = period(body);
     var start = date(period.path("periodStart").asText());
     var end = date(period.path("periodEnd").asText());
@@ -45,17 +47,24 @@ public class JushuitanSettlementService {
     var searchEnd = date(body.path("searchEnd").asText(end.toString()));
     require(!searchStart.isBefore(start) && !searchEnd.isAfter(end) && !searchEnd.isBefore(searchStart)
         && searchEnd.isBefore(searchStart.plusDays(31)), "查询日期须在发货账期内，每次最多查询31天");
-    return documents.settlementCandidates(body.path("shopId"), searchStart, searchEnd);
+    return documents.settlementCandidates(body.path("shopId"), searchStart, searchEnd, buyer(body));
   }
 
   public Preview preview(JsonNode body, Actor actor) {
     actor.require("business.read");
     actor.require("business.write");
-    return verify(body.path("sales"), period(body));
+    documents.requireSaleShops(body.path("sales"), actor);
+    return verify(body.path("sales"), period(body), buyer(body));
   }
 
-  private Preview verify(JsonNode requested, ObjectNode period) {
-    var sales = documents.verifySales(requested);
+  private SettlementBuyer buyer(JsonNode body) {
+    String customerId = body.path("customerId").asText("");
+    require(!customerId.isBlank(), "请选择付款客户");
+    return documents.settlementBuyer(db.customers(), customerId);
+  }
+
+  private Preview verify(JsonNode requested, ObjectNode period, SettlementBuyer buyer) {
+    var sales = documents.verifySales(requested, buyer);
     JushuitanDocumentService.requireSettlementPeriod(sales, period);
     return new Preview(sales, JushuitanDocumentService.totalAmount(sales));
   }
@@ -67,18 +76,21 @@ public class JushuitanSettlementService {
     require(requestId.matches("[A-Za-z0-9_-]{16,128}"), "审批提交请求编号缺失或无效，请重新打开结算补录");
     String id = "JS-" + requestId;
     var existing = approvals.existingSettlement(id, requestId, actor);
-    if (existing != null) return existing;
+    if (existing != null) {
+      JushuitanOrderAccess.requireOrder(existing.path("state"), id, actor);
+      return existing;
+    }
+    documents.requireSaleShops(body.path("sales"), actor);
     var prepared = approvals.prepareSettlement(actor);
     require(body.path("customerConfirmed").isBoolean() && body.path("customerConfirmed").asBoolean(),
         "请确认所有销售单均属于所选付款客户");
     var period = period(body);
     var total = amount(body.path("total"));
-    String customerId = body.path("customerId").asText();
-    require(!customerId.isBlank(), "请选择付款客户");
+    var buyer = buyer(body);
     String note = body.path("note").asText().trim();
     String adjustment = body.path("adjustmentReason").asText().trim();
     require(note.length() <= 500 && adjustment.length() <= 500, "备注及差额说明最多500字");
-    var verified = verify(body.path("sales"), period);
+    var verified = verify(body.path("sales"), period, buyer);
     var expected = body.path("expectedErpAmount");
     require(verified.erpAmount() == null ? expected.isNull()
         : expected.isNumber() && expected.decimalValue().compareTo(verified.erpAmount()) == 0,
@@ -87,27 +99,33 @@ public class JushuitanSettlementService {
         || !adjustment.isBlank(), "请填写结算金额与聚水潭合计的差额说明");
     period.put("adjustmentReason", adjustment);
     period.put("erpAmount", verified.erpAmount());
+    documents.bindSettlementShops(period, verified.sales());
 
     var result = transactions.execute(transaction -> {
       var state = db.state(true);
       require(state.isObject() && state.path("orders").isArray(), "请先初始化 CRM 业务数据");
       var duplicate = approvals.existingSettlement(state, id, requestId, prepared.openId());
-      if (duplicate != null) return duplicate;
-      JsonNode customer = null;
-      for (var item : state.path("customers")) {
-        if (item.path("id").asText().equals(customerId)) {
-          customer = item;
-          break;
-        }
+      if (duplicate != null) {
+        JushuitanOrderAccess.requireOrder(state, id, actor);
+        return duplicate;
       }
-      require(customer != null, "付款客户不存在，请刷新重试");
+      if (!buyer.equals(documents.settlementBuyer(state.path("customers"), buyer.customerId())))
+        throw new ApiException(409, "付款客户或聚水潭买家关联已更新，请重新查询");
       var next = (ObjectNode) state.deepCopy();
       String now = CrmRepository.now();
-      var profiles = db.rows("SELECT display_name FROM user_profiles WHERE name=?", actor.name());
-      String owner = profiles.isEmpty() ? actor.name() : profiles.getFirst().get("display_name").toString();
+      String owner;
+      if (body.has("owner")) {
+        var selected = body.path("owner");
+        require(selected.isTextual() && !selected.asText().isBlank() && selected.asText().strip().length() <= 100,
+            "请选择有效签单人");
+        owner = selected.asText().strip();
+      } else {
+        var profiles = db.rows("SELECT display_name FROM user_profiles WHERE name=?", actor.name());
+        owner = profiles.isEmpty() ? actor.name() : profiles.getFirst().get("display_name").toString();
+      }
       var order = db.object().put("id", id).put("type", "销售订单")
           .put("source", JushuitanDocumentService.SETTLEMENT_SOURCE)
-          .put("customerId", customerId).put("customer", customer.path("name").asText())
+          .put("customerId", buyer.customerId()).put("customer", buyer.name())
           .put("owner", owner).put("note", note).put("paid", 0).put("total", total)
           .put("approvalRequestId", requestId)
           .put("status", "审批中").put("created", now).put("updated", now);
@@ -159,11 +177,9 @@ public class JushuitanSettlementService {
     }
   }
 
-  static String receivedOn(String value, JsonNode order) {
+  static String receivedOn(String value) {
     LocalDate received = date(value);
-    LocalDate start = date(order.path("settlement").path("periodStart").asText());
-    require(!received.isBefore(start) && !received.isAfter(LocalDate.now(SHANGHAI)),
-        "到账日期须在结算开始日与今天之间");
+    require(!received.isAfter(LocalDate.now(SHANGHAI)), "到账日期不能晚于今天");
     return received.toString();
   }
 

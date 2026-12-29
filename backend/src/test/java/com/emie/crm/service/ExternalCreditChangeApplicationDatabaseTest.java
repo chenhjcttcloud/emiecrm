@@ -5,6 +5,14 @@ import static org.mockito.Mockito.*;
 
 import com.emie.crm.common.exception.ApiException;
 import com.emie.crm.repository.CrmRepository;
+import com.emie.crm.security.Actor;
+import com.emie.crm.security.AuthService;
+import com.emie.crm.security.FeishuApprovalClient;
+import com.emie.crm.security.ShopScope;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import java.util.Map;
+import java.util.Set;
+import org.springframework.core.task.AsyncTaskExecutor;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -14,6 +22,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -119,5 +129,696 @@ class ExternalCreditChangeApplicationDatabaseTest {
     }
     assertEquals(8, db.state(false).path("revision").asInt()); assertEquals(1, shipment().path("externalChanges").size());
     assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM receipts", Integer.class));
+  }
+
+  private ObjectNode observed(boolean financial) {
+    var record = (ObjectNode)shipment();
+    record.put("status",financial ? "PARTIAL" : "SHIPPED");
+    var remote = ((ObjectNode)record.path("request")).deepCopy().put("o_id",123).put("status", "Sent");
+    if (financial) {
+      remote.put("pay_amount",200);
+      ((ObjectNode) remote.at("/items/0")).put("qty",2).put("amount",200);
+      ((ObjectNode)original.at("/orders/0")).put("paid",1000);
+      jdbc.update("UPDATE state SET payload=? WHERE id=1",db.encode(original));
+      approval.set("originalOrderSnapshot",original.at("/orders/0").deepCopy());
+      approval.put("paidSnapshot",1000);
+    } else remote.put("remark", "仅变更发货备注");
+    var observation = record.putObject("lastExternalObservation");
+    observation.putArray("outbounds").addObject().put("io_id",999);
+    var orders = observation.putArray("orders").add(remote);
+    var diff = JushuitanOrderDifference.detect(mapper,record,orders,original.path("products"),"sandbox");
+    diff.put("id","EXT-fixture").put("fingerprint","fixture-fingerprint");
+    record.set("externalDifference",diff);
+    var proposal = ExternalCreditChange.proposal(mapper,record,original,"sandbox");
+    approval.put("approvalMode",proposal.mode()).set("effectiveOrder",proposal.effective());
+    record.set("externalApproval",approval);
+    jdbc.update("UPDATE jst_shipments SET payload=? WHERE order_id='o1'",db.encode(record));
+    return (ObjectNode)shipment();
+  }
+
+  @Test void shippedRemarkIsTheOnlyUpdatedFieldAndIsArchivedExactlyOnce() {
+    var before = observed(false);
+    var result = apply(service); apply(service);
+    assertEquals("APPLIED",result.at("/externalApproval/applicationStatus").asText());
+    assertEquals("REMARK_ONLY",result.at("/externalApproval/approvalMode").asText());
+    assertEquals(before.path("request").<ObjectNode>deepCopy().put("remark","仅变更发货备注"),result.path("request"));
+    assertEquals(before.path("snapshot"),shipment().path("snapshot"));
+    assertFalse(shipment().has("externalDifference"));assertFalse(shipment().has("effectiveOrder"));
+    assertEquals(1,shipment().path("externalChanges").size());
+    assertEquals("change-instance",shipment().at("/externalChanges/0/approval/instanceCode").asText());
+    assertEquals(original,db.state(false)); verifyNoInteractions(client);
+  }
+
+  @Test void shippedReductionPreservesReceiptsOriginalAndEvidenceWithoutAuthorizingCollection() {
+    var before = observed(true);
+    var result = apply(service); apply(service);
+    assertEquals("REVIEWED",result.at("/externalApproval/applicationStatus").asText());
+    assertEquals(before.path("externalDifference"),shipment().path("externalDifference"));
+    assertEquals(before.path("request"),shipment().path("request"));
+    assertEquals(before.path("lastExternalObservation"),shipment().path("lastExternalObservation"));
+    assertEquals(1,shipment().path("externalTimeline").size());
+    assertFalse(shipment().has("effectiveOrder")); assertFalse(shipment().has("executionApproval"));
+    assertEquals(original,db.state(false));
+    assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM receipts",Integer.class)); verifyNoInteractions(client);
+  }
+
+  @Test void unshippedApprovalCannotBeReusedAfterWarehouseDispatched() {
+    var before = observed(true);
+    before.withObject("externalApproval").put("approvalMode","EXECUTION");
+    jdbc.update("UPDATE jst_shipments SET payload=? WHERE order_id='o1'",db.encode(before));
+    assertThrows(ApiException.class,()->apply(service));
+    assertEquals(original,db.state(false)); assertFalse(shipment().has("effectiveOrder"));
+  }
+
+  @Test void onlyBoundCreatorCanConfirmErpChangesWhileSignerKeepsShipmentActions() {
+    jdbc.update("INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES('','ou_author','author')");
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('author','原发起人')");
+    var originalApproval = (ObjectNode)approval.path("originalApprovalSnapshot");
+    originalApproval.put("openId","ou_author");
+    jdbc.update("UPDATE feishu_order_approvals SET payload=? WHERE order_id='o1'",db.encode(originalApproval));
+    var rights = Set.of("business.read","business.write","order.approve");
+    var author = service.list(new Actor("author","销售",rights)).getFirst().path("externalDifference");
+    assertEquals("原发起人",author.path("originalApplicantName").asText());
+    assertFalse(author.path("canSubmitForOrder").asBoolean());
+    assertFalse(service.list(new Actor("admin","管理员",rights)).getFirst().at("/externalDifference/canSubmitForOrder").asBoolean());
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('sales','销售员')");
+    jdbc.update("INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES('','ou_sales','sales')");
+    var actor = new Actor("sales","销售",Set.of("business.read","business.write"));
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('creator','建单员')");
+    jdbc.update("INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES('','ou_creator','creator')");
+    jdbc.update("INSERT INTO order_number_reservations(actor_name,scope,request_id,number_day,sequence_no,order_number,order_id,consumed) VALUES('creator','ORDINARY','test-creator','2026-12-16',8,'N2612160008','o1',TRUE)");
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('namesake','creator')");
+    var builder = new Actor("creator","销售",rights);
+    var namesake = service.list(new Actor("namesake","销售",rights)).getFirst().path("externalDifference");
+    assertFalse(namesake.path("isOrderSubmitter").asBoolean());
+    assertFalse(namesake.path("canSubmitForOrder").asBoolean());
+    assertEquals("ou_creator", OrderSubmitter.requireOpenId(db, "", "o1", "creator"));
+    var builderView = service.list(builder).getFirst();
+    assertTrue(builderView.at("/externalDifference/isOrderSubmitter").asBoolean());
+    assertTrue(builderView.at("/externalDifference/canSubmitForOrder").asBoolean());
+    assertFalse(builderView.path("canSubmitForOrder").asBoolean());
+    assertEquals("建单员",builderView.at("/externalDifference/submitterName").asText());
+    assertFalse(builderView.toString().contains("ou_creator"));
+    assertFalse(service.list(new Actor("creator","销售",Set.of("business.read"))).getFirst()
+        .at("/externalDifference/canSubmitForOrder").asBoolean());
+    var view = service.list(actor).getFirst();
+    assertTrue(view.path("canSubmitForOrder").asBoolean());
+    assertFalse(view.at("/externalDifference/canSubmitForOrder").asBoolean());
+    assertEquals("建单员",view.path("submitterName").asText());
+    jdbc.update("UPDATE user_profiles SET status='停用' WHERE name='creator'");
+    assertFalse(service.list(builder).getFirst().at("/externalDifference/canSubmitForOrder").asBoolean());
+    jdbc.update("UPDATE order_number_reservations SET scope='MIGRATED' WHERE order_id='o1'");
+    assertFalse(service.list(builder).getFirst().has("submitterName"));
+    assertEquals("销售员",view.at("/externalDifference/signerName").asText());
+    assertTrue(service.shipmentResponse(view,actor).path("canSubmitForOrder").asBoolean());
+    assertFalse(service.list(new Actor("sales","销售",Set.of("business.read"))).getFirst().path("canSubmitForOrder").asBoolean());
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('duplicate','销售员')");
+    assertFalse(service.list(actor).getFirst().path("canSubmitForOrder").asBoolean());
+    assertFalse(service.list(new Actor("销售员","财务",rights)).getFirst().at("/externalDifference/canSubmitForOrder").asBoolean());
+    assertFalse(author.toString().contains("ou_author"));
+  }
+
+  private FeishuExternalChangeApprovalService prepareChangeApproval(ShipmentChangeProposalTest fixture,
+      Actor sales, FeishuApprovalClient feishu, ArrayNode outbounds) throws Exception {
+    var shipment = fixture.shipment.put("approvalUuid", "original-uuid");
+    jdbc.update("UPDATE jst_shipments SET payload=? WHERE order_id='o1'", db.encode(shipment));
+    jdbc.update("INSERT INTO users(name,role,salt,password) VALUES('sales','销售','','')");
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('sales','销售员')");
+    when(feishu.appId()).thenReturn(""); when(feishu.identityReady()).thenReturn(true);
+    when(feishu.ready("销售订单")).thenReturn(true); when(feishu.approvalCode("销售订单")).thenReturn("sales-template");
+    when(feishu.definition("sales-template")).thenReturn(FeishuApprovalFixtures.definition());
+    when(feishu.create(eq("sales-template"), eq("ou_sales"), anyString(), any(ArrayNode.class))).thenReturn("edit-instance");
+    var auth = mock(AuthService.class); when(auth.permissions("销售")).thenReturn(sales.permissions());
+    var scopes = mock(OrderScopeService.class); when(scopes.resolve("sales", "销售", "")).thenReturn(ShopScope.unrestricted());
+    var edits = new FeishuExternalChangeApprovalService(db, service, feishu, mapper, manager,
+        mock(AsyncTaskExecutor.class), "sandbox", auth, scopes);
+    var orders = db.object().put("code", 0);
+    orders.putObject("data").putArray("orders").add(fixture.observed);
+    when(client.query(eq("/open/orders/single/query"), any())).thenReturn(orders);
+    var outs = db.object().put("code", 0);
+    outs.putObject("data").set("datas", outbounds);
+    when(client.query(eq("/open/orders/out/simple/query"), any())).thenReturn(outs);
+    return edits;
+  }
+
+  private void approvePending(FeishuApprovalClient feishu) {
+    var pending = shipment().path("externalApproval");
+    assertEquals("PENDING", pending.path("status").asText(), pending.toString());
+    var instance = db.object().put("instance_code", "edit-instance").put("uuid", pending.path("uuid").asText())
+        .put("approval_code", "sales-template").put("open_id", "ou_sales").put("status", "APPROVED")
+        .put("form", pending.path("form").toString());
+    when(feishu.instance("edit-instance")).thenReturn(instance);
+  }
+
+  private final Actor creator = new Actor("sales", "销售", Set.of("business.read", "business.write"));
+  private final FeishuApprovalClient changeClient = mock(FeishuApprovalClient.class);
+  private FeishuExternalChangeApprovalService approvalPoller;
+
+  private ShipmentChangeProposalTest reportedChange(ArrayNode outbounds) throws Exception {
+    var fixture = new ShipmentChangeProposalTest(); fixture.setup();
+    approvalPoller = prepareChangeApproval(fixture, creator, changeClient, outbounds);
+    registerCreator();
+    return fixture;
+  }
+
+  private void registerCreator() {
+    // A CRM creator with no linked Feishu identity may confirm an ERP-reported merchandise change.
+    jdbc.update("""
+        INSERT INTO order_number_reservations(actor_name,scope,request_id,number_day,sequence_no,order_number,order_id,consumed)
+        VALUES('sales','ORDINARY','test-replacement','2026-12-22',1,'N2612220001','o1',TRUE)
+        """);
+  }
+
+  private void assertNoExternalWrites() {
+    assertFalse(shipment().has("externalApproval"));
+    assertNoNewApprovalOrErpWrite();
+  }
+
+  private void assertNoNewApprovalOrErpWrite() {
+    assertEquals(approval.path("originalApprovalSnapshot"),
+        db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_approvals WHERE order_id='o1'", String.class)));
+    approvalPoller.poll();
+    verify(changeClient, only()).identityReady();
+    verify(client, never()).upload(any());
+    verify(client, never()).mutate(anyString(), anyString(), any());
+  }
+
+  private ObjectNode confirmation(JsonNode synced) {
+    return db.object().put("id", synced.at("/externalDifference/id").asText())
+        .put("fingerprint", synced.at("/externalDifference/fingerprint").asText())
+        .put("version", synced.path("editVersion").asText());
+  }
+
+  private JsonNode confirmedExecution(JsonNode input) {
+    var saved = shipment();
+    assertFalse(saved.has("externalDifference"));
+    assertEquals("JUSHUITAN_CONFIRMED", saved.at("/executionApproval/source").asText());
+    assertEquals("CONFIRMED", saved.at("/executionApproval/status").asText());
+    assertEquals(input.path("id"), saved.at("/executionApproval/changeId"));
+    assertEquals(1, saved.path("externalChanges").size());
+    assertEquals(input.path("id"), saved.at("/externalChanges/0/id"));
+    assertEquals("CONFIRMED", saved.at("/externalChanges/0/status").asText());
+    assertEquals(creator.name(), saved.at("/externalChanges/0/confirmedBy").asText());
+    var state = db.state(false);
+    assertEquals(8, state.path("revision").asInt());
+    var order = state.at("/orders/0");
+    assertEquals(original.at("/orders/0/items"), order.path("items"));
+    assertEquals(original.at("/orders/0/total"), order.path("total"));
+    assertEquals(original.at("/orders/0/paid"), order.path("paid"));
+    assertTrue(ApprovedCreditExecution.trusted(saved, order));
+    var execution = BusinessService.receiptExecutionView(db, order);
+    assertEquals(saved.path("executionApproval"), execution.path("executionApproval"));
+    assertEquals(0, execution.path("total").decimalValue()
+        .compareTo(ApprovedCreditExecution.receiptTotals(db, Map.of("o1", order)).get("o1")));
+    assertNoExternalWrites();
+    return execution;
+  }
+
+  private ArrayNode pendingOutbound(String sku, int qty) {
+    var outbounds = mapper.createArrayNode();
+    outbounds.addObject().put("io_id", 456).put("o_id", 123).put("status", "OuterConfirming")
+        .putArray("items").addObject().put("sku_id", sku).put("qty", qty);
+    return outbounds;
+  }
+
+  private ShipmentChangeProposalTest replacement(ArrayNode outbounds) throws Exception {
+    var fixture = reportedChange(outbounds);
+    original.withArray("products").add(original.at("/products/0").<ObjectNode>deepCopy()
+        .put("id", "p2").put("jstSku", "SKU-2").put("model", "蓝色"));
+    db.state(original);
+    fixture.observed.put("status", "Delivering");
+    var oldLine = (ObjectNode) fixture.observed.at("/items/0");
+    var newLine = oldLine.deepCopy().put("oi_id", 1002).put("sku_id", "SKU-2").put("item_status", "Normal");
+    oldLine.put("oi_id", 1001).put("item_status", "Replaced").put("sku_type", "normal").put("qty", 0).put("amount", 0);
+    fixture.observed.withArray("items").add(newLine);
+    return fixture;
+  }
+
+  @ParameterizedTest @ValueSource(booleans = {false, true})
+  void creatorConfirmsSamePriceReplacementOnceWithNoOrMatchingPendingOutbound(boolean hasOutbound) throws Exception {
+    var outbounds = hasOutbound ? pendingOutbound("SKU-2", 10) : mapper.createArrayNode();
+    var fixture = replacement(outbounds);
+    var synced = service.sync("o1", creator);
+    assertEquals("ACCEPTED", synced.path("status").asText());
+    assertTrue(synced.path("shipments").isEmpty());
+    assertEquals(outbounds, synced.at("/lastExternalObservation/outbounds"));
+    var diff = synced.path("externalDifference");
+    assertEquals("CONTENT", diff.path("kind").asText(), diff.toString());
+    assertTrue(diff.path("coreChanged").asBoolean());
+    assertEquals("0", diff.path("difference").asText());
+    assertEquals("SKU-1", diff.at("/before/items/0/sku_id").asText());
+    assertEquals(1, diff.at("/after/items").size());
+    assertEquals("SKU-2", diff.at("/after/items/0/sku_id").asText());
+    assertTrue(diff.path("canSubmitForOrder").asBoolean());
+    assertEquals("JST_CONFIRM", diff.path("approvalMode").asText(), diff.path("creditApprovalMessage").asText());
+    assertFalse(synced.has("effectiveOrder"));
+    assertEquals(original, db.state(false));
+
+    var input = confirmation(synced);
+    service.confirmExternal("o1", input, creator);
+    var first = shipment().path("executionApproval");
+    service.confirmExternal("o1", input, creator);
+    var checked = service.sync("o1");
+    assertTrue(checked.path("externalReadVerified").asBoolean(), checked.path("syncError").asText());
+    assertEquals("ACCEPTED", checked.path("status").asText());
+    var saved = shipment();
+    assertEquals(first, saved.path("executionApproval"));
+    assertEquals(fixture.observed.path("items"), saved.at("/externalTimeline/0/observation/orders/0/items"));
+    assertEquals(outbounds, saved.at("/lastExternalObservation/outbounds"));
+    assertEquals(fixture.shipment.path("snapshot"), saved.path("snapshot"));
+    assertEquals(1, saved.at("/request/items").size());
+    assertEquals("SKU-2", saved.at("/request/items/0/sku_id").asText());
+    var execution = confirmedExecution(input);
+    assertEquals(1, execution.path("items").size());
+    assertEquals("p2", execution.at("/items/0/product").asText());
+    assertEquals(10, execution.at("/items/0/qty").asInt());
+    assertEquals(100, execution.at("/items/0/price").asInt());
+    assertEquals(1000, execution.path("total").asInt());
+    assertEquals(0, execution.path("paid").asInt());
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM receipts", Integer.class));
+  }
+
+  @Test void refreshReplacesAnOldInvalidObservationWithSixteenActiveLinesAndNoFalseShipment() throws Exception {
+    var outs = pendingOutbound("SKU-2", 8);
+    var fixture = replacement(outs);
+    var order = (ObjectNode) original.at("/orders/0");
+    var request = (ObjectNode) fixture.shipment.path("request");
+    order.put("total", 12473);
+    request.put("pay_amount", 12473);
+    fixture.observed.put("pay_amount", 12473);
+    ((ObjectNode) order.at("/items/0")).put("qty", 8).put("price", 239);
+    ((ObjectNode) request.at("/items/0")).put("qty", 8).put("price", 239).put("amount", 1912);
+    ((ObjectNode) fixture.observed.at("/items/0")).put("price", 239);
+    ((ObjectNode) fixture.observed.at("/items/1")).put("qty", 8).put("price", 239).put("amount", 1912);
+    for (int i = 0; i < 15; i++) {
+      String sku = "SAME-" + i;
+      int price = i == 0 ? 761 : 700;
+      original.withArray("products").add(original.at("/products/0").<ObjectNode>deepCopy()
+          .put("id", "product-" + i).put("jstSku", sku));
+      order.withArray("items").addObject().put("product", "product-" + i).put("qty", 1).put("price", price);
+      var line = request.withArray("items").addObject().put("sku_id", sku).put("qty", 1).put("price", price).put("amount", price);
+      fixture.observed.withArray("items").add(line.deepCopy());
+      ((ArrayNode) outs.at("/0/items")).add(line.deepCopy());
+    }
+    db.state(original);
+    fixture.shipment.set("snapshot", order.deepCopy());
+    fixture.shipment.putObject("externalDifference").put("id", "old").put("fingerprint", "invalid")
+        .put("kind", "INVALID").put("status", "BLOCKED");
+    jdbc.update("UPDATE jst_shipments SET payload=? WHERE order_id='o1'", db.encode(fixture.shipment));
+    var old = service.list(creator).getFirst().path("externalDifference");
+    assertEquals("JST_REVIEW", old.path("approvalMode").asText());
+    assertFalse(old.path("canSubmitForOrder").asBoolean());
+    var view = service.sync("o1", creator);
+    assertEquals("SUPERSEDED", view.at("/externalChanges/0/status").asText());
+    assertEquals("JST_CONFIRM", view.at("/externalDifference/approvalMode").asText());
+    assertEquals(17, view.at("/lastExternalObservation/orders/0/items").size());
+    assertEquals(16, view.at("/externalDifference/after/items").size());
+    assertEquals("0", view.at("/externalDifference/difference").asText());
+    var confirmed = service.confirmExternal("o1", confirmation(view), creator);
+    assertEquals("CONFIRMED", confirmed.at("/externalChanges/1/status").asText());
+    assertEquals("ACCEPTED", confirmed.path("status").asText());
+    assertEquals("Delivering", confirmed.path("nativeStatus").asText());
+    assertEquals(16, confirmed.at("/effectiveOrder/items").size());
+    assertEquals(12473, confirmed.at("/effectiveOrder/total").asInt());
+    assertFalse(service.sync("o1", creator).has("externalDifference"));
+    assertTrue(ApprovedCreditExecution.trusted(shipment(), db.state(false).at("/orders/0")));
+    assertNoExternalWrites();
+  }
+
+  @ParameterizedTest @ValueSource(booleans = {false, true})
+  void creatorCannotConfirmReplacementWithDifferentOutboundSkuOrQuantity(boolean wrongSku) throws Exception {
+    replacement(wrongSku ? pendingOutbound("SKU-1", 10) : pendingOutbound("SKU-2", 9));
+    var synced = service.sync("o1", creator);
+    assertNotEquals("JST_CONFIRM", synced.at("/externalDifference/approvalMode").asText());
+    assertThrows(ApiException.class, () -> service.confirmExternal("o1", confirmation(synced), creator));
+    assertEquals(original, db.state(false));
+    assertTrue(shipment().has("externalDifference"));
+    assertFalse(shipment().has("effectiveOrder"));
+    assertNoExternalWrites();
+  }
+
+  private JsonNode existingReceipt(int amount) {
+    ((ObjectNode) original.at("/orders/0")).put("paid", amount);
+    db.state(original);
+    var receipt = db.object().put("id", "prior-receipt").put("order", "o1").put("customerId", "c1").put("amount", amount);
+    db.receipt(receipt);
+    return receipt;
+  }
+
+  @Test void onlyCreatorCanConfirmUpdatedPricesQuantityFreightAndDiscountWithoutChangingReceipts() throws Exception {
+    var fixture = reportedChange(mapper.createArrayNode());
+    var receipt = existingReceipt(200);
+    ((ObjectNode) fixture.observed.at("/items/0")).put("qty", 12).put("price", 90.50).put("amount", 1086);
+    fixture.observed.put("freight", 20).put("free_amount", 5).put("pay_amount", 1101);
+    var synced = service.sync("o1", creator);
+    assertEquals("JST_CONFIRM", synced.at("/externalDifference/approvalMode").asText());
+    assertTrue(synced.at("/externalDifference/canSubmitForOrder").asBoolean());
+    var input = confirmation(synced);
+    var admin = new Actor("admin", "管理员", Set.of("business.read", "business.write", "order.approve", "payment.write"));
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('admin','管理员')");
+    jdbc.update("INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES('','ou_admin','admin')");
+    assertFalse(service.list(admin).getFirst().at("/externalDifference/canSubmitForOrder").asBoolean());
+    assertThrows(ApiException.class, () -> service.confirmExternal("o1", input, admin));
+    assertEquals(original, db.state(false));
+    assertFalse(shipment().has("effectiveOrder"));
+    service.confirmExternal("o1", input, creator);
+    var execution = confirmedExecution(input);
+    assertEquals(12, execution.at("/items/0/qty").asInt());
+    assertEquals(90.50, execution.at("/items/0/price").asDouble());
+    assertEquals(20, execution.path("freight").asInt());
+    assertEquals(5, execution.path("freeAmount").asInt());
+    assertEquals(1101, execution.path("total").asInt());
+    assertEquals(200, execution.path("paid").asInt());
+    assertEquals(List.of(receipt), db.documents("receipts", false, 0));
+    var order = db.state(false).at("/orders/0");
+    var forged = (ObjectNode) shipment();
+    forged.withObject("executionApproval").put("changeId", "EXT-unrelated");
+    assertFalse(ApprovedCreditExecution.trusted(forged, order));
+    forged = (ObjectNode) shipment();
+    forged.withObject("effectiveOrder").put("total", 1200);
+    assertFalse(ApprovedCreditExecution.trusted(forged, order));
+    forged = (ObjectNode) shipment();
+    forged.remove("externalChanges");
+    assertFalse(ApprovedCreditExecution.trusted(forged, order));
+  }
+
+  @Test void amountBelowCollectedRequiresFinanceAndCannotOverwriteCashOrExecution() throws Exception {
+    var fixture = reportedChange(mapper.createArrayNode());
+    var receipt = existingReceipt(950);
+    ((ObjectNode) fixture.observed.at("/items/0")).put("qty", 9).put("amount", 900);
+    fixture.observed.put("pay_amount", 900);
+    var synced = service.sync("o1", creator);
+    var diff = synced.path("externalDifference");
+    assertEquals("JST_REVIEW", diff.path("approvalMode").asText(), diff.toString());
+    assertTrue(diff.path("financeReview").asBoolean());
+    assertTrue(diff.path("creditApprovalMessage").asText().contains("超收 ¥50"));
+    assertTrue(diff.path("creditApprovalMessage").asText().contains("财务"));
+    assertThrows(ApiException.class, () -> service.confirmExternal("o1", confirmation(synced), creator));
+    assertEquals(original, db.state(false));
+    assertEquals(List.of(receipt), db.documents("receipts", false, 0));
+    assertFalse(shipment().has("effectiveOrder"));
+    assertFalse(shipment().has("executionApproval"));
+    assertTrue(shipment().has("externalDifference"));
+    assertNoExternalWrites();
+  }
+
+  @Test void anotherErpEditWithSameTotalInvalidatesTheCreatorsOldConfirmation() throws Exception {
+    var fixture = reportedChange(mapper.createArrayNode());
+    var line = (ObjectNode) fixture.observed.at("/items/0");
+    line.put("price", 110).put("amount", 1100);
+    fixture.observed.put("pay_amount", 1100);
+    var initial = service.sync("o1", creator);
+    assertEquals("JST_CONFIRM", initial.at("/externalDifference/approvalMode").asText());
+    var stale = confirmation(initial);
+    line.put("qty", 11).put("price", 100);
+    assertThrows(ApiException.class, () -> service.confirmExternal("o1", stale, creator));
+    assertEquals(original, db.state(false));
+    assertFalse(shipment().has("effectiveOrder"));
+    var current = service.sync("o1", creator);
+    var fresh = confirmation(current);
+    assertNotEquals(stale.path("fingerprint"), fresh.path("fingerprint"));
+    assertNotEquals(stale.path("id"), fresh.path("id"));
+    service.confirmExternal("o1", fresh, creator);
+    var saved = shipment();
+    assertEquals(fresh.path("id"), saved.at("/executionApproval/changeId"));
+    assertEquals(11, saved.at("/effectiveOrder/items/0/qty").asInt());
+    assertEquals(100, saved.at("/effectiveOrder/items/0/price").asInt());
+    assertTrue(ApprovedCreditExecution.trusted(saved, db.state(false).at("/orders/0")));
+    assertEquals(8, db.state(false).path("revision").asInt());
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM receipts", Integer.class));
+    assertNoExternalWrites();
+  }
+
+  @Test void freightConfirmationKeepsEarlierFeishuExecutionAndUsesTheNewReceivable() throws Exception {
+    apply(service);
+    var prior = (ObjectNode) shipment();
+    var order = db.state(false).at("/orders/0");
+    assertEquals("FEISHU_EXTERNAL_CHANGE", prior.at("/executionApproval/source").asText());
+    assertTrue(ApprovedCreditExecution.trusted(prior, order));
+    assertEquals(1020, BusinessService.receiptExecutionView(db, order).path("total").asInt());
+
+    var fixture = new ShipmentChangeProposalTest(); fixture.setup();
+    fixture.shipment = prior.deepCopy();
+    fixture.observed.setAll((ObjectNode) prior.path("request"));
+    fixture.observed.put("freight", 35).put("pay_amount", 1035);
+    approvalPoller = prepareChangeApproval(fixture, creator, changeClient, mapper.createArrayNode());
+    registerCreator();
+    var synced = service.sync("o1", creator);
+    assertEquals("JST_CONFIRM", synced.at("/externalDifference/approvalMode").asText());
+    assertEquals("15", synced.at("/externalDifference/difference").asText());
+    var input = confirmation(synced);
+    service.confirmExternal("o1", input, creator);
+    var saved = shipment();
+    assertFalse(saved.has("externalDifference"));
+    assertEquals(2, saved.path("externalChanges").size());
+    assertEquals(prior.at("/externalChanges/0"), saved.at("/externalChanges/0"));
+    assertEquals(input.path("id"), saved.at("/externalChanges/1/id"));
+    assertEquals("JUSHUITAN_CONFIRMED", saved.at("/executionApproval/source").asText());
+    assertTrue(ApprovedCreditExecution.trusted(saved, order));
+    assertEquals(1035, BusinessService.receiptExecutionView(db, order).path("total").asInt());
+    assertEquals(9, db.state(false).path("revision").asInt());
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM receipts", Integer.class));
+    assertNoNewApprovalOrErpWrite();
+  }
+
+  @Test void fullyPaidOrderUsesActualAdditionalReceiptAndSupportsAnotherErpChange() throws Exception {
+    var fixture = new ShipmentChangeProposalTest(); fixture.setup();
+    var originalOrder = (ObjectNode) original.at("/orders/0");
+    originalOrder.remove("approvalDraft");
+    var firstReceipt = existingReceipt(1000);
+    fixture.shipment.remove("creditFulfillment");
+    fixture.shipment.set("snapshot", originalOrder.deepCopy());
+    approvalPoller = prepareChangeApproval(fixture, creator, changeClient, mapper.createArrayNode());
+    registerCreator();
+    var line = (ObjectNode) fixture.observed.at("/items/0");
+    line.put("price", 110).put("amount", 1100);
+    fixture.observed.put("pay_amount", 1100);
+    var first = service.sync("o1", creator);
+    assertEquals("JST_CONFIRM", first.at("/externalDifference/approvalMode").asText());
+    assertTrue(first.at("/externalDifference/canSubmitForOrder").asBoolean());
+    service.confirmExternal("o1", confirmation(first), creator);
+    var state = (ObjectNode) db.state(false);
+    var order = (ObjectNode) state.at("/orders/0");
+    var prior = (ObjectNode) shipment();
+    assertTrue(ApprovedCreditExecution.trusted(prior, order));
+    assertThrows(ApiException.class, () -> ShipmentChangeProposal.currentOrder(state, prior));
+    var execution = BusinessService.receiptExecutionView(db, order);
+    assertEquals(1100, execution.path("total").asInt());
+    assertEquals(1000, execution.path("paid").asInt());
+    assertEquals(List.of(firstReceipt), db.documents("receipts", false, 0));
+
+    // Simulate the subsequent approved receipt, leaving the frozen execution unchanged.
+    var supplement = db.object().put("id", "later-payment").put("order", "o1").put("customerId", "c1").put("amount", 100);
+    db.receipt(supplement);
+    order.put("paid", 1100);
+    state.put("revision", state.path("revision").asInt() + 1);
+    db.state(state);
+    execution = BusinessService.receiptExecutionView(db, db.state(false).at("/orders/0"));
+    assertEquals(1100, execution.path("paid").asInt());
+    assertEquals(1100, execution.path("total").asInt());
+    assertEquals(prior.path("executionApproval"), execution.path("executionApproval"));
+    assertEquals(1100, ShipmentChangeProposal.currentOrder(state, prior).path("paid").asInt());
+
+    line.put("price", 120).put("amount", 1200);
+    fixture.observed.put("pay_amount", 1200);
+    var next = service.sync("o1", creator);
+    assertEquals("JST_CONFIRM", next.at("/externalDifference/approvalMode").asText(),
+        next.at("/externalDifference/creditApprovalMessage").asText());
+    assertEquals("100", next.at("/externalDifference/difference").asText());
+    service.confirmExternal("o1", confirmation(next), creator);
+    var saved = shipment();
+    var current = db.state(false).at("/orders/0");
+    assertTrue(ApprovedCreditExecution.trusted(saved, current));
+    assertEquals(2, saved.path("externalChanges").size());
+    assertEquals(prior.at("/externalChanges/0"), saved.at("/externalChanges/0"));
+    assertEquals(next.at("/externalDifference/id"), saved.at("/executionApproval/changeId"));
+    assertEquals(1000, current.path("total").asInt());
+    assertEquals(1100, current.path("paid").asInt());
+    execution = BusinessService.receiptExecutionView(db, current);
+    assertEquals(1200, execution.path("total").asInt());
+    assertEquals(1100, execution.path("paid").asInt());
+    assertEquals(List.of(firstReceipt, supplement), db.documents("receipts", false, 0));
+    assertNoExternalWrites();
+  }
+
+  @ParameterizedTest @ValueSource(booleans = {false, true})
+  void pendingReceiptOrExistingChangeApprovalBlocksAnAlreadyPreviewedConfirmation(boolean receipt) throws Exception {
+    var fixture = reportedChange(mapper.createArrayNode());
+    fixture.observed.put("freight", 20).put("pay_amount", 1020);
+    var preview = service.sync("o1", creator);
+    assertEquals("JST_CONFIRM", preview.at("/externalDifference/approvalMode").asText());
+    var input = confirmation(preview);
+    var pending = db.object().put("id", "pending").put("status", "PENDING");
+    if (receipt) {
+      pending.putArray("allocations").addObject().put("orderId", "o1").put("amount", 100);
+      jdbc.update("INSERT INTO feishu_receipt_approvals(id,status,payload) VALUES('pending','PENDING',?)", db.encode(pending));
+    } else {
+      var saved = (ObjectNode) shipment();
+      pending.put("orderId", "o1").put("instanceCode", "in-flight").put("applicationStatus", "PENDING")
+          .put("approvalMode", "EXECUTION").put("changeId", input.path("id").asText())
+          .put("fingerprint", input.path("fingerprint").asText());
+      saved.set("externalApproval", pending);
+      jdbc.update("UPDATE jst_shipments SET payload=? WHERE order_id='o1'", db.encode(saved));
+    }
+    assertThrows(ApiException.class, () -> service.confirmExternal("o1", input, creator));
+    var blocked = shipment();
+    assertEquals(original, db.state(false));
+    assertEquals(fixture.shipment.path("request"), blocked.path("request"));
+    assertEquals(input.path("id"), blocked.at("/externalDifference/id"));
+    assertFalse(blocked.has("effectiveOrder"));
+    assertFalse(blocked.has("executionApproval"));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM receipts", Integer.class));
+    if (receipt) assertEquals(pending,
+        db.parse(jdbc.queryForObject("SELECT payload FROM feishu_receipt_approvals WHERE id='pending'", String.class)));
+    else assertEquals(pending, blocked.path("externalApproval"));
+    verifyNoInteractions(changeClient);
+    verify(client, never()).upload(any());
+    verify(client, never()).mutate(anyString(), anyString(), any());
+  }
+
+  @Test void crmCreditEditWaitsForMatchingErpTermsThenAppliesOnceWithoutReupload() throws Exception {
+    var fixture = new ShipmentChangeProposalTest(); fixture.setup();
+    var sales = new Actor("sales", "销售", Set.of("business.read", "business.write"));
+    var feishu = mock(FeishuApprovalClient.class);
+    var edits = prepareChangeApproval(fixture, sales, feishu, mapper.createArrayNode());
+    jdbc.update("INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES('','ou_sales','sales')");
+    String originalApproval = jdbc.queryForObject("SELECT payload FROM feishu_order_approvals", String.class);
+    var input = db.object().put("version", "version-1").put("confirmed", true).put("reason", "客户加购").put("freight", 20);
+    input.putArray("items").addObject().put("product", "p1").put("qty", 12).put("price", "90.50");
+    var queued = edits.submitOrderEdit("o1", input, sales).path("externalApproval");
+    assertEquals("QUEUED", queued.path("status").asText());
+    assertEquals(1000, queued.at("/beforeOrder/total").asInt());
+    assertEquals(1106, queued.at("/proposedOrder/total").asInt());
+    assertFalse(queued.has("action")); assertFalse(queued.has("uuid"));
+    assertEquals(queued.path("id"), edits.submitOrderEdit("o1", input, sales).at("/externalApproval/id"));
+    edits.sendQueued("o1");
+    approvePending(feishu);
+    var waiting = edits.sync("o1", sales).path("externalApproval");
+    assertEquals("APPLY_BLOCKED", waiting.path("applicationStatus").asText(), waiting.toString());
+    assertTrue(waiting.path("applicationMessage").asText().contains("聚水潭"));
+    assertEquals(original, db.state(false)); assertFalse(shipment().has("effectiveOrder"));
+    // Same total, wrong lines. The original approval must not authorize them or an unreviewed recipient edit.
+    fixture.observed.put("pay_amount", 1106).put("freight", 20);
+    var line = (ObjectNode) fixture.observed.at("/items/0");
+    line.put("qty", 6).put("price", 181).put("amount", 1086);
+    assertEquals("APPLY_BLOCKED", edits.sync("o1", sales).at("/externalApproval/applicationStatus").asText());
+    line.put("qty", 12).put("price", 90.5);
+    fixture.observed.put("receiver_name", "其他人");
+    assertEquals("APPLY_BLOCKED", edits.sync("o1", sales).at("/externalApproval/applicationStatus").asText());
+    assertEquals(original, db.state(false)); assertFalse(shipment().has("effectiveOrder"));
+    fixture.observed.put("receiver_name", "原收货人");
+    var applied = edits.sync("o1", sales);
+    assertEquals("APPLIED", applied.at("/externalApproval/applicationStatus").asText(), applied.path("externalApproval").toString());
+    edits.sync("o1", sales);
+    var state = db.state(false); var order = state.at("/orders/0");
+    assertEquals(8, state.path("revision").asInt());
+    assertEquals(1000, order.path("total").asInt()); assertEquals(0, order.path("paid").asInt());
+    assertEquals(originalApproval, jdbc.queryForObject("SELECT payload FROM feishu_order_approvals", String.class));
+    assertTrue(ApprovedCreditExecution.trusted(shipment(), order));
+    assertEquals(1106, BusinessService.receiptExecutionView(db, order).path("total").asInt());
+    assertEquals(12, applied.at("/effectiveOrder/items/0/qty").asInt());
+    assertEquals(20, applied.at("/effectiveOrder/freight").asInt());
+    assertEquals("ACCEPTED", service.sync("o1").path("status").asText(), "未出库，变更后的数量不能作为零处理");
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM receipts", Integer.class));
+    assertFalse(shipment().has("externalDifference"));
+    verify(feishu, times(1)).create(anyString(), anyString(), anyString(), any());
+    verify(client, never()).upload(any());
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void crmNotesAndTermsApplyIndependentlyWithoutChangingPaymentOrOriginalApproval(boolean credit) throws Exception {
+    var state = FeishuApprovalFixtures.state();
+    ((ObjectNode)state.at("/products/0")).put("jstEnvironment","sandbox");
+    var order = FeishuApprovalFixtures.order().put("status","已批准").put("paid",7);
+    if (credit) order.set("approvalDraft", new JushuitanCreditPushPolicyTest().order().path("approvalDraft"));
+    state.withArray("orders").add(order);
+    jdbc.update("DELETE FROM jst_shipments");
+    jdbc.update("UPDATE state SET payload=? WHERE id=1",db.encode(state));
+    jdbc.update("INSERT INTO users(name,role,salt,password) VALUES('author','销售','','')");
+    jdbc.update("INSERT INTO user_profiles(name,display_name) VALUES('author','销售员')");
+    jdbc.update("INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES('app','ou_author','author')");
+    var originalApproval = (ObjectNode)approval.path("originalApprovalSnapshot");
+    originalApproval.put("openId","ou_original").set("orderSnapshot",order.deepCopy().put("status","审批中"));
+    if (credit) {
+      JushuitanCreditPushPolicy.markSubmission(originalApproval,order,state.path("products"),"sandbox");
+      var task = JushuitanCreditPushPolicy.intentForSubmission(originalApproval,originalApproval.path("orderSnapshot"),
+          originalApproval.path("creditPushProducts"),"sandbox");
+      jdbc.update("INSERT INTO jst_credit_pushes(order_id,payload) VALUES('o1',?)",db.encode(task));
+    }
+    jdbc.update("UPDATE feishu_order_approvals SET payload=? WHERE order_id='o1'",db.encode(originalApproval));
+    var sales = new Actor("author","销售",Set.of("business.read","business.write"));
+    var feishu = mock(FeishuApprovalClient.class);
+    when(feishu.appId()).thenReturn("app"); when(feishu.identityReady()).thenReturn(true);
+    when(feishu.ready("销售订单")).thenReturn(true); when(feishu.approvalCode("销售订单")).thenReturn("sales-template");
+    when(feishu.definition("sales-template")).thenReturn(FeishuApprovalFixtures.definition());
+    when(feishu.create(eq("sales-template"),eq("ou_author"),anyString(),any(ArrayNode.class))).thenReturn("notes-instance");
+    var business = new BusinessService(db,mock(AssetService.class));
+    var auth = mock(AuthService.class); when(auth.permissions("销售")).thenReturn(sales.permissions());
+    var scope = mock(OrderScopeService.class); when(scope.resolve(anyString(),anyString(),anyString())).thenReturn(ShopScope.unrestricted());
+    var editor = new OrderEditorService(db,business,mock(FeishuSalesApprovalService.class),service,manager);
+    var notes = new FeishuOrderNotesApprovalService(db,editor,business,auth,scope,feishu,mapper,manager,mock(AsyncTaskExecutor.class));
+    var request = db.object().put("confirmed",true).put("requestId","notes-fixture-12345").put("reason","客户要求补充").put("note","确认的新备注")
+        .put("baseOrderEtag",editor.notesContext(order,false).etag());
+    request.putArray("attachments");
+    var queued = notes.submit("o1",request,sales);
+    assertEquals("QUEUED",queued.path("status").asText());
+    assertEquals(queued.path("id"),notes.submit("o1",request,sales).path("id"));
+    notes.sendQueued("o1"); notes.sendQueued("o1");
+    var current = db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_notes_approvals",String.class));
+    assertEquals("PENDING",current.path("status").asText(),current.path("message").asText());
+    var instance = db.object().put("instance_code","notes-instance").put("uuid",current.path("uuid").asText())
+        .put("approval_code","sales-template").put("open_id","ou_author").put("status","PENDING")
+        .put("form",current.path("form").toString());
+    instance.putArray("task_list").addObject().put("id","task").put("node_id","node").put("node_name","经理")
+        .put("open_id","ou_manager").put("status","PENDING");
+    when(feishu.instance("notes-instance")).thenReturn(instance);
+    when(feishu.userNames(anySet())).thenReturn(Map.of("ou_manager","审批人"));
+    assertEquals("审批人",notes.flow("o1",sales).at("/nodes/0/tasks/0/name").asText());
+    assertEquals(state,db.state(false));
+    instance.put("status","APPROVED");
+    assertEquals("APPLIED",notes.sync("o1",sales).path("applicationStatus").asText());
+    notes.sync("o1",sales);
+    var applied=db.state(false);
+    assertEquals(2,applied.path("revision").asInt());assertEquals("确认的新备注",applied.at("/orders/0/note").asText());
+    assertEquals(7,applied.at("/orders/0/paid").asInt());assertEquals(24,applied.at("/orders/0/total").asInt());
+    assertEquals(originalApproval,db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_approvals",String.class)));
+    assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM receipts",Integer.class));
+    verify(feishu,times(1)).create(anyString(),anyString(),anyString(),any());verifyNoInteractions(client);
+
+    // The two types share a queue, but have independent status, snapshots and history.
+    when(feishu.create(eq("sales-template"),eq("ou_author"),anyString(),any(ArrayNode.class))).thenReturn("edit-instance");
+    var edit = db.object().put("confirmed",true).put("requestId","edit-fixture-12345").put("reason","追加商品")
+        .put("baseOrderEtag",editor.changeContext(applied.at("/orders/0"),false,true).etag()).put("freight",2);
+    edit.putArray("items").addObject().put("product","p1").put("qty",3).put("price","12.555");
+    var editId = notes.submitEdit("o1",edit,sales).path("id");
+    assertEquals(editId,notes.submitEdit("o1",edit,sales).path("id"));
+    assertFalse(notes.get("o1",sales).path("canSubmit").asBoolean());
+    assertEquals("notes-instance",notes.get("o1",sales).path("instanceCode").asText());
+    notes.sendQueued("o1");
+    var pending = db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_notes_approvals WHERE id=?",String.class,editId.asText()));
+    when(feishu.instance("edit-instance")).thenReturn(instance.deepCopy().put("instance_code","edit-instance")
+        .put("uuid",pending.path("uuid").asText()).put("form",pending.path("form").toString()));
+    assertEquals(applied,db.state(false));
+    notes.pollPending();
+    assertEquals("APPLIED",notes.syncEdit("o1",sales).path("applicationStatus").asText());
+    assertTrue(notes.get("o1",sales).path("hasOrderEdits").asBoolean());
+    var page = new OrderListService(db,business,service).list(1,20,
+        new OrderListService.Filters("","销售订单","","","","","",""),sales);
+    assertEquals("订单修改已生效",page.at("/rows/0/editApproval").asText());
+    assertEquals("备注变更已生效",page.at("/rows/0/notesApproval").asText());
+    assertEquals(3,db.state(false).path("revision").asInt());
+    assertEquals(39.67,db.state(false).at("/orders/0/total").asDouble());
+    assertEquals(7,db.state(false).at("/orders/0/paid").asInt());
+    assertEquals("确认的新备注",db.state(false).at("/orders/0/note").asText());
+    assertEquals(originalApproval,db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_approvals",String.class)));
+    assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM receipts",Integer.class));
+    if (credit) {
+      var task = db.parse(jdbc.queryForObject("SELECT payload FROM jst_credit_pushes WHERE order_id='o1'",String.class));
+      assertEquals(39.67,task.at("/orderSnapshot/total").asDouble());
+      assertEquals("订单备注",task.at("/orderSnapshot/note").asText());
+      assertEquals(editId,task.path("orderEditApprovalId"));
+      assertTrue(notes.getEdit("o1",sales).path("canSubmit").asBoolean());
+    }
+    verify(feishu,times(2)).create(anyString(),anyString(),anyString(),any());verifyNoInteractions(client);
   }
 }

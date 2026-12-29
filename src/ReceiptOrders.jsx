@@ -7,11 +7,11 @@ import './receiptOrderSelection.css';
 import {customerOptions} from './customerOptions';
 import {moneyCents} from './orderMoney';
 import {recordId} from './recordId';
-import {orderExecutionView} from './feishuApprovalModel';
+import {orderExecutionView,isSettlementApprovalOrder} from './feishuApprovalModel';
 import {orderNumber} from './orderNumber';
 import ReceiptApprovalPanel from './ReceiptApprovals';
 import {buildDirectReceiptChange,buildReceiptApprovalRequest,receiptApprovalLabels,receiptApprovalProblem,receiptPaymentMethods,reservedReceiptOrderIds} from './receiptApprovalModel';
-import ReceiptProductDetails from './ReceiptProductDetails';
+import ReceiptProductDetails,{SettlementProducts} from './ReceiptProductDetails';
 import ReceiptLedger from './ReceiptLedger';
 import ReceiptVoucherUpload from './ReceiptVoucherUpload';
 import {canReceiveOrder,itemsFromOrder,productSummary} from './receiptProductModel';
@@ -50,7 +50,8 @@ export default function ReceiptOrders({api,db,Icon,save,DialogLayer,entryOnly=fa
   const eligible=db.orders.map(order=>({...order,...orderExecutionView(order,shipments[order.id])})).filter(canReceiveOrder);
   const customerOrders=eligible.filter(order=>order.customerId===customer);
   const selected=customerOrders.filter(order=>Object.hasOwn(payments,order.id));
-  const reserved=reservedReceiptOrderIds(approvals.rows),methods=receiptPaymentMethods(paymentMethods,selected);
+  const reserved=reservedReceiptOrderIds(approvals.rows,approvals.blockedOrderIds),methods=receiptPaymentMethods(paymentMethods,selected);
+  const selectionReserved=!checkingSubmission&&selected.some(order=>reserved.has(order.id));
   const invalidMethods=paymentDetails.some(row=>row.method&&!methods.includes(row.method));
   const methodProblem=checkingSubmission?'':methodsLoading?'正在读取收款方式配置…':methodsError?'无法读取收款方式配置，请重新加载':!methods.length?'暂无可用收款方式，请先配置':invalidMethods?'原选收款方式当前未启用，请重新选择':'';
   const needsReceivedDate=selected.some(order=>order.source==='jushuitan-settlement');
@@ -84,7 +85,7 @@ export default function ReceiptOrders({api,db,Icon,save,DialogLayer,entryOnly=fa
       submitting.current=true;setSaving(true);
       try{
         const change=buildDirectReceiptChange({db,customerId:customer,selected,payments,paymentDetails,
-          attachments,methods:paymentMethods,config:approvals.config,records:approvals.rows});
+          attachments,methods:paymentMethods,config:approvals.config,records:approvals.rows,blockedOrderIds:approvals.blockedOrderIds});
         await save(change.data,change.verification);setSelecting(false);setPayments({});setPaymentDetails([newPaymentDetail()]);
         setAttachments([]);setFeedback('收款已登记。');onRegistered?.({direct:true});
       }catch(failure){setFormError(failure.message)}finally{submitting.current=false;setSaving(false)}
@@ -93,7 +94,7 @@ export default function ReceiptOrders({api,db,Icon,save,DialogLayer,entryOnly=fa
     if(!payload){
       if(problem){setFormError(problem);return}
       try{payload=buildReceiptApprovalRequest({requestId:recordId(''),db,customerId:customer,selected,payments,paymentDetails,
-        note,attachments,methods:paymentMethods,config:approvals.config,records:approvals.rows})}
+        note,attachments,methods:paymentMethods,config:approvals.config,records:approvals.rows,blockedOrderIds:approvals.blockedOrderIds})}
       catch(failure){setFormError(failure.message);return}
       submission.current=payload;onAttemptChange?.(payload);
     }
@@ -126,10 +127,10 @@ export default function ReceiptOrders({api,db,Icon,save,DialogLayer,entryOnly=fa
         const blank=chosen&&!String(payments[order.id]??'').trim(),invalid=chosen&&(amount===null||amount<=0||amount>due);
         const inputId='receipt-actual-'+encodeURIComponent(order.id),hintId=inputId+'-hint';
         return <article key={order.id} role="listitem" aria-label={'收款订单 '+orderNumber(order)} className={'receipt-order-card'+(chosen?' is-selected':'')+(occupied?' is-reserved':'')}>
-          <div className="receipt-order-card-heading"><label className="receipt-order-choice"><input type="checkbox" aria-label={'选择订单 '+orderNumber(order)} disabled={formLocked||occupied} checked={chosen}
+          <div className="receipt-order-card-heading"><label className="receipt-order-choice"><input type="checkbox" aria-label={'选择订单 '+orderNumber(order)} disabled={formLocked||(occupied&&!chosen)} checked={chosen}
             onChange={event=>setPayments(previous=>{const next={...previous};if(event.target.checked)next[order.id]='';else delete next[order.id];return next})}/>
             <span><strong>{orderNumber(order)}</strong><small>{order.type}</small></span></label>{occupied&&<span className="receipt-order-reserved-label">已有未完成的收款审批</span>}</div>
-          <div className="receipt-order-card-products"><span>{productSummary(itemsFromOrder(order,db.products))}</span><button type="button" className="link-btn receipt-order-products-toggle" aria-label={'查看订单产品 '+orderNumber(order)} aria-expanded={expandedOrder===order.id}
+          <div className="receipt-order-card-products"><span>{isSettlementApprovalOrder(order)?'聚水潭结算补录':productSummary(itemsFromOrder(order,db.products))}</span><button type="button" className="link-btn receipt-order-products-toggle" aria-label={'查看订单产品 '+orderNumber(order)} aria-expanded={expandedOrder===order.id}
             aria-controls={'receipt-products-'+encodeURIComponent(order.id)} onClick={()=>setExpandedOrder(previous=>previous===order.id?null:order.id)}>{expandedOrder===order.id?'收起产品明细':'查看产品明细'}</button></div>
           <dl className="receipt-order-card-amounts">{[['订单总金额',order.total],['已回款',order.paid],['应回款',due/100]].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{money(value)}</dd></div>)}</dl>
           <div className={'receipt-order-actual-field'+(blank&&!checkingSubmission?' needs-amount':'')}><div><label htmlFor={inputId}>实际回款 {chosen&&<em>*</em>}</label>
@@ -138,7 +139,7 @@ export default function ReceiptOrders({api,db,Icon,save,DialogLayer,entryOnly=fa
               aria-invalid={invalid&&!checkingSubmission||undefined} type="number" min="0.01" step="0.01" max={(due/100).toFixed(2)} required disabled={formLocked||occupied||!chosen} placeholder={chosen?'请填写实际回款':'先勾选订单'} value={payments[order.id]??''}
               onChange={event=>setPayments(previous=>({...previous,[order.id]:event.target.value}))}/>
           </div>
-          {expandedOrder===order.id&&<div className="receipt-order-card-expanded" id={'receipt-products-'+encodeURIComponent(order.id)}><ReceiptProductDetails items={itemsFromOrder(order,db.products)}/></div>}
+          {expandedOrder===order.id&&<div className="receipt-order-card-expanded" id={'receipt-products-'+encodeURIComponent(order.id)}>{isSettlementApprovalOrder(order)?<SettlementProducts key={order.id} order={order} api={api}/>:<ReceiptProductDetails items={itemsFromOrder(order,db.products)}/>}</div>}
         </article>;
       })}{!customerOrders.length&&<div className="empty">{customer?'该客户暂无已批准且未结清的订单':'请先选择客户'}</div>}</div>
       <div className="receipt-totals receipt-order-totals">{[['所选订单总金额',totals.total],['已回款合计',totals.paid],['应回款合计',totals.unpaid],['实际回款合计',totals.payment]].map(([label,value])=><div key={label}><span>{label}</span><output aria-label={label}>{money(value/100)}</output></div>)}</div>
@@ -170,8 +171,9 @@ export default function ReceiptOrders({api,db,Icon,save,DialogLayer,entryOnly=fa
       <div className={'receipt-reconciliation '+(reconciled?'is-matched':receivedCents||allocationProblem?'is-mismatched':'')} role="status" aria-live="polite">{allocationProblem||(!receivedCents?'请填写收款明细金额，与上方实际回款合计核对。':!receivedValid?'每行金额须大于零且最多两位小数。':reconciled?'金额核对一致：收款明细合计与实际回款合计均为 '+money(totals.payment/100):'金额不一致：收款明细合计 '+money(receivedCents/100)+'，实际回款合计 '+money(totals.payment/100)+'，相差 '+money(Math.abs(difference)/100))}
         {allocationProblem&&!formLocked&&<button type="button" className="link-btn receipt-order-focus-amount" onClick={()=>{const input=allocationInputs.current.get(invalidAllocation.id);input?.scrollIntoView({block:'center'});input?.focus({preventScroll:true})}}>填写实际回款</button>}
       </div>
+      {selectionReserved&&<p className="system-error" role="alert">所选订单已有收款审批在处理，请取消勾选对应订单。</p>}
       {formError&&<p className="system-error" role="alert">{formError}</p>}
-    </div><div className="modal-footer"><button className="secondary" type="button" disabled={saving||voucherUploading} onClick={closeEntry}>{checkingSubmission?'关闭并保留申请':'取消'}</button><button className="primary" type="submit" disabled={saving||voucherUploading||!canRegister||(!checkingSubmission&&(Boolean(problem)||Boolean(methodProblem)||Boolean(detailProblem)||detailTotals.writeOffCents>cents(balance)||!selected.length||!reconciled))}>{saving?'正在提交…':voucherUploading?'正在上传凭证…':checkingSubmission?'核对原收款申请':approvalRequired?'提交并发起审批':'确认收款'}</button></div>
+    </div><div className="modal-footer"><button className="secondary" type="button" disabled={saving||voucherUploading} onClick={closeEntry}>{checkingSubmission?'关闭并保留申请':'取消'}</button><button className="primary" type="submit" disabled={saving||voucherUploading||!canRegister||selectionReserved||(!checkingSubmission&&(Boolean(problem)||Boolean(methodProblem)||Boolean(detailProblem)||detailTotals.writeOffCents>cents(balance)||!selected.length||!reconciled))}>{saving?'正在提交…':voucherUploading?'正在上传凭证…':checkingSubmission?'核对原收款申请':approvalRequired?'提交并发起审批':'确认收款'}</button></div>
   </form></DialogLayer>;
   if(entryOnly)return receiptForm;
   return <>

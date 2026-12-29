@@ -31,6 +31,12 @@ class JushuitanDocumentServiceTest {
     return mapper.readTree(raw);
   }
 
+  private SettlementBuyer buyer() throws Exception {
+    return service.settlementBuyer(json("""
+        [{"id":"c1","name":"客户甲"}]
+        """), "c1");
+  }
+
   private void orderExists() throws Exception {
     var state = json("""
         {"orders":[{"id":"crm-1","type":"销售订单"}]}
@@ -123,30 +129,94 @@ class JushuitanDocumentServiceTest {
   @Test void settlementPickerUsesShipmentDatesAndExcludesUnavailableOrders() throws Exception {
     var current = json("""
         {"code":0,"data":{"orders":[
-          {"shop_id":7,"o_id":11,"so_id":"a","send_date":"2026-10-01 12:00:00","status":"Sent","pay_amount":20,
+          {"shop_id":7,"o_id":11,"so_id":"a","shop_buyer_id":"客户甲","send_date":"2026-10-01 00:00:00","status":"Sent","pay_amount":20,
            "logistics_company":"原销售单物流","l_id":"SALE-11"},
-          {"shop_id":7,"o_id":12,"so_id":"b","send_date":"2026-10-02","status":"Sent"},
-          {"shop_id":8,"o_id":13,"so_id":"c","send_date":"2026-10-02","status":"Sent"},
-          {"shop_id":7,"o_id":14,"so_id":"d","send_date":"2026-09-30","status":"Sent"},
-          {"shop_id":7,"o_id":15,"so_id":"e","send_date":"2026-10-01","status":"Cancelled"}]}}
+          {"shop_id":7,"o_id":12,"so_id":"b","shop_buyer_id":"客户甲","send_date":"2026-10-02","status":"Sent"},
+          {"shop_id":8,"o_id":13,"so_id":"c","shop_buyer_id":"客户甲","send_date":"2026-10-02","status":"Sent"},
+          {"shop_id":7,"o_id":14,"so_id":"d","shop_buyer_id":"客户甲","send_date":"2026-09-30","status":"Sent"},
+          {"shop_id":7,"o_id":15,"so_id":"e","shop_buyer_id":"客户甲","send_date":"2026-10-01","status":"Cancelled"},
+          {"shop_id":7,"o_id":17,"so_id":"g","shop_buyer_id":"客户甲分店","send_date":"2026-10-01","status":"Sent"},
+          {"shop_id":7,"o_id":18,"so_id":"h","receiver_name":"客户甲","send_date":"2026-10-01","status":"Sent"}]}}
         """);
     var archived = json("""
         {"code":0,"data":{"orders":[
-          {"shop_id":7,"o_id":16,"so_id":"f","send_date":"2026-10-08","status":"Sent","pay_amount":30}]}}
+          {"shop_id":7,"o_id":16,"so_id":"f","shop_buyer_id":"客户甲","send_date":"2026-10-08 23:59:59","status":"Sent","pay_amount":30},
+          {"shop_id":7,"o_id":19,"so_id":"i","shop_buyer_id":"客户乙","send_date":"2026-10-08","status":"Sent"},
+          {"shop_id":7,"o_id":20,"so_id":"j","shop_buyer_id":"客户甲","send_date":"2026-10-09","status":"Sent"}]}}
         """);
     var empty = json("{\"code\":0,\"data\":{\"orders\":[]}}");
     when(client.query(eq(SALES), anyMap())).thenReturn(current, current, empty, archived);
     when(db.rows(contains("FROM jst_document_sales"), eq("production"), eq(""), eq("12"), eq("7"), eq("b")))
         .thenReturn(List.of(Map.of("order_id", "existing")));
 
-    var sales = service.settlementCandidates(json("7"), LocalDate.parse("2026-10-01"), LocalDate.parse("2026-10-08"));
+    var sales = service.settlementCandidates(json("7"), LocalDate.parse("2026-10-01"), LocalDate.parse("2026-10-08"), buyer());
 
     assertEquals(List.of("16", "11"), sales.stream().map(Sale::id).toList());
+    assertFalse(mapper.writeValueAsString(sales).contains("客户甲"));
     assertEquals("原销售单物流",sales.get(1).logisticsCompany());assertEquals("SALE-11",sales.get(1).trackingNumber());
     verify(client,never()).query(eq(OUTBOUND),anyMap());
     verify(client).query(SALES, Map.of("shop_id", 7L, "date_type", 3, "status", "Sent",
         "modified_begin", "2026-10-08 00:00:00", "modified_end", "2026-10-08 23:59:59",
         "archive", true, "page_index", 1, "page_size", 50));
+  }
+
+  @Test void settlementRequiresAnExistingUnambiguousCustomerBeforeQueryingTheErp() throws Exception {
+    var settlements = new JushuitanSettlementService(db, service, transactions, mock(FeishuSalesApprovalService.class));
+    when(db.object()).thenAnswer(call -> mapper.createObjectNode());
+    when(db.customers()).thenReturn(json("""
+        [{"id":"a","name":"同名"},{"id":"b","name":"同名"}]
+        """));
+    var request = (ObjectNode) json("""
+        {"shopId":7,"cycle":"day","periodStart":"2026-10-01","periodEnd":"2026-10-01","customer":"同名"}
+        """);
+    assertThrows(ApiException.class, () -> settlements.candidates(request, actor));
+    for (String id : List.of("", "missing", "a"))
+      assertThrows(ApiException.class, () -> settlements.candidates(request.put("customerId", id), actor));
+    verifyNoInteractions(client);
+  }
+
+  @Test void settlementUsesTheNarrowedShipmentRangeAndStoredCustomerEvenWhenErpReturnsMoreRows() throws Exception {
+    var settlements = new JushuitanSettlementService(db, service, transactions, mock(FeishuSalesApprovalService.class));
+    when(db.object()).thenAnswer(call -> mapper.createObjectNode());
+    when(db.customers()).thenReturn(json("""
+        [{"id":"a","name":"公司（甲）"},{"id":"b","name":"公司（乙）"}]
+        """));
+    var request = json("""
+        {"shopId":"7","customerId":"a","customer":"公司（乙）","cycle":"month",
+         "periodStart":"2026-10-01","periodEnd":"2026-10-31","searchStart":"2026-10-14","searchEnd":"2026-10-15"}
+        """);
+    when(client.query(eq(SALES), anyMap())).thenReturn(json("""
+        {"code":0,"data":{"orders":[
+          {"shop_id":7,"o_id":11,"so_id":"a","shop_buyer_id":"公司（甲）","send_date":"2026-10-13","status":"Sent"},
+          {"shop_id":7,"o_id":12,"so_id":"b","shop_buyer_id":"公司（乙）","send_date":"2026-10-14","status":"Sent"},
+          {"shop_id":7,"o_id":13,"so_id":"c","shop_buyer_id":"公司（甲）","send_date":"2026-10-15","status":"Sent"},
+          {"shop_id":7,"o_id":14,"so_id":"d","shop_buyer_id":"公司（甲）","send_date":"2026-10-16","status":"Sent"}]}}
+        """));
+    assertEquals(List.of("13"), settlements.candidates(request, actor).stream().map(Sale::id).toList());
+    verify(client, times(2)).query(eq(SALES), argThat(filters ->
+        "2026-10-14 00:00:00".equals(((Map<?, ?>) filters).get("modified_begin"))
+        && "2026-10-15 23:59:59".equals(((Map<?, ?>) filters).get("modified_end"))));
+  }
+
+  @Test void buyerLinksAreAuthoritativeAndScopedByTypeAndEnvironment() throws Exception {
+    var customers = json("""
+        [{"id":"a","name":"同名","externalLinks":[
+           {"system":"jushuitan","environment":"production","type":"buyer","id":"00123"},
+           {"system":"jushuitan","environment":"production","type":"buyer","id":"456"}]},
+         {"id":"b","name":"同名"},
+         {"id":"c","name":"客户丙","externalLinks":[
+           {"system":"jushuitan","environment":"sandbox","type":"buyer","id":"789"},
+           {"system":"jushuitan","environment":"production","type":"offline","id":"789"}]}]
+        """);
+    var linked = service.settlementBuyer(customers, "a");
+    assertTrue(linked.matches(json("{\"buyer_id\":\"00123\",\"shop_buyer_id\":\"旧名称\"}")));
+    assertTrue(linked.matches(json("{\"buyer_id\":456}")));
+    assertFalse(linked.matches(json("{\"buyer_id\":123,\"shop_buyer_id\":\"同名\"}")));
+    assertFalse(linked.matches(json("{\"shop_buyer_id\":\"同名\"}")));
+    var unlinked = service.settlementBuyer(customers, "c");
+    assertTrue(unlinked.matches(json("{\"buyer_id\":789,\"shop_buyer_id\":\"客户丙\"}")));
+    assertFalse(unlinked.matches(json("{\"buyer_id\":789,\"shop_buyer_id\":\"客户乙\"}")));
+    assertFalse(unlinked.matches(json("{\"buyer_id\":456,\"shop_buyer_id\":\"客户丙\"}")));
   }
 
   @Test void exactSaleVerificationRejectsMismatchedShopWithoutWriting() throws Exception {
@@ -422,17 +492,17 @@ class JushuitanDocumentServiceTest {
   @Test void offlineCandidatesSendTheExplicitFilterAndNeverAdmitOtherOrMissingShops() throws Exception {
     when(client.query(eq(SALES), anyMap())).thenReturn(json("""
         {"code":0,"data":{"orders":[
-          {"shop_id":0,"o_id":11,"so_id":"offline-11","status":"Sent","send_date":"2026-11-01","pay_amount":"10.00"},
-          {"shop_id":7,"o_id":12,"so_id":"other-shop","status":"Sent","send_date":"2026-11-01"},
-          {"o_id":13,"so_id":"missing-shop","status":"Sent","send_date":"2026-11-01"},
-          {"shop_id":false,"o_id":14,"so_id":"invalid-shop","status":"Sent","send_date":"2026-11-01"},
-          {"shop_id":0.0,"o_id":15,"so_id":"fractional-shop","status":"Sent","send_date":"2026-11-01"},
-          {"shop_id":0,"o_id":0,"so_id":"invalid-order","status":"Sent","send_date":"2026-11-01"},
-          {"shop_id":0,"o_id":16,"so_id":"wrong-date","status":"Sent","send_date":"2026-10-31"},
-          {"shop_id":0,"o_id":17,"so_id":"canceled","status":"Cancelled","send_date":"2026-11-01"}
+          {"shop_id":0,"o_id":11,"so_id":"offline-11","shop_buyer_id":"客户甲","status":"Sent","send_date":"2026-11-01","pay_amount":"10.00"},
+          {"shop_id":7,"o_id":12,"so_id":"other-shop","shop_buyer_id":"客户甲","status":"Sent","send_date":"2026-11-01"},
+          {"o_id":13,"so_id":"missing-shop","shop_buyer_id":"客户甲","status":"Sent","send_date":"2026-11-01"},
+          {"shop_id":false,"o_id":14,"so_id":"invalid-shop","shop_buyer_id":"客户甲","status":"Sent","send_date":"2026-11-01"},
+          {"shop_id":0.0,"o_id":15,"so_id":"fractional-shop","shop_buyer_id":"客户甲","status":"Sent","send_date":"2026-11-01"},
+          {"shop_id":0,"o_id":0,"so_id":"invalid-order","shop_buyer_id":"客户甲","status":"Sent","send_date":"2026-11-01"},
+          {"shop_id":0,"o_id":16,"so_id":"wrong-date","shop_buyer_id":"客户甲","status":"Sent","send_date":"2026-10-31"},
+          {"shop_id":0,"o_id":17,"so_id":"canceled","shop_buyer_id":"客户甲","status":"Cancelled","send_date":"2026-11-01"}
         ]}}
         """));
-    var result = service.settlementCandidates(json("\"0\""), LocalDate.parse("2026-11-01"), LocalDate.parse("2026-11-01"));
+    var result = service.settlementCandidates(json("\"0\""), LocalDate.parse("2026-11-01"), LocalDate.parse("2026-11-01"), buyer());
     assertEquals(List.of("11"), result.stream().map(Sale::id).toList());
     assertEquals("0", result.getFirst().shopId());
     verify(client, times(2)).query(eq(SALES), argThat(request -> {
@@ -465,7 +535,7 @@ class JushuitanDocumentServiceTest {
 
   @Test void offlineShopDoesNotAllowZeroDocumentIdsOrInvalidShopCoercion() throws Exception {
     for (String invalid : List.of("-1", "null", "false", "0.0", "\"missing\""))
-      assertThrows(ApiException.class, () -> service.settlementCandidates(json(invalid), LocalDate.parse("2026-11-01"), LocalDate.parse("2026-11-01")));
+      assertThrows(ApiException.class, () -> service.settlementCandidates(json(invalid), LocalDate.parse("2026-11-01"), LocalDate.parse("2026-11-01"), buyer()));
     assertThrows(ApiException.class, () -> service.verifySales(json("[{\"shopId\":0,\"oId\":0}]")));
     verifyNoInteractions(client);
     verify(db, never()).jdbc();

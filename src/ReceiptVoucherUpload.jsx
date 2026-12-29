@@ -10,7 +10,7 @@ export function ReceiptVoucherGallery({attachments=[],title='收款凭证',onRem
  if(!images.length&&!empty)return null;
  return <section className="receipt-vouchers" aria-label={title}><h3>{title}</h3>
   {!images.length?<p className="form-hint">暂无本次收款凭证。</p>:<div className="receipt-voucher-images">{images.map((image,index)=><figure key={`${image?.url}-${index}`}>
-   {privateVoucherUrl(image?.url)?<BusinessImage link src={image.url} alt={image.name||'收款凭证 '+(index+1)} loading="lazy"/>:<span className="form-hint">历史图片暂不可预览</span>}
+   {privateVoucherUrl(image?.url)?<BusinessImage preview src={image.url} alt={image.name||'收款凭证 '+(index+1)} loading="lazy"/>:<span className="form-hint">历史图片暂不可预览</span>}
    <figcaption title={image?.name}>{image?.name||'收款凭证 '+(index+1)}</figcaption>
    {onRemove&&<button type="button" className="link-btn" disabled={disabled} aria-label={'删除收款凭证 '+(image?.name||index+1)} onClick={()=>onRemove(index)}>删除</button>}
   </figure>)}</div>}

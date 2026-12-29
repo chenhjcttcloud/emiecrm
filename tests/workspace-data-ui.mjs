@@ -113,6 +113,7 @@ const server = createServer(async (req, res) => {
       }
       if(/^orders\/[^/]+\/editor-requests\//.test(path)){if(editorLookupFailure)return respond(editorLookupFailure,{error:'合成恢复查询暂时失败'});const id=decodeURIComponent(path.split('/').at(-1));const result=editorLedger.get(account+':'+id);return respond(200,result?{found:true,...result}:{found:false})}
       if (path === 'orders/list') return respond(200, orderPage(url));
+      if (path === 'legacy/history/prepayments') return respond(200, []);
       if (path === 'sales/items') return respond(200, itemPage());
       if (path === 'dashboard/sales') return respond(200, dashboard);
       if (path === 'me') return respond(200, {name: 'fixture-' + account, displayName: '测试员', role: '管理员',
@@ -127,7 +128,7 @@ const server = createServer(async (req, res) => {
       if (path === 'feishu/approvals/config') return respond(200, {enabled: editorFormal, required: true, canSubmit: editorFormal, salesEnabled: editorFormal,salesRecipientRequired:true,salesDiscountRequired:false});
       if (path === 'feishu/receipt-approvals/config') return respond(200, {enabled: false, required: false});
       if (['auth/feishu/config', 'tax-transfers/config'].includes(path)) return respond(200, {enabled: false});
-      if (['system/users', 'system/payment-methods', 'feishu/receipt-approvals', 'tax-transfers', 'jst/shipments', 'jst/warehouses', 'jst/logistics-companies'].includes(path)) return respond(200, []);
+      if (['system/member-names', 'system/payment-methods', 'feishu/receipt-approvals', 'tax-transfers', 'jst/shipments', 'jst/warehouses', 'jst/logistics-companies'].includes(path)) return respond(200, []);
       if (path.endsWith('/revisions')) return respond(200, {canReopen: false, reason: '', activeRevision: null, rows: []});
       if (path.endsWith('/history')) return respond(200, {entries: []});
       if (path.endsWith('/flow')) return respond(200, {nodes: [], timeline: []});
@@ -170,6 +171,39 @@ try {
       assert(performance.now() < deadline, 'fixture requests failed to settle'); await delay(30);
     }
     await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  }
+  async function checkPaymentVisibility(page) {
+    const widths = [320, 390, 768, 1024, 1100, 1200, 1280, 1366, 1440, 1600];
+    for (const width of widths) {
+      await page.setViewportSize({width, height: 800});
+      await settled(page);
+      const layout = await page.locator('.sales-orders-table').evaluate(table => {
+        const header = table.tHead.rows[0], row = table.tBodies[0].rows[0];
+        const visible = el => el.getClientRects().length > 0;
+        const labels = [...header.cells].filter(visible).map(cell => cell.innerText);
+        const badges = [...table.tBodies[0].rows].slice(0, 3).flatMap(r =>
+          [...r.querySelectorAll('td:first-child .badge, td:nth-child(7) .badge')].filter(visible));
+        const clear = el => {
+          const rect = el.getBoundingClientRect();
+          return rect.left >= table.parentElement.getBoundingClientRect().left &&
+            rect.right <= row.lastElementChild.getBoundingClientRect().left &&
+            el.scrollWidth <= el.clientWidth + 1;
+        };
+        return {labels, badges: badges.map(b => b.innerText), clear: badges.every(clear),
+          namesVisible: header.cells[2].getBoundingClientRect().right <= Math.min(
+            table.parentElement.getBoundingClientRect().right, row.lastElementChild.getBoundingClientRect().left) + 1,
+          totalClear: clear(row.cells[7]), scroll: table.parentElement.scrollLeft};
+      });
+      const message = JSON.stringify({width, layout});
+      assert.equal(layout.scroll, 0, message);
+      assert.deepEqual(layout.badges, ['未回款', '部分回款', '已回款'], message);
+      assert(layout.clear && layout.labels.some(label => label.includes('回款状态')), message);
+      assert.deepEqual(layout.labels.slice(1, 3), ['签单人', '提交人'], message);
+      assert(layout.namesVisible, message);
+      if (width >= 1024) assert.deepEqual(layout.labels.slice(6, 8), ['回款状态', '订单总额'], message);
+      if (width >= 1024) assert(layout.totalClear, message);
+    }
+    reports.push({step: 'payment-visibility', widths});
   }
   async function checkOrderRefresh(page, width) {
     await page.setViewportSize({width, height: 1100});
@@ -273,8 +307,11 @@ try {
       checks.push({name, size, page, requestedPage: requestPage, rows: count});
     }
     try {
-      await checkPage('default-20', () => p.goto(fixture.url), 20, 1, 20);
-      assert.deepEqual(await pageSize().locator('option').evaluateAll(options => options.map(option => option.value)), ['20', '50', '100']);
+      await checkPage('default-15', () => p.goto(fixture.url), 15, 1, 15);
+      assert.deepEqual(await pageSize().locator('option').evaluateAll(options => options.map(option => option.value)), ['15', '20', '50', '100']);
+      await checkPage('next-15', () => pagination().getByRole('button', {name: '下一页', exact: true}).click(), 15, 2, 15);
+      await checkPage('select-20', () => pageSize().selectOption('20'), 20, 1, 20, {reset: true});
+      await checkPage('reload-explicit-20', () => p.reload(), 20, 1, 20);
       await checkPage('select-50', () => pageSize().selectOption('50'), 50, 1, 50, {reset: true});
       await checkPage('next-50', () => pagination().getByRole('button', {name: '下一页', exact: true}).click(), 50, 2, 50);
       await checkPage('select-100-from-page-2', () => pageSize().selectOption('100'), 100, 1, 100, {reset: true});
@@ -300,7 +337,7 @@ try {
         account = next;
         await checkPage('account-' + next + '-restore-' + size, () => p.reload(), size, 1, size);
       }
-      await switchAccount('b', 20);
+      await switchAccount('b', 15);
       await checkPage('account-b-select-50', () => pageSize().selectOption('50'), 50, 1, 50, {reset: true});
       await switchAccount('a', 100);
       await switchAccount('b', 50);
@@ -311,7 +348,7 @@ try {
       stored = {...stored, revision: stored.revision + 1, orders: []};
       await checkPage('clamp-empty', () => p.evaluate(() => window.dispatchEvent(new Event('focus'))), 50, 1, 0, {requestPage: 3});
     } finally {await fixture.context.close(); stored = syntheticState(); account = 'a'; approvalGeneration = 0;}
-    for (const invalid of ['5', '200', 'not-a-number', 'storage-unavailable']) {
+    for (const invalid of ['20', '5', '200', 'not-a-number', 'storage-unavailable']) {
       const invalidFixture = await newPage();
       await invalidFixture.context.addInitScript(value => {
         const key = 'crm-order-page-size:fixture-a';
@@ -324,14 +361,112 @@ try {
         const first = requests.length;
         await invalidFixture.page.goto(invalidFixture.url); await invalidFixture.page.locator('.sales-orders-table tbody tr').first().waitFor();
         await settled(invalidFixture.page);
-        assert.equal(await invalidFixture.page.getByRole('combobox', {name: '分页每页条数', exact: true}).inputValue(), '20', invalid + ': default selection');
-        assert.equal(await invalidFixture.page.locator('.sales-orders-table tbody tr').count(), 20, invalid + ': default rows');
-        assert(requests.slice(first).filter(request => request.path === 'orders/list').every(request => request.pageSize === 20), invalid + ': default API page size');
-        checks.push({name: 'invalid-stored-' + invalid, size: 20, page: 1, rows: 20});
+        assert.equal(await invalidFixture.page.getByRole('combobox', {name: '分页每页条数', exact: true}).inputValue(), '15', invalid + ': default selection');
+        assert.equal(await invalidFixture.page.locator('.sales-orders-table tbody tr').count(), 15, invalid + ': default rows');
+        assert(requests.slice(first).filter(request => request.path === 'orders/list').every(request => request.pageSize === 15), invalid + ': default API page size');
+        checks.push({name: invalid === '20' ? 'legacy-default-20' : 'invalid-stored-' + invalid, size: 15, page: 1, rows: 15});
       } finally {await invalidFixture.context.close();}
     }
     reports.push({step: 'order-page-size', checks, customerPaginationUnchanged: true, persistedAcrossModulesAndReload: true,
       accountIsolation: true, invalidStorageFallback: true, backendPageClamp: true});
+  }
+  async function checkListLayout() {
+    const {page, context, url} = await newPage();
+    const main = page.locator('.main');
+    const next = main.getByRole('button', {name: '下一页', exact: true});
+    const firstNumber = main.locator('.order-id-link').first();
+    // Test hit targets before clicking. Playwright would otherwise scroll to offscreen controls.
+    async function checkVisible() {
+      const result = await main.evaluate(area => {
+        const pager = area.querySelector('.panel > .pagination');
+        const bounds = pager.getBoundingClientRect();
+        const top = area.getBoundingClientRect().top;
+        const reachable = [...pager.querySelectorAll('select, button')].every(el => {
+          const rect = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        });
+        const visibleRows = [...area.querySelectorAll('tbody tr')].filter(row => {
+          const rect = row.getBoundingClientRect();
+          return rect.top >= top && rect.bottom <= bounds.top;
+        }).length;
+        return {reachable, visibleRows, inside: bounds.top >= top && bounds.bottom <= innerHeight,
+          overflow: area.scrollWidth - area.clientWidth};
+      });
+      assert(result.reachable && result.inside && result.overflow <= 1, JSON.stringify(result));
+      return result.visibleRows;
+    }
+    try {
+      for (const [width, height] of [[1366, 768], [390, 844]]) {
+        await page.setViewportSize({width, height});
+        await page.goto(url); await firstNumber.waitFor(); await settled(page);
+        const initialRows = await checkVisible();
+        assert(initialRows >= 6, 'leave room for order rows above the pager');
+        await next.click();
+        await page.getByRole('button', {name: '查看订单 ' + stored.orders[15].orderNumber, exact: true}).waitFor();
+        assert.equal(await main.evaluate(area => area.scrollTop), 0);
+        const scroll = main.locator('.table-scroll');
+        await scroll.evaluate(el => {el.scrollLeft = 120;});
+        await main.evaluate(el => {el.scrollTop = el.scrollHeight;});
+        await checkVisible();
+        await next.click();
+        await page.getByRole('button', {name: '查看订单 ' + stored.orders[30].orderNumber, exact: true}).waitFor();
+        // Scrolling rounds to physical pixels, whereas the header position can be fractional.
+        assert(await scroll.evaluate(el => Math.abs(el.getBoundingClientRect().top - el.closest('.main').getBoundingClientRect().top) <= 1));
+        assert.equal(await scroll.evaluate(el => el.scrollLeft), 120, 'paging preserves the visible columns');
+        await checkVisible();
+        const toggle = main.getByRole('button', {name: '筛选', exact: true});
+        await toggle.click();
+        await main.locator('.order-filter-panel select').selectOption('草稿');
+        await toggle.click();
+        const clear = main.getByRole('button', {name: '清除审批状态筛选', exact: true});
+        await clear.click();
+        assert.equal(await clear.count(), 0);
+        await checkVisible();
+        reports.push({step: 'list-layout', width, height, initialRows});
+        await page.goto(origin + '/#customers');
+        await main.locator('.customer-table tbody tr').first().waitFor(); await settled(page);
+        await checkVisible();
+        await next.click();
+        assert.equal(await main.locator('.customer-table tbody tr').count(), 30);
+        await checkVisible();
+      }
+    } finally {await context.close();}
+  }
+  async function checkApprovalPagination() {
+    stored = syntheticState(); approvalGeneration = 0;
+    const fixture = await newPage(), p = fixture.page;
+    const gate = Promise.withResolvers(), started = Promise.withResolvers();
+    try {
+      await p.goto(fixture.url);
+      await p.locator('.sales-orders-table tbody tr').first().waitFor();
+      await settled(p);
+      await p.route(origin + '/api/orders/list*', async route => {
+        started.resolve(); await gate.promise; await route.continue();
+      }, {times: 1});
+      approvalGeneration++;
+      const approvals = p.waitForResponse(r => new URL(r.url()).pathname === '/api/feishu/approvals');
+      const original = p.waitForResponse(r => {
+        const url = new URL(r.url());
+        return url.pathname === '/api/orders/list' && url.searchParams.get('page') === '1';
+      });
+      await p.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await Promise.all([started.promise, approvals]);
+      // The approval response has completed, but its page-one confirmation is still pending.
+      await p.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+      const nextPage = p.waitForResponse(r => {
+        const url = new URL(r.url());
+        return url.pathname === '/api/orders/list' && url.searchParams.get('page') === '2';
+      });
+      await p.getByRole('button', {name: '下一页', exact: true}).click();
+      assert.equal((await nextPage).status(), 200);
+      await p.getByRole('button', {name: '查看订单 ' + stored.orders[15].orderNumber, exact: true}).waitFor();
+      gate.resolve(); await original; await settled(p);
+      assert.equal(await p.getByText(/飞书审批状态读取失败/).count(), 0);
+      assert.equal(await p.getByRole('button', {name: '查看订单 ' + stored.orders[15].orderNumber, exact: true}).count(), 1);
+      reports.push({step: 'approval-pagination-race', latestPageVisible: true, falseApprovalErrorAbsent: true});
+    } finally {
+      gate.resolve(); await fixture.context.close(); stored = syntheticState(); approvalGeneration = 0;
+    }
   }
   async function checkCompactEditor() {
     stored=syntheticState(); account='a'; editorFormal=true; editorBehavior='success'; editorLedger.clear();
@@ -350,7 +485,19 @@ try {
       await dialog.getByRole('spinbutton',{name:'数量',exact:true}).fill('2.333333');await dialog.getByRole('spinbutton',{name:'销售价',exact:true}).fill('0.002612');
       await dialog.getByLabel('备注',{exact:true}).fill('compact mine');
       if(formal){
-        for(const [label,value]of [['省份','广东省'],['城市','深圳市'],['区 / 县','南山区']]){await dialog.getByRole('button',{name:new RegExp('^'+label+'，')}).click();const search=p.getByRole('combobox',{name:'搜索或填写'+label,exact:true});await search.fill(value);await search.press('Enter')}
+        await dialog.getByRole('spinbutton',{name:'运费',exact:true}).fill('15.28');
+        for(const [label,value]of [['省份','广东省'],['城市','深圳市'],['区 / 县','南山区']]){
+          const trigger=dialog.getByRole('button',{name:new RegExp('^'+label+'，')});
+          await trigger.evaluate(el=>el.scrollIntoView({behavior:'instant',block:'center'}));
+          await settled(p);
+          await trigger.click();
+          const search=p.getByRole('combobox',{name:'搜索或填写'+label,exact:true});
+          await search.fill(value);
+          await search.press('Enter');
+          await search.waitFor({state:'hidden'});
+          await trigger.filter({hasText:value}).waitFor();
+          await settled(p);
+        }
         await dialog.getByRole('textbox',{name:'详细地址',exact:true}).fill('合成地址1号');
       }
       await settled(p);
@@ -368,7 +515,22 @@ try {
       await newForm(true);stored={...stored,revision:stored.revision+1,orders:stored.orders.map((row,i)=>i===1?{...row,note:'unrelated remote'}:row)};
       await clickSave(200,'提交订单');await dialog.waitFor({state:'hidden'});
       const formal=requests.slice(first).find(r=>r.path.endsWith('/editor-submit'));assert(formal.body.approval);assert.equal(formal.body.order.items[0].price,'0.002612');assert.equal(formal.body.order.items[0].qty,'2.333333');
+      assert.equal(formal.body.order.freight,15.28);assert.equal(formal.body.order.total,15.29);
       noFullSince(first,'formal-unrelated-update');
+      await restart();first=requests.length;await newForm();
+      const freight=dialog.getByRole('spinbutton',{name:'运费',exact:true});
+      await freight.fill('12.35');
+      await dialog.getByText('¥ 12.36',{exact:true}).waitFor();
+      await clickSave();await dialog.waitFor({state:'hidden'});
+      assert.equal(stored.orders[0].freight,12.35);
+      assert.equal(stored.orders[0].total,12.36);
+      await editFirst();
+      assert.equal(await freight.inputValue(),'12.35');
+      await freight.clear();
+      await clickSave();await dialog.waitFor({state:'hidden'});
+      assert.equal(stored.orders[0].freight,0);
+      assert.equal(stored.orders[0].total,0.01);
+      noFullSince(first,'new-draft-freight-reopen-clear');
       await restart();first=requests.length;await editFirst();await dialog.getByLabel('备注',{exact:true}).fill('local kept');await dialog.getByRole('spinbutton',{name:'数量',exact:true}).fill('2');
       stored={...stored,revision:stored.revision+1,orders:stored.orders.map((row,i)=>i?row:{...row,owner:'远端签单人',paid:5})};
       await clickSave(409);assert.equal(await dialog.getByLabel('备注',{exact:true}).inputValue(),'local kept');assert(await dialog.getByRole('button',{name:'提交订单',exact:true}).isDisabled());
@@ -419,11 +581,14 @@ try {
         const fullResponse=p.waitForResponse(response=>new URL(response.url()).pathname==='/api/state');releaseFull();await fullResponse;await settled(p);
       }finally{releaseFull();await p.unroute(origin+'/api/state*')}
       assert.equal(stored.orders[0].type,'预收款订单');assert.equal(stored.orders[0].total,88.35);results.push({name:'advance-closes-before-full-refresh',fullRefreshAfterClose:true});
-      await restart();let releaseContext;const contextGate=new Promise(done=>{releaseContext=done});
+      let releaseContext;const contextGate=new Promise(done=>{releaseContext=done});
       await p.route(origin+'/api/orders/editor-context*',async route=>{await contextGate;try{await route.continue()}catch{}},{times:1});
       try{
         const request=p.waitForRequest(request=>new URL(request.url()).pathname==='/api/orders/editor-context');
-        await p.getByRole('button',{name:'新建销售订单',exact:true}).click();await request;
+        await p.getByRole('button',{name:'订单管理',exact:true}).click();await request;
+        await p.getByRole('button',{name:'新建销售订单',exact:true}).click();await dialog.waitFor();
+        assert(await dialog.getByRole('button',{name:/^客户名称，/}).isDisabled());
+        await dialog.getByRole('button',{name:'取消',exact:true}).click();await dialog.waitFor({state:'hidden'});
         await p.getByRole('button',{name:'客户管理',exact:true}).click();await p.locator('.customer-table tbody tr').first().waitFor();releaseContext();await settled(p);
         assert.equal(await dialog.count(),0,'late editor context cannot open a modal on another module');
         await p.getByRole('button',{name:'订单管理',exact:true}).click();await p.locator('.order-id-link').first().waitFor();await settled(p);
@@ -433,8 +598,71 @@ try {
     }finally{await fixture.context.close();stored=syntheticState();account='a';editorFormal=false;editorBehavior='success';editorLookupFailure=0;editorLedger.clear()}
     reports.push({step:'compact-order-editor',checks:results,smallSingleOrderBody:true,draftAndPricePreserved:true,unknownOriginalIdentity:true});
   }
+  async function checkApprovedEdits(){
+    const original=stored;
+    stored=syntheticState();
+    stored.products.forEach(p=>p.jstEnvironment='sandbox');
+    const row=stored.orders[0];
+    row.status='已批准';
+    const before=structuredClone(row);
+    const {page:p,context,url}=await newPage();
+    let record={status:'NONE',canSubmit:true,environment:'sandbox'}, submissions=0;
+    p.setDefaultTimeout(6500);
+    const api=origin+'/api/orders/o0/';
+    await p.route(api+'notes-approval',route=>route.fulfill({json:{status:'NONE',canSubmit:true,hasOrderEdits:true}}));
+    await p.route(api+'edit-approval',async route=>{
+      if(route.request().method()==='POST'){
+        submissions++;
+        const body=route.request().postDataJSON();
+        assert.equal(body.confirmed,true);assert(body.baseOrderEtag);assert(body.requestId);
+        assert.deepEqual(Object.keys(body).sort(),['baseOrderEtag','confirmed','freight','items','reason','requestId']);
+        assert.equal(body.reason,'合成订单追加商品');assert.equal(Number(body.items[0].price),60);
+        assert.equal(body.items[0].qty,2);assert.equal(body.freight,5);
+        record={id:'edit-test',orderId:row.id,status:'PENDING',canSubmit:false,reason:body.reason,
+          beforeOrder:before,proposedOrder:{items:body.items,total:125,freight:5}};
+      }
+      return route.fulfill({json:record});
+    });
+    await p.route(api+'edit-approval/sync',route=>{
+      assert.equal(route.request().method(),'POST');
+      Object.assign(row,record.proposedOrder);stored.revision++;
+      record={...record,status:'APPROVED',applicationStatus:'APPLIED'};
+      return route.fulfill({json:record});
+    });
+    try{
+      await p.goto(url);
+      await p.locator('.order-menu-trigger').first().click();
+      const menu=p.getByRole('group',{name:'订单操作',exact:true});
+      await menu.getByRole('button',{name:'修改订单',exact:true}).click();
+      const dialog=p.getByRole('dialog',{name:'修改订单',exact:true});
+      await dialog.getByLabel('数量',{exact:true}).fill('2');
+      await dialog.getByLabel('单价',{exact:true}).fill('60');
+      await dialog.getByLabel('运费',{exact:true}).fill('5');
+      await dialog.getByLabel('变更原因',{exact:true}).fill('合成订单追加商品');
+      const preview=dialog.getByRole('button',{name:'预览变更审批',exact:true});
+      await preview.click();
+      await p.getByRole('button',{name:'返回修改',exact:true}).click();
+      assert.equal(submissions,0);
+      await preview.click();
+      await p.getByRole('button',{name:'确认提交飞书审批',exact:true}).click();
+      await dialog.waitFor({state:'hidden'});
+      assert.equal(submissions,1);assert.deepEqual(row,before);
+      await p.getByRole('button',{name:'查看订单 '+row.orderNumber,exact:true}).click();
+      const status=p.locator('[data-edit-approval]');
+      await status.getByText('飞书审批中',{exact:true}).waitFor();
+      await status.getByRole('button',{name:'同步修改审批'}).click();
+      await status.getByText('已通过并生效',{exact:true}).waitFor();
+      assert.equal(row.total,125);assert.equal(row.paid,before.paid);
+      reports.push({step:'approved-order-edit',submissions,originalPreserved:true});
+    }finally{await context.close();stored=original}
+  }
+  if (!benchOnly) await checkApprovalPagination();
+  if (!benchOnly) await checkApprovedEdits();
   if (!benchOnly) await checkCompactEditor();
-  if (!benchOnly || process.env.UI_PAGINATION_CHECK === '1') await checkOrderPagination();
+  if (!benchOnly || process.env.UI_PAGINATION_CHECK === '1') {
+    await checkOrderPagination();
+    await checkListLayout();
+  }
   const {page, context, url} = await newPage();
   const orderReady = () => page.locator('.data-table tbody .order-id-link').first().waitFor();
   const cold = await step(page, 'cold-orders', () => page.goto(url), orderReady);
@@ -480,6 +708,8 @@ try {
   }
   if (!benchOnly) {
     stored = syntheticState(); approvalGeneration = 0;
+    Object.assign(stored.orders[1], {status: '已批准', paid: '45.00'});
+    Object.assign(stored.orders[2], {status: '已批准', paid: '100.00'});
     stored.orders[1].created = '2026-12-11T01:45:09Z';
     stored.orders[2].created = '2026-12-11 08:17:26';
     stored.orders[3].created = '2026-12-10';
@@ -498,12 +728,14 @@ try {
       directions.push(params.get('sort'));
       await settled(p);
     }
+    const pageStart=requests.length;
     await checkListRequest(() => p.goto(edit.url), '', 'desc');
     await p.locator('.order-id-link').first().waitFor();
     const timestamps = await p.locator('.sales-orders-table tbody tr').evaluateAll(rows =>
       rows.slice(0, 5).map(row => row.cells[0].querySelector('time')?.textContent ?? null));
     assert.deepEqual(timestamps, ['2026-12-11 10:00', '2026-12-11 09:45', '2026-12-11 08:17', '2026-12-10', null]);
     if (process.env.UI_ORDER_PREVIEW) await p.screenshot({path: process.env.UI_ORDER_PREVIEW});
+    await checkPaymentVisibility(p);
     await checkListRequest(() => search.fill('测试客户'), '测试客户', 'desc');
     await checkListRequest(() => toggleSort.click(), '测试客户', 'asc');
     await checkListRequest(() => toggleSort.click(), '测试客户', 'desc');
@@ -513,7 +745,8 @@ try {
     let first = requests.length;
     await p.getByRole('button', {name: '新建销售订单', exact: true}).click();
     let dialog = p.getByRole('dialog', {name: '订单与收款表单', exact: true}); await dialog.waitFor();
-    assert(requests.slice(first).some(r=>r.path==='orders/editor-context'),'opening an order form must read current compact context');
+    assert.equal(requests.slice(pageStart).filter(r=>r.path==='orders/editor-context').length,1,'list and new order share one read at the same revision');
+    assert(await dialog.getByRole('button',{name:/^客户名称，/}).isEnabled());
     assert.equal(requests.slice(first).some(r=>r.path==='state'||r.path==='jst/shipments'),false,'new order must not read complete state or all shipments');
     await dialog.getByRole('button', {name: '取消', exact: true}).click(); await dialog.waitFor({state: 'hidden'});
     await p.getByRole('button', {name: '客户管理', exact: true}).click(); await p.locator('.customer-table tbody tr').first().waitFor(); await settled(p);

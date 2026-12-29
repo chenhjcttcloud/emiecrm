@@ -86,3 +86,93 @@ test('退出重试的迟到401不清除另一个新登录令牌',async()=>{
  await assert.rejects(api('logout',{}, {logoutToken:'old-logout-token'}),error=>error.status===401);
  assert.equal(storage.get('crm-token'),'new-login-token');assert.deepEqual(events,[]);
 });
+
+test('预览先校验人员，成功才重载，晚到的响应不能恢复旧视角',async()=>{
+ const {storage}=setup('developer');
+ let reloads=0,finish;
+ window.location={reload:()=>reloads++};
+ const {previewPerson}=await import('../src/authApi.js');
+ const user={name:'海外销售',canSwitchView:true,viewingAs:true};
+ globalThis.fetch=async()=>Response.json({...user,name:'another'});
+ await assert.rejects(previewPerson(user.name),/未能确认/);
+ assert.equal(storage.has('crm-view-as'),false);
+ globalThis.fetch=async(url,options)=>{
+  assert.equal(url,'/api/me');assert.equal(options.headers.Authorization,'Bearer developer');
+  assert.equal(options.headers['X-CRM-View-As'],encodeURIComponent(user.name));
+  return new Promise(resolve=>finish=()=>resolve(Response.json(user)));
+ };
+ const canceled=new AbortController(),first=previewPerson(user.name,canceled.signal);
+ canceled.abort();finish();await first;
+ assert.equal(reloads,0);
+ const second=previewPerson(user.name);
+ storage.delete('crm-token');finish();await second;
+ assert.equal(storage.has('crm-view-as'),false);assert.equal(reloads,0);
+ storage.set('crm-token','developer');
+ const third=previewPerson(user.name);finish();await third;
+ assert.equal(storage.get('crm-view-as'),user.name);assert.equal(reloads,1);
+ assert.equal(storage.get('crm-token'),'developer');
+});
+
+test('人员视角限制写入，隔离图片、导出和读取缓存，返回时仍保护旧页面的延迟请求',async()=>{
+ const {storage}=setup('developer'),target='中文账号';
+ storage.set('crm-view-as',target);
+ const view=await import('../src/authApi.js?preview');
+ assert.notEqual(view.preferenceAccount({name:target,viewingAs:true}),view.preferenceAccount({name:target}));
+ const {apiCacheScope}=await import('../src/authApi.js');
+ assert.notEqual(apiCacheScope(),view.apiCacheScope());
+ const calls=[];
+ globalThis.fetch=async(url,options)=>{calls.push({url,options});return Response.json({})};
+ await view.authorizedFetch('/api/assets/image');
+ await view.authorizedFetch('/api/orders/export?page=1');
+ await view.api('jst/inventory',{warehouseId:1});
+ for(const {options} of calls){
+  assert.equal(options.headers.Authorization,'Bearer developer');
+  assert.equal(options.headers['X-CRM-View-As'],encodeURIComponent(target));
+  assert.equal(options.cache,'no-store');
+ }
+ for(const path of ['state','orders/number-reservations','system/users','jst/settlements','customers/import']){
+  await assert.rejects(view.api(path,{}),error=>error.status===403&&/只读/.test(error.message));
+ }
+ await assert.rejects(view.uploadImage(new Blob()),/只读/);
+ assert.equal(calls.length,3);
+ await view.api('logout',{});
+ assert.equal(calls.at(-1).options.headers['X-CRM-View-As'],undefined);
+ window.location={reload(){}};
+ view.returnToSelf();
+ assert.equal(storage.has('crm-view-as'),false);
+ await assert.rejects(view.api('state',{}),/只读/);
+ await assert.rejects(view.api('me'),error=>error.status===403);
+ assert.equal(storage.get('crm-token'),'developer');
+});
+
+test('401清除当前视角，重新登录不能沿用旧视角',async()=>{
+ const {storage}=setup('expired');
+ storage.set('crm-view-as','someone');
+ const view=await import('../src/authApi.js?expired');
+ globalThis.fetch=async()=>Response.json({error:'请先登录'},{status:401});
+ await assert.rejects(view.api('me'),error=>error.status===401);
+ assert.equal(storage.has('crm-view-as'),false);assert.equal(view.inPersonView(),false);
+ storage.set('crm-token','new');
+ globalThis.fetch=async(_url,options)=>{
+  assert.equal(options.headers['X-CRM-View-As'],undefined);
+  return Response.json({name:'new-user'});
+ };
+ await view.api('me');
+});
+
+test('仅在人员、角色或部门保存成功后发送无个人信息的名单更新通知',async()=>{
+ setup('session');
+ const messages=[];
+ window.BroadcastChannel=class{
+  constructor(name){assert.equal(name,'crm-person-directory')}
+  postMessage(value){messages.push(value)}
+  close(){}
+ };
+ globalThis.fetch=async()=>new Response('{}');
+ await api('system/users');
+ await api('system/other',{name:'普通配置'});
+ for(const path of ['system/users','system/roles','system/departments'])await api(path,{name:'模拟人员'});
+ globalThis.fetch=async()=>new Response('{"error":"未保存"}',{status:403});
+ await assert.rejects(api('system/users',{name:'未保存'}),/未保存/);
+ assert.deepEqual(messages,['changed','changed','changed']);
+});

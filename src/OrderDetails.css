@@ -74,6 +74,31 @@
   font-variant-numeric: tabular-nums;
 }
 
+.badge.badge-order-approved { background: #eaf6f0; color: #17734a; }
+.badge.badge-order-changing { background: #fff2df; color: #a95000; }
+.badge.badge-order-review { background: #ffebee; color: #b42336; }
+.order-review-trigger {
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+.order-review-trigger .badge { text-decoration: underline; text-underline-offset: 3px; }
+.order-review-trigger:hover:not([aria-disabled="true"]) .badge { background: #ffdde2; }
+.order-review-trigger[aria-disabled="true"] { cursor: default; }
+[data-native-review] { scroll-margin-block: 18px; }
+.order-review-trigger:focus-visible,
+[data-native-review]:focus { outline: 2px solid #5277e8; outline-offset: 3px; }
+.order-original-items { margin-top: 12px; }
+.order-original-items summary { cursor: pointer; color: #415e86; font-size: 13px; }
+.order-original-items[open] summary { margin-bottom: 8px; }
+.order-modification .order-detail-section-heading { margin-bottom: 12px; }
+.order-modification h3 { margin: 0; }
+.order-modification p { line-height: 1.7; overflow-wrap: anywhere; }
+
 .order-detail-table-scroll {
   overflow-x: auto;
   border: 1px solid #e7edf7;
@@ -167,3 +192,15 @@
 
 .order-id-link{border:0;padding:0;background:none;color:#4566c2;text-align:left;font:inherit;cursor:pointer}.order-id-link:hover{text-decoration:underline}.order-id-link:disabled{cursor:default}.order-detail-source{color:#8b9ab2;font-size:12px;margin:0 0 18px}.order-products-caption{margin:12px 0 0;font-size:12px;color:#7b8da8;line-height:1.8}.order-detail-table td small{max-width:300px}.order-editor-products-tools{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.order-editor-products-tools .link-btn{white-space:nowrap}
 .order-editor-products-tools>span{font-size:12px;color:#8898b0}.order-editor-products-tools em{color:#dc8f8a;font-style:normal;margin-left:4px}
+.order-editor-amounts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 20px;align-items:center;margin:0 0 22px}
+.order-editor-amounts .field,.order-editor-amounts .read-field{margin:0;min-width:0;color:#68768c}
+.order-editor-amounts .read-field p{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.order-editor-amounts .read-field:nth-child(3) p{font-weight:600;color:#3457b1}
+.order-editor-amounts input[aria-invalid=true]{border-color:#d66767}
+@media(max-width:580px){
+ .order-editor-amounts{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .order-editor-amounts .field{grid-column:1/-1}
+}
+
+.order-editor-amounts .freight-mode-field{grid-column:1/-1}
+.order-editor-amounts .freight-mode-field small{display:block;margin-top:6px;color:#68768c}

@@ -84,10 +84,11 @@ public class JushuitanDocumentService {
 
   public Documents get(String orderId, Actor actor) {
     actor.require("business.read");
-    requireSalesOrder(orderId, false, actor);
+    requireSalesOrder(orderId, db.state(false), actor);
     var shipment = shipment(orderId);
     var pushedSale = shipmentSale(shipment);
     var sales = pushedSale == null ? manualSales(orderId) : List.of(pushedSale);
+    requireLinkedShops(sales, actor);
     var saleIdsByShop = new LinkedHashMap<String, List<String>>();
     for (var sale : sales) saleIdsByShop.computeIfAbsent(sale.shopId(), ignored -> new ArrayList<>())
         .addAll(relatedSaleIds(sale, shipment));
@@ -105,6 +106,7 @@ public class JushuitanDocumentService {
     if (!remove) {
       require(shipmentSale(shipment(orderId)) == null, "该订单已通过发货记录关联聚水潭销售单");
       String shopId = requiredShopId(body.path("shopId"));
+      requireShop(shopId, actor);
       String orderNumber = requiredId(body.path("oId"), "聚水潭销售单号");
       verified = verifySale(shopId, orderNumber);
     }
@@ -112,6 +114,7 @@ public class JushuitanDocumentService {
     tx.executeWithoutResult(transaction -> {
       require(!isSettlement(requireMutableSalesOrder(orderId, true, actor)), "补录总单请使用销售子单列表调整关联");
       var priorSales = manualSales(orderId);
+      requireLinkedShops(priorSales, actor);
       require(priorSales.size() <= 1, "此订单有多个销售单关联，请核对后调整");
       var previous = priorSales.isEmpty() ? null : priorSales.getFirst();
       if (Objects.equals(previous, next)) return;
@@ -134,7 +137,46 @@ public class JushuitanDocumentService {
     });
   }
 
-  List<Sale> settlementCandidates(JsonNode shop, LocalDate start, LocalDate end) {
+  record SettlementBuyer(String customerId, String name, Set<String> buyerIds, Set<String> otherBuyerIds) {
+    boolean matches(JsonNode row) {
+      var id = row.path("buyer_id");
+      if (!id.isMissingNode() && !id.isNull() && !id.isTextual() && !id.isIntegralNumber()) return false;
+      String buyerId = id.asText("").strip();
+      if (!buyerIds.isEmpty()) return buyerIds.contains(buyerId);
+      // Unlinked customers use the same full account name as JushuitanOrderMapper.
+      var account = row.path("shop_buyer_id");
+      return !otherBuyerIds.contains(buyerId) && account.isTextual() && name.strip().equals(account.asText().strip());
+    }
+  }
+
+  SettlementBuyer settlementBuyer(JsonNode customers, String customerId) {
+    String name = null;
+    for (var customer : customers) {
+      if (customerId.equals(customer.path("id").asText())) {
+        name = customer.path("name").asText("");
+        break;
+      }
+    }
+    require(name != null, "付款客户不存在，请刷新重试");
+    var buyerIds = new HashSet<String>();
+    var otherBuyerIds = new HashSet<String>();
+    boolean ambiguous = false;
+    for (var customer : customers) {
+      boolean selected = customerId.equals(customer.path("id").asText());
+      if (!selected && name.strip().equals(customer.path("name").asText("").strip())) ambiguous = true;
+      var ids = selected ? buyerIds : otherBuyerIds;
+      for (var link : customer.path("externalLinks")) {
+        if ("jushuitan".equals(link.path("system").asText()) && environment.equals(link.path("environment").asText())
+            && "buyer".equals(link.path("type").asText()) && !link.path("id").asText("").isBlank())
+          ids.add(link.path("id").asText());
+      }
+    }
+    require(!buyerIds.isEmpty() || (!name.isBlank() && !ambiguous),
+        "无法通过名称唯一识别付款客户，请先在客户资料中关联聚水潭订单买家编号");
+    return new SettlementBuyer(customerId, name, buyerIds, buyerIds.isEmpty() ? otherBuyerIds : Set.of());
+  }
+
+  List<Sale> settlementCandidates(JsonNode shop, LocalDate start, LocalDate end, SettlementBuyer buyer) {
     String shopId = requiredShopId(shop);
     var candidates = new LinkedHashMap<String, Sale>();
     // The ERP accepts at most seven calendar days per date query.
@@ -145,6 +187,7 @@ public class JushuitanDocumentService {
             "modified_begin", from + " 00:00:00", "modified_end", through + " 23:59:59", "archive", archive));
         offlineShopFilter(filters, shopId);
         for (var row : queryRows(SALES, "orders", filters)) {
+          if (!buyer.matches(row)) continue;
           var sale = settlementSale(row, shopId);
           if (sale == null || !"Sent".equals(sale.status()) || sale.shippedOn() == null
               || sale.shippedOn().compareTo(from.toString()) < 0 || sale.shippedOn().compareTo(through.toString()) > 0)
@@ -159,6 +202,10 @@ public class JushuitanDocumentService {
   }
 
   public List<Sale> verifySales(JsonNode rows) {
+    return verifySales(rows, null);
+  }
+
+  List<Sale> verifySales(JsonNode rows, SettlementBuyer buyer) {
     var keys = saleKeys(rows, false);
     var byShop = new LinkedHashMap<String, List<String>>();
     for (var key : keys) byShop.computeIfAbsent(key.shopId(), ignored -> new ArrayList<>()).add(key.id());
@@ -173,12 +220,12 @@ public class JushuitanDocumentService {
         offlineShopFilter(request, shop.getKey());
         request.put("o_ids", batch.stream().map(Long::parseLong).toList());
         var matches = new HashMap<String, Set<Sale>>();
-        collectSettlementSales(matches, queryRows(SALES, "orders", request), shop.getKey(), batch);
+        collectSettlementSales(matches, queryRows(SALES, "orders", request), shop.getKey(), batch, buyer);
         var missing = batch.stream().filter(id -> !matches.containsKey(id)).toList();
         if (!missing.isEmpty()) {
           request.put("archive", true);
           request.put("o_ids", missing.stream().map(Long::parseLong).toList());
-          collectSettlementSales(matches, queryRows(SALES, "orders", request), shop.getKey(), missing);
+          collectSettlementSales(matches, queryRows(SALES, "orders", request), shop.getKey(), missing, buyer);
         }
         for (String id : batch) {
           var candidates = matches.getOrDefault(id, Set.of());
@@ -195,11 +242,12 @@ public class JushuitanDocumentService {
   }
 
   private static void collectSettlementSales(Map<String, Set<Sale>> matches, List<JsonNode> rows,
-                                             String shopId, List<String> requestedIds) {
+                                             String shopId, List<String> requestedIds, SettlementBuyer buyer) {
     for (var row : rows) {
       var sale = settlementSale(row, shopId);
-      if (sale != null && requestedIds.contains(sale.id()))
-        matches.computeIfAbsent(sale.id(), ignored -> new HashSet<>()).add(sale);
+      if (sale == null || !requestedIds.contains(sale.id())) continue;
+      require(buyer == null || buyer.matches(row), "聚水潭销售单 " + sale.id() + " 与所选付款客户不匹配，请重新查询");
+      matches.computeIfAbsent(sale.id(), ignored -> new HashSet<>()).add(sale);
     }
   }
 
@@ -228,15 +276,18 @@ public class JushuitanDocumentService {
     require(body.path("customerConfirmed").isBoolean() && body.path("customerConfirmed").asBoolean(),
         "请确认所选销售单属于该结算客户");
     var expected = new HashSet<>(saleKeys(body.path("previousSales"), true));
+    requireSaleShops(body.path("sales"), actor);
     var next = verifySales(body.path("sales"));
     tx.executeWithoutResult(transaction -> {
-      var current = requireMutableSalesOrder(orderId, true, actor);
+      var state = db.state(true);
+      var current = requireMutableSalesOrder(orderId, state, actor);
       require(isSettlement(current), "只有聚水潭补录总单支持批量更新销售单");
       requireSettlementApprovalMutable(orderId);
       if (!current.path("customerId").equals(order.path("customerId")))
         throw new ApiException(409, "订单客户已更新，请刷新后重试");
       requireSettlementPeriod(next, current.path("settlement"));
       var previous = manualSales(orderId);
+      requireLinkedShops(previous, actor);
       var keys = saleKeys(previous);
       if (!keys.equals(expected)) throw new ApiException(409, "销售单关联已更新，请刷新后重试");
       if (keys.equals(saleKeys(next))) return;
@@ -252,7 +303,34 @@ public class JushuitanDocumentService {
       require(before != null && after != null && stored != null && before.compareTo(after) == 0 && before.compareTo(stored) == 0,
           "调整销售单关联须保持聚水潭合计一致；金额不同请核对后重新补录");
       replaceSales(orderId, previous, updated, actor);
+      // Keep the order snapshot and the ERP links in the same transaction.
+      var settlement = (ObjectNode) current.path("settlement");
+      var beforeScope = settlement.deepCopy();
+      bindSettlementShops(settlement, updated);
+      if (!beforeScope.equals(settlement)) {
+        ((ObjectNode) state).put("revision", state.path("revision").asLong() + 1);
+        db.state(state);
+      }
     });
+  }
+
+  void bindSettlementShops(ObjectNode settlement, List<Sale> sales) {
+    var shopIds = settlement.put("environment", environment).putArray("shopIds");
+    sales.stream().map(Sale::shopId).distinct().sorted().forEach(shopIds::add);
+  }
+
+  void requireShop(String shopId, Actor actor) {
+    if (actor.shopRestricted() && !actor.scope().allows(environment, shopId))
+      throw new ApiException(403, "当前账号没有该店铺的订单权限");
+  }
+
+  void requireSaleShops(JsonNode rows, Actor actor) {
+    if (actor.shopRestricted())
+      for (var key : saleKeys(rows, false)) requireShop(key.shopId(), actor);
+  }
+
+  private void requireLinkedShops(List<Sale> sales, Actor actor) {
+    for (var sale : sales) requireShop(sale.shopId(), actor);
   }
 
   private void requireSettlementApprovalMutable(String orderId) {
@@ -271,6 +349,7 @@ public class JushuitanDocumentService {
   }
 
   private void replaceSales(String orderId, List<Sale> previous, List<Sale> next, Actor actor) {
+    requireLinkedShops(next, actor);
     require(shipment(orderId) == null, "补录总单已有聚水潭发货记录，请先核对");
     for (var sale : next) requireAvailableSale(orderId, sale);
     var retained = saleKeys(next);
@@ -354,9 +433,9 @@ public class JushuitanDocumentService {
     return order != null && SETTLEMENT_SOURCE.equals(order.path("source").asText());
   }
 
-  private JsonNode requireSalesOrder(String orderId, boolean lock, Actor actor) {
+  private JsonNode requireSalesOrder(String orderId, JsonNode state, Actor actor) {
     require(orderId.length() <= 191, "订单编号无效");
-    for (var order : db.state(lock).path("orders")) {
+    for (var order : state.path("orders")) {
       if (orderId.equals(order.path("id").asText())) {
         TaxOrderAccess.requireVisible(order, actor);
         require(!"预收款订单".equals(order.path("type").asText()), "仅销售订单可关联单据");
@@ -367,7 +446,11 @@ public class JushuitanDocumentService {
   }
 
   private JsonNode requireMutableSalesOrder(String orderId, boolean lock, Actor actor) {
-    var order = requireSalesOrder(orderId, lock, actor);
+    return requireMutableSalesOrder(orderId, db.state(lock), actor);
+  }
+
+  private JsonNode requireMutableSalesOrder(String orderId, JsonNode state, Actor actor) {
+    var order = requireSalesOrder(orderId, state, actor);
     require(!LegacyHistoryPolicy.completed(order), "历史订单流程已完成，仅供查阅，不能修改聚水潭单据关联");
     require(!BusinessService.isTaxDeclaration(order), "海外退税订单已分流海外，国内不能修改聚水潭单据关联");
     require(!"已取消".equals(order.path("status").asText()) && !order.hasNonNull("deletedAt"),
@@ -531,11 +614,13 @@ public class JushuitanDocumentService {
   private Section saleDocuments(Map<String, List<String>> saleIdsByShop, boolean returned) {
     var rows = new LinkedHashMap<String, Document>();
     String error = null;
+    // The received-returns endpoint accepts at most 20 order IDs regardless of page size.
+    int batchSize = returned ? 20 : PAGE_SIZE;
     for (var shop : saleIdsByShop.entrySet()) {
       var ids = shop.getValue();
       var shopId = shop.getKey();
-      for (int start = 0; start < ids.size(); start += PAGE_SIZE) {
-        var batch = ids.subList(start, Math.min(start + PAGE_SIZE, ids.size()));
+      for (int start = 0; start < ids.size(); start += batchSize) {
+        var batch = ids.subList(start, Math.min(start + batchSize, ids.size()));
         var request = new HashMap<String, Object>();
         if (returned) {
           request.put("shop_id", shopId);
@@ -622,6 +707,9 @@ public class JushuitanDocumentService {
         throw new ApiException(502, "聚水潭查询失败，请稍后重试");
       var data = response.path("data");
       var pageRows = data.path(key);
+      if (RETURNS.equals(path) && page == 1 && pageRows.isNull()
+          && data.path("data_count").isIntegralNumber() && data.path("data_count").asLong() == 0
+          && data.path("has_next").isBoolean() && !data.path("has_next").asBoolean()) return rows;
       if (!pageRows.isArray())
         throw new ApiException(502, "聚水潭返回的单据数据格式异常");
       pageRows.forEach(rows::add);

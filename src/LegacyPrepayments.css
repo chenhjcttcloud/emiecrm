@@ -1,0 +1,72 @@
+.data-table.prepayments-table { min-width: 1300px; }
+.prepayments-table :is(th, td) { padding-inline: 10px; }
+.data-table.prepayments-table th:first-child { width: 148px; }
+.prepayments-table th:nth-child(2) { width: 106px; }
+.prepayments-table th:nth-child(4) { width: 108px; }
+.prepayments-table th:nth-child(5) { width: 122px; }
+.prepayments-table th:nth-child(6) { width: 20%; }
+.prepayments-table th:nth-child(7) { width: 94px; }
+.prepayments-table th:nth-child(8) { width: 138px; }
+.data-table.prepayments-table th:is(:nth-child(9), :nth-child(10)) { width: 148px; }
+.data-table.prepayments-table th:last-child { width: 94px; }
+.prepayments-table .order-number-line { display: flex; flex-wrap: wrap; gap: 2px 6px; }
+.prepayments-table .legacy-order-tag { margin: 0; }
+.prepayments-table td:nth-child(3) .badge {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 1840px) {
+  .prepayments-table th:nth-child(6) { width: 8%; }
+  .data-table.prepayments-table th:is(:nth-child(9), :nth-child(10)) { width: 108px; }
+  .prepayments-table td:is(:nth-child(9), :nth-child(10)) { white-space: normal; line-height: 1.5; }
+}
+
+.prepayment-subline {
+  display: block;
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: #627494;
+}
+.prepayments-table td:last-child .order-menu-trigger { display: flex; margin-block: 3px 5px; }
+.modal.legacy-prepayment-detail { width: min(780px, calc(100vw - 24px)); color: #34466a; }
+.legacy-prepayment-detail section { margin-top: 20px; }
+.legacy-prepayment-detail h3 { margin: 0 0 8px; font-size: 14px; }
+.legacy-note-heading, .legacy-products-hint { color: #627494; font-size: 12px; margin: 0 0 8px; }
+.legacy-note-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.legacy-note-heading h3 { margin: 0; color: #34466a; }
+.legacy-prepayment-detail .legacy-prepayment-note {
+  margin: 0;
+  text-align: left;
+  white-space: pre-wrap;
+  line-height: 1.65;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.legacy-prepayment-detail td.legacy-prepayment-note { min-width: 130px; }
+.legacy-prepayment-detail .order-detail-table :is(th,td):first-child { min-width: 110px; }
+@media (max-width: 560px) {
+  .legacy-prepayment-detail .order-detail-amounts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.legacy-original-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr)); gap: 10px; }
+.legacy-original-image {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border: 1px solid #e7edf7;
+  border-radius: 9px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.legacy-original-thumb { flex: none; border: 0; padding: 0; border-radius: 5px; cursor: zoom-in; background: #f7f9fe; }
+.legacy-original-thumb img { display: block; width: 80px; height: 80px; border-radius: inherit; object-fit: contain; }
+.legacy-original-image-links { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
+.legacy-original-image-links button { padding: 0; border: 0; background: transparent; }
+.legacy-original-image-links :is(button,a) { color: #4064e8; text-decoration: none; }
+.legacy-original-image-links :is(button,a):hover { text-decoration: underline; }
+.legacy-original-image p { margin: 6px 0 0; color: #627494; }

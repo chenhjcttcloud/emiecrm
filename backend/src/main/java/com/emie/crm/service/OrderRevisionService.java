@@ -37,8 +37,10 @@ public class OrderRevisionService {
         .put("editMode", "BLOCKED").put("reason", "").put("nextStep", "");
     var records = records(db, orderId, false);
     var rows = result.putArray("rows");
-    records.forEach(record -> rows.add(publicRevision(db, record)));
-    if (!records.isEmpty() && "DRAFT".equals(records.getFirst().path("status").asText())) result.set("activeRevision", publicRevision(db, records.getFirst()));
+    records.stream().filter(record -> !actor.shopRestricted() || TaxOrderAccess.visible(record.path("oldOrder"), actor))
+        .forEach(record -> rows.add(publicRevision(db, record)));
+    if (!records.isEmpty() && "DRAFT".equals(records.getFirst().path("status").asText())
+        && (!actor.shopRestricted() || TaxOrderAccess.visible(records.getFirst().path("oldOrder"), actor))) result.set("activeRevision", publicRevision(db, records.getFirst()));
     else result.putNull("activeRevision");
     if (!actor.permissions().contains("business.write")) return result.put("reason", "当前账号没有修改订单权限");
     try {
@@ -99,7 +101,7 @@ public class OrderRevisionService {
       int number = revisions.isEmpty() ? 1 : revisions.getFirst().path("revisionNo").asInt() + 1;
       var revision = db.object().put("id", "REV-" + UUID.randomUUID()).put("orderId", orderId)
           .put("revisionNo", number).put("status", "DRAFT").put("createdAt", CrmRepository.now())
-          .put("createdBy", actor.name()).put("newSoId", "CRM-" + UUID.randomUUID().toString().replace("-", ""))
+          .put("createdBy", actor.name()).put("newSoId", JushuitanOrderIdentity.createRevision(current.order(), number))
           .put("oldSoId", current.task().path("soId").asText()).put("originType", current.mode());
       if ("CANCELLED_ERP".equals(current.mode())) revision.put("oldOId", current.shipment().path("oId").asLong())
           .put("cancellationVerifiedAt", CrmRepository.now());
@@ -129,6 +131,7 @@ public class OrderRevisionService {
   }
 
   private ObjectNode response(JsonNode revision, Actor actor) {
+    if (actor.shopRestricted()) TaxOrderAccess.requireVisible(revision.path("oldOrder"), actor);
     var result = db.object().put("editMode", "ACTIVE_REVISION");
     result.set("state", TaxOrderAccess.visibleState(business.state(), actor));
     result.set("revision", publicRevision(db, revision)); return result;
@@ -170,7 +173,7 @@ public class OrderRevisionService {
         && !shipment.path("busy").asBoolean() && !shipment.hasNonNull("syncError")
         && shipment.path("shipments").isEmpty() && shipment.path("lastExternalObservation").path("outbounds").isEmpty(),
         "请先在聚水潭取消原订单并同步确认，已有出库的订单不能重新编辑");
-    require(!shipment.path("externalDifference").isObject()
+    require((!shipment.path("externalDifference").isObject() || cancelledContentDifference(shipment))
         && !shipment.path("externalApproval").isObject()
         && (!shipment.path("change").isObject() || Set.of("CONFIRMED", "REJECTED").contains(shipment.path("change").path("status").asText()))
         && (!shipment.path("amendment").isObject() || Set.of("COMPLETE", "ABANDONED").contains(shipment.path("amendment").path("status").asText())),
@@ -184,6 +187,21 @@ public class OrderRevisionService {
         && task.path("oId").asLong() == shipment.path("oId").asLong(),
         "原订单的聚水潭身份不一致，请人工核对");
     return new Eligibility(state, order, approval, task, shipment, "CANCELLED_ERP");
+  }
+
+  // A cancelled order's contents may be missing or changed in the ERP response.
+  // Retiring that exact execution archives the difference, without adopting it.
+  // Identity differences and pending change approvals remain blockers.
+  private static boolean cancelledContentDifference(JsonNode shipment) {
+    var observation = shipment.path("lastExternalObservation").path("orders");
+    var actual = observation.path(0);
+    return shipment.path("externalReadVerified").asBoolean()
+        && Set.of("CONTENT", "INVALID").contains(shipment.path("externalDifference").path("kind").asText())
+        && observation.isArray() && observation.size() == 1
+        && "Cancelled".equals(actual.path("status").asText())
+        && actual.path("so_id").equals(shipment.path("soId"))
+        && actual.path("o_id").asLong() == shipment.path("oId").asLong()
+        && (!actual.hasNonNull("shop_id") || actual.path("shop_id").asLong() == shipment.path("request").path("shop_id").asLong());
   }
 
   private static boolean neverUploadedTask(JsonNode task) {
@@ -261,7 +279,7 @@ public class OrderRevisionService {
     if (records.isEmpty() || !"DRAFT".equals(records.getFirst().path("status").asText())) return;
     requireRevisionOrder(db, order);
     var revision = records.getFirst();
-    require(revision.path("newSoId").asText().matches("CRM-[a-f0-9]{32}")
+    require(JushuitanOrderIdentity.validRevision(revision.path("newSoId").asText(), order, revision.path("revisionNo").asInt())
         && task.path("policyVersion").asInt() == 2 && "ORDER_SUBMISSION".equals(task.path("trigger").asText())
         && !task.path("submissionId").asText().isBlank() && !task.path("approvalUuid").asText().isBlank(),
         "修订提交意图缺失，请刷新后重新提交");
@@ -276,10 +294,14 @@ public class OrderRevisionService {
   /** Every actual replacement upload must recheck the archived old ERP cancellation. */
   static JsonNode executionOrigin(CrmRepository db, String orderId, String soId) {
     var latestRows = db.rows("SELECT payload FROM order_revisions WHERE order_id=? AND revision_no=(SELECT MAX(revision_no) FROM order_revisions WHERE order_id=?)", orderId, orderId);
-    if (latestRows.isEmpty()) return null;
+    if (latestRows.isEmpty()) {
+      require(!JushuitanOrderIdentity.isRevision(soId), "修订档案缺失，不能推送聚水潭");
+      return null;
+    }
     var matches = db.rows("SELECT payload FROM order_revisions WHERE order_id=? AND status='SUBMITTED' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.newSoId'))=? ORDER BY revision_no DESC LIMIT 1", orderId, soId);
     var latest = db.parse(latestRows.getFirst().get("payload").toString());
-    require(!matches.isEmpty() && "SUBMITTED".equals(latest.path("status").asText()) && soId.equals(latest.path("newSoId").asText()),
+    require(!matches.isEmpty() && "SUBMITTED".equals(latest.path("status").asText()) && soId.equals(latest.path("newSoId").asText())
+        && JushuitanOrderIdentity.validRevision(soId, latest.path("newOrder"), latest.path("revisionNo").asInt()),
         "修订执行身份或状态不一致，不能推送聚水潭");
     return revisionOrigin(latest);
   }

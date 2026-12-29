@@ -61,6 +61,24 @@ class SourcePatchTests(unittest.TestCase):
         self.assertIn('SENTINEL = "unchanged private-settings placeholder"', patched)
         self.assertEqual(patched, patcher.patch_source(patched))
 
+    def test_upgrades_exact_v1_for_upload_and_lookup_and_rejects_drift(self):
+        current = patcher.patch_source(FIXTURE)
+        v1 = current.replace(patcher.HELPER, patcher.HELPER_V1)
+        self.assertEqual(current, patcher.patch_source(v1))
+        with self.assertRaises(patcher.PatchError):
+            patcher.patch_source(v1.replace("len(value) > 32", "len(value) > 33"))
+        namespace = {}
+        exec(compile(current, "public-gateway-fixture", "exec"), namespace)
+        for number in ["N2612170008-R1", "N2612170008-R2", "N2612170008-R2147483647"]:
+            self.assertEqual(number, namespace["validate_order_upload"]([{"so_id": number}])["so_id"])
+            self.assertIsNotNone(namespace["reconcile_order_lookup"]("query", {"so_ids": [number]}, {}, None))
+        for number in ["N2602290001-R1", "N2612170008-R0", "N2612170008-R01", "N2612170008-R1-R2",
+                       "N2612170008-r1", "N2612170008-R2147483648", "N2612170008-R１", "N2612170008-R1 ",
+                       "CRM-" + "a" * 32 + "-R1", "N261217" + "0" * 24 + "1-R2147483647"]:
+            with self.assertRaises(ValueError):
+                namespace["validate_order_upload"]([{"so_id": number}])
+            self.assertIsNone(namespace["reconcile_order_lookup"]("query", {"so_ids": [number]}, {}, None))
+
     def test_predicate_keeps_strict_legacy_ids_and_accepts_real_short_numbers(self):
         valid = isolated_predicate(patcher.patch_source(FIXTURE))
         accepted = ["CRM-" + "a1" * 16, "N2611270001", "N26112710000", "N0002290001",

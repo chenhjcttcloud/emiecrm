@@ -18,8 +18,37 @@ final class JushuitanOrderIdentity {
     return isBusinessNumber(number) ? number : "CRM-" + UUID.randomUUID().toString().replace("-", "");
   }
 
+  /** Allocate once per revision, never per approval attempt or upload retry. */
+  static String createRevision(JsonNode order, int revisionNo) {
+    if (revisionNo <= 0) throw new ApiException("订单修订次数无效");
+    String base = baseNumber(OrderNumbers.display(order));
+    if (!isBusinessNumber(base)) return create(order);
+    String soId = base + "-R" + revisionNo;
+    if (soId.length() > 41) throw new ApiException("聚水潭修订单号超过长度限制");
+    return soId;
+  }
+
+  static boolean isRevision(String soId) {
+    if (soId == null || soId.length() > 41) return false;
+    int split = soId.indexOf("-R");
+    if (split < 0 || !isBusinessNumber(soId.substring(0, split))) return false;
+    String suffix = soId.substring(split + 2);
+    return suffix.matches("[1-9][0-9]{0,9}") && Long.parseLong(suffix) <= Integer.MAX_VALUE;
+  }
+
+  static String baseNumber(String number) {
+    return isRevision(number) ? number.substring(0, number.indexOf("-R")) : number;
+  }
+
+  static boolean validRevision(String soId, JsonNode order, int revisionNo) {
+    // Pre-upgrade revisions already own a frozen CRM- identity, including open drafts.
+    return revisionNo > 0 && (legacy(soId) || (isRevision(soId)
+        && soId.equals(baseNumber(OrderNumbers.display(order)) + "-R" + revisionNo)));
+  }
+
   static boolean valid(String soId, JsonNode frozenOrder) {
-    return legacy(soId) || isUnified(soId, frozenOrder);
+    return legacy(soId) || isUnified(soId, frozenOrder)
+        || (isRevision(soId) && soId.startsWith(baseNumber(OrderNumbers.display(frozenOrder)) + "-R"));
   }
 
   static boolean isBusinessNumber(String value) { return OrderNumberService.isShortNumber(value); }
@@ -42,7 +71,7 @@ final class JushuitanOrderIdentity {
     if (identity == null || !identity.isTextual()) throw new ApiException("聚水潭订单编号无效");
     String soId = identity.asText();
     if (legacy(soId)) return;
-    if (!isBusinessNumber(soId)) throw new ApiException("聚水潭订单编号无效");
+    if (!isBusinessNumber(soId) && !isRevision(soId)) throw new ApiException("聚水潭订单编号无效");
     var shop = request.path("shop_id");
     if (!shop.isIntegralNumber() || !shop.canConvertToLong() || shop.longValue() <= 0)
       throw new ApiException("聚水潭订单店铺无效");

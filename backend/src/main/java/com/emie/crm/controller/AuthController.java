@@ -72,6 +72,12 @@ public class AuthController {
     return auth.currentUser(req);
   }
 
+  @GetMapping("/auth/view-users")
+  public Object viewUsers(HttpServletRequest req, HttpServletResponse response) {
+    noStore(response);
+    return auth.viewUsers(req);
+  }
+
   @PostMapping("/logout")
   public Object logout(HttpServletRequest req, HttpServletResponse response) {
     noStore(response);

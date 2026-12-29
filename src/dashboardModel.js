@@ -1,4 +1,19 @@
 export const DASHBOARD_FILTER_KEY='emie-crm-dashboard-filters-v1';
+export const DASHBOARD_MAX_KEYWORDS=12;
+export const DASHBOARD_KEYWORD_LENGTH=48;
+
+export function normalizeDashboardExclusions(value){
+ const names=new Map();
+ if(Array.isArray(value?.excludeCustomerNames)){
+  for(const item of value.excludeCustomerNames){
+   if(typeof item!=='string'||item.length>DASHBOARD_KEYWORD_LENGTH)continue;
+   const text=item.trim(),key=text.normalize('NFKC').replace(/[‘’`ʼ]/g,"'").trim().toLowerCase();
+   if(key&&!names.has(key))names.set(key,text);
+   if(names.size===DASHBOARD_MAX_KEYWORDS)break;
+  }
+ }
+ return {excludeSam:value?.excludeSam===true,excludeCustomerNames:[...names.values()]};
+}
 
 export function currentDashboardMonth(){
  return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit'}).format(new Date()).slice(0,7);
@@ -66,6 +81,12 @@ export function summarizeSalesTargets(rows){
  const configured=(Array.isArray(rows)?rows:[]).filter(row=>typeof row?.owner==='string'&&row.owner.trim()&&row.amount!==null&&row.amount!==undefined);
  if(!configured.length)return{amount:null,personCount:0};
  return{amount:configured.every(row=>validTargetAmount(row.amount))?sumDashboardMoney(configured.map(row=>row.amount)):null,personCount:configured.length};
+}
+
+export function viewerTarget(rows,viewerName){
+ if(!viewerName||!Array.isArray(rows))return null;
+ const matches=rows.filter(row=>row.owner===viewerName);
+ return matches.length===1?matches[0]:null;
 }
 
 export function dashboardTime(value){

@@ -11,10 +11,13 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,12 +29,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public class OrderEditorService {
   private static final Set<String> ENVELOPE = Set.of("requestId", "order", "baseOrderEtag", "references", "approval");
-  private static final Set<String> WRITABLE = Set.of("type", "owner", "customerId", "items", "total", "note",
+  private static final Set<String> WRITABLE = Set.of("accessShopId", "type", "owner", "customerId", "items", "total", "freight", "freightMode", "note",
       "attachments", "approvalDraft", "paymentDetails", "method", "taxDeclaration", "status");
-  private static final Set<String> ORDER_FIELDS = Set.of("id", "orderNumber", "previousOrderNumbers", "aliases", "type", "owner",
+  private static final Set<String> ORDER_FIELDS = Set.of("accessShopId", "id", "orderNumber", "previousOrderNumbers", "aliases", "type", "owner",
       "customerId", "customer", "items", "total", "paid", "note", "attachments", "approvalDraft", "paymentDetails", "method",
       "taxDeclaration", "status", "created", "updated", "source", "settlement", "legacySource", "deletedAt", "approvalRequestId",
-      "freight", "freeAmount", "customerAssociationUnresolved");
+      "freight", "freightMode", "freeAmount", "customerAssociationUnresolved");
   private static final List<String> CUSTOMER = List.of("id", "name", "entity", "owner", "contact", "phone");
   private static final List<String> PRODUCT = List.of("id", "name", "code", "jstSku", "source", "jstEnvironment", "enabled",
       "historicalOnly", "model", "category", "unit", "price");
@@ -46,11 +49,15 @@ public class OrderEditorService {
   static { APPROVAL_FIELDS.addAll(Set.of("paymentDetails", "retryVersion", "originalVersion", "retryOriginal")); }
   private static final String CONFLICT = "订单或所选资料已更新，请保留填写内容，刷新后核对";
   private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+  @Value("${CRM_JST_ENV:sandbox}") private String environment = "sandbox";
   private final CrmRepository db;
   private final BusinessService business;
   private final FeishuSalesApprovalService approvals;
   private final JushuitanService jst;
   private final TransactionTemplate tx;
+  private final AtomicReference<EditorReferences> referenceCache = new AtomicReference<>();
+
+  private record EditorReferences(JsonNode customerSource, JsonNode productSource, ObjectNode data, String etag) {}
 
   public OrderEditorService(CrmRepository db, BusinessService business, FeishuSalesApprovalService approvals,
       JushuitanService jst, PlatformTransactionManager manager) {
@@ -60,6 +67,11 @@ public class OrderEditorService {
 
   @Transactional(readOnly = true)
   public ObjectNode context(String orderId, Actor actor) {
+    return context(orderId, null, actor);
+  }
+
+  @Transactional(readOnly = true)
+  public ObjectNode context(String orderId, String knownReferences, Actor actor) {
     actor.require("business.read");
     var state = current(false);
     var order = orderId == null || orderId.isBlank() ? null : requiredOrder(state, orderId, actor);
@@ -67,22 +79,84 @@ public class OrderEditorService {
     var result = db.object().put("editorContext", true).put("displayOnly", true).put("revision", state.path("revision").asLong());
     result.set("order", order == null ? NullNode.instance : business.editorOrderView(state, order));
     result.set("orderEtag", order == null ? NullNode.instance : TextNode.valueOf(orderEtag(order, flow)));
-    var customers = result.putArray("customers"); var products = result.putArray("products");
-    var tokens = result.putObject("referenceEtags");
-    var customerTokens = tokens.putObject("customers"); var productTokens = tokens.putObject("products");
+    var references = editorReferences(state);
+    result.put("referencesEtag", references.etag());
+    if (references.etag().equals(knownReferences)) result.put("referencesUnchanged", true);
+    else result.setAll(references.data().deepCopy());
     var owners = new TreeSet<String>();
-    for (var customer : state.path("customers")) {
-      var projected = project(customer, CUSTOMER); customers.add(projected);
-      customerTokens.put(customer.path("id").asText(), token(projected)); addOwner(owners, customer);
+    for (var customer : references.data().path("customers")) addOwner(owners, customer);
+    for (var visible : state.path("orders")) if (TaxOrderAccess.visible(visible, actor)) addOwner(owners, visible);
+    var ownerRows = result.putArray("owners"); owners.forEach(ownerRows::add);
+    if (order != null) {
+      OrderSubmitter.annotate(result, OrderSubmitter.load(db, List.of(orderId)).get(orderId));
+      workflowView(result, state, order, flow, actor);
     }
-    for (var product : state.path("products")) {
+    return result;
+  }
+
+  @Transactional(readOnly = true)
+  public ObjectNode recentRecipient(String customerId, Actor actor) {
+    actor.require("business.read");
+    actor.require("business.write");
+    require(!customerId.isBlank() && customerId.length() <= 191, "请选择有效客户");
+    var result = db.object();
+    result.putNull("recipient");
+    Instant latest = null;
+    for (var row : db.rows("""
+        SELECT j.order_data, JSON_EXTRACT(sj.payload,'$.effectiveOrder.approvalDraft') AS effective_recipient
+        FROM state s JOIN JSON_TABLE(s.payload, '$.orders[*]' COLUMNS(
+          ord FOR ORDINALITY, id VARCHAR(191) PATH '$.id', customer_id VARCHAR(191) PATH '$.customerId',
+          order_type VARCHAR(32) PATH '$.type', order_status VARCHAR(32) PATH '$.status', order_data JSON PATH '$'
+        )) j ON TRUE
+        LEFT JOIN jst_shipments sj ON BINARY sj.order_id=BINARY j.id AND sj.payload->>'$.environment'=?
+        WHERE s.id=1 AND BINARY j.customer_id=BINARY ? AND j.order_type='销售订单' AND j.order_status='已批准'
+        ORDER BY j.ord
+        """, environment, customerId)) {
+      var order = db.parse(row.get("order_data").toString());
+      if (order.hasNonNull("deletedAt") || BusinessService.isTaxDeclaration(order)
+          || "jushuitan-settlement".equals(order.path("source").asText())
+          || !TaxOrderAccess.visible(order, actor)) continue;
+      var created = OrderListService.creationTime(order.path("created").asText());
+      if (created == null || latest != null && !created.isAfter(latest)) continue;
+      var effective = db.parse(Objects.toString(row.get("effective_recipient"), null));
+      var draft = effective.isObject() ? effective : order.path("approvalDraft");
+      if (List.of("recipientName", "recipientPhone", "recipientAddress").stream()
+          .anyMatch(key -> !draft.path(key).isTextual() || draft.path(key).asText().isBlank())) continue;
+      var recipient = db.object();
+      for (String key : List.of("recipientName", "recipientPhone", "recipientProvince",
+          "recipientCity", "recipientDistrict", "recipientAddress")) {
+        if (draft.path(key).isTextual()) recipient.put(key, draft.path(key).asText());
+      }
+      result.set("recipient", recipient);
+      latest = created;
+    }
+    return result;
+  }
+
+  // Catalog contents are shared by authorized business editors. The selected
+  // order, workflow, and per-actor owner choices are always read separately.
+  private EditorReferences editorReferences(JsonNode state) {
+    var rawCustomers = state.path("customers"); var rawProducts = state.path("products");
+    var previous = referenceCache.get();
+    if (previous != null && previous.customerSource().equals(rawCustomers) && previous.productSource().equals(rawProducts))
+      return previous;
+    var data = db.object();
+    var customers = data.putArray("customers"); var products = data.putArray("products");
+    var tokens = data.putObject("referenceEtags");
+    var customerTokens = tokens.putObject("customers"); var productTokens = tokens.putObject("products");
+    for (var customer : rawCustomers) {
+      var projected = project(customer, CUSTOMER); customers.add(projected);
+      customerTokens.put(customer.path("id").asText(), token(projected));
+    }
+    for (var product : rawProducts) {
       var projected = project(product, PRODUCT); products.add(projected);
       productTokens.put(product.path("id").asText(), token(projected));
     }
-    for (var visible : state.path("orders")) if (TaxOrderAccess.visible(visible, actor)) addOwner(owners, visible);
-    var ownerRows = result.putArray("owners"); owners.forEach(ownerRows::add);
-    if (order != null) workflowView(result, state, order, flow, actor);
-    return result;
+    // The ordered token maps already bind each projected row and its ID.
+    // Hash them directly instead of serializing and hashing the entire catalog again.
+    var current = new EditorReferences(rawCustomers, rawProducts, data, "ref1-" + hash(tokens));
+    referenceCache.compareAndSet(previous, current);
+    return current;
   }
 
   public ObjectNode draft(String orderId, JsonNode input, Actor actor) { return command("draft", orderId, input, actor); }
@@ -197,6 +271,8 @@ public class OrderEditorService {
       if (!"预收款订单".equals(next.path("type").asText()) && !incoming.has("paymentDetails")) next.remove("paymentDetails");
       if (!"销售订单".equals(next.path("type").asText()) && !incoming.has("taxDeclaration")) next.remove("taxDeclaration");
     }
+    if (!incoming.has("freight") && JushuitanCreditPushPolicy.ordinary(old) && !JushuitanCreditPushPolicy.ordinary(next))
+      next.remove(List.of("freight", "freightMode"));
     if (BusinessService.isTaxDeclaration(next)) TaxOrderAccess.requireDeclaration(actor);
     if (incoming.has("paid") && (!incoming.path("paid").isNumber()
         || incoming.path("paid").decimalValue().compareTo(old == null ? BigDecimal.ZERO : old.path("paid").decimalValue()) != 0))
@@ -259,7 +335,7 @@ public class OrderEditorService {
 
   private void workflowView(ObjectNode result, JsonNode state, JsonNode order, Workflow flow, Actor actor) {
     var approval = approvals.editorRecord(flow.approval(), order, actor); if (approval != null) result.set("approval", approval);
-    var shipment = jst.editorRecord(flow.shipment(), state); if (shipment != null) result.set("shipment", shipment);
+    var shipment = jst.editorRecord(flow.shipment(), state, actor); if (shipment != null) result.set("shipment", shipment);
     if (flow.tax() != null) result.set("taxTransfer", flow.tax());
   }
 
@@ -288,6 +364,45 @@ public class OrderEditorService {
 
   private JsonNode payload(String sql, String id) {
     var rows = db.rows(sql, id); return rows.isEmpty() ? null : db.parse(rows.getFirst().get("payload").toString());
+  }
+
+  record NotesContext(JsonNode original, String etag) {}
+
+  NotesContext notesContext(JsonNode order, boolean lock) {
+    return changeContext(order, lock, false);
+  }
+
+  NotesContext changeContext(JsonNode order, boolean lock, boolean edit) {
+    require("已批准".equals(order.path("status").asText()) && !order.hasNonNull("deletedAt"), "仅已批准订单可提交变更审批");
+    require(!BusinessService.isTaxDeclaration(order), "国内已批准的海外退税订单已冻结");
+    require(!LegacyHistoryPolicy.completed(order), "已结清的历史订单只读");
+    var flow = workflow(order.path("id").asText(), lock);
+    if (edit) {
+      require(JushuitanCreditPushPolicy.ordinary(order) && !LegacyHistoryPolicy.imported(order),
+          "仅普通国内销售订单可申请修改商品和金额");
+      require(flow.shipment() == null, "已有聚水潭发货记录，请重新打开修改订单并核对执行版本");
+      require(flow.tax() == null && flow.revision() == null, "订单已有转交或修订记录，请核对原执行任务");
+    }
+    var original = flow.approval();
+    require(original != null && "APPROVED".equals(original.path("status").asText())
+        && order.path("id").equals(original.path("orderId")) && !original.path("instanceCode").asText().isBlank(),
+        edit ? "未找到原订单已通过的飞书审批，无法发起修改" : "未找到原订单已通过的飞书审批，不能直接修改备注或附件");
+    if (edit) UnsentOrderEdit.requireEditable(db, order, original, flow.credit(), lock);
+    require(!original.hasNonNull("nativeModificationPending") && !original.hasNonNull("cancelRequestedBy")
+        && flow.receipts().isEmpty(), "请先处理原订单的变更、撤回或收款审批");
+    var shipment = flow.shipment();
+    if (shipment != null) {
+      var external = shipment.path("externalApproval");
+      boolean authorizedShipmentChange = "SHIPMENT_ACTION".equals(external.path("approvalMode").asText())
+          && "AUTHORIZED".equals(external.path("applicationStatus").asText())
+          && external.path("baselineEditVersion").equals(shipment.path("editVersion"));
+      require(!shipment.path("busy").asBoolean() && !shipment.hasNonNull("externalDifference")
+          && !FeishuOrderNotesApprovalService.pending(external) && !authorizedShipmentChange
+          && (!shipment.path("change").isObject() || Set.of("CONFIRMED", "REJECTED").contains(shipment.at("/change/status").asText()))
+          && (!shipment.path("amendment").isObject() || Set.of("COMPLETE", "ABANDONED").contains(shipment.at("/amendment/status").asText())),
+          "请先处理聚水潭订单变更或待核对差异");
+    }
+    return new NotesContext(original, orderEtag(order, flow));
   }
 
   private String orderEtag(JsonNode order, Workflow flow) {
@@ -395,7 +510,7 @@ public class OrderEditorService {
     require(value.isArray(), "订单明细格式无效"); for (var row : value) fields(row, allowed);
   }
 
-  private static void identity(String orderId, String requestId) {
+  static void identity(String orderId, String requestId) {
     require(orderId != null && !orderId.isBlank() && orderId.length() <= 191 && orderId.chars().noneMatch(Character::isISOControl), "订单编号无效");
     require(requestId != null && requestId.matches("[A-Za-z0-9_-]{16,128}"), "订单请求编号须为16至128位字母、数字、下划线或短横线");
   }
@@ -404,7 +519,7 @@ public class OrderEditorService {
     for (var row : rows) if (id.equals(row.path("id").asText())) return row; return null;
   }
 
-  private JsonNode requiredOrder(JsonNode state, String id, Actor actor) {
+  JsonNode requiredOrder(JsonNode state, String id, Actor actor) {
     var order = find(state.path("orders"), id);
     if (order == null || order.hasNonNull("deletedAt")) throw new ApiException(404, "订单不存在");
     TaxOrderAccess.requireVisible(order, actor); return order;

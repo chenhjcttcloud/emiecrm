@@ -20,7 +20,9 @@ import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -98,7 +100,7 @@ public class OrderNumberService {
     BigInteger maximum = BigInteger.valueOf(reservedMaximum == null ? 0 : reservedMaximum);
     String prefix = "N" + day.format(DAY);
     for (var order : state.path("orders")) for (String key : new String[]{"id", "orderNumber"}) {
-      String number = order.path(key).asText();
+      String number = JushuitanOrderIdentity.baseNumber(order.path(key).asText());
       if (isShortNumber(number) && number.startsWith(prefix)) maximum = maximum.max(new BigInteger(number.substring(7)));
     }
     require(maximum.signum() >= 0 && maximum.compareTo(MAX) < 0, "当天订单编号流水已超出范围，请联系管理员");
@@ -116,6 +118,7 @@ public class OrderNumberService {
     old.path("orders").forEach(order -> previous.put(order.path("id").asText(), order));
     for (var order : next.path("orders")) {
       String id = order.path("id").asText();
+      revisionBase(db, order, order.path("orderNumber").asText());
       if (previous.containsKey(id) || JushuitanDocumentService.isSettlement(order) || !id.startsWith("N")) continue;
       require(isShortNumber(id), "订单编号格式无效，请重新预留编号");
       var rows = db.rows("SELECT actor_name,scope,order_id,consumed FROM order_number_reservations WHERE order_number=? FOR UPDATE", id);
@@ -136,6 +139,7 @@ public class OrderNumberService {
       var numbers = new HashSet<String>();
       for (String number : new String[]{id, order.path("orderNumber").asText()}) {
         if (!number.startsWith("N")) continue;
+        if (!number.equals(id)) number = revisionBase(db, order, number);
         require(isShortNumber(number), "备份中的订单编号格式无效");
         numbers.add(number);
       }
@@ -162,6 +166,60 @@ public class OrderNumberService {
         }
       }
     }
+  }
+
+  /** A displayed revision number uses the existing reservation and an actual submitted revision. */
+  static String revisionBase(CrmRepository db, JsonNode order, String number) {
+    if (!JushuitanOrderIdentity.isRevision(number)) return number;
+    String base = JushuitanOrderIdentity.baseNumber(number);
+    String id = order.path("id").asText();
+    require(JushuitanCreditPushPolicy.ordinary(order)
+        && (base.equals(id) || OrderNumbers.aliases(order).contains(base)), "修订订单编号与原订单不一致");
+    var rows = db.rows("SELECT payload FROM order_revisions WHERE order_id=? AND status='SUBMITTED' "
+        + "AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.newSoId'))=?", id, number);
+    require(rows.size() == 1, "修订订单编号缺少已提交的修订档案");
+    var revision = db.parse(rows.getFirst().get("payload").toString());
+    require(id.equals(revision.path("orderId").asText()) && "SUBMITTED".equals(revision.path("status").asText())
+        && number.equals(revision.path("newSoId").asText()) && id.equals(revision.path("newOrder").path("id").asText())
+        && JushuitanOrderIdentity.validRevision(number, revision.path("newOrder"), revision.path("revisionNo").asInt()),
+        "修订订单编号与原提交档案不一致");
+    return base;
+  }
+
+  /** Adopt a confirmed ERP revision as the displayed CRM number, retaining all stable link IDs. */
+  static boolean adoptRevisionNumber(CrmRepository db, JsonNode state, JsonNode task) {
+    String number = task.path("soId").asText(), id = task.path("orderId").asText();
+    if (!JushuitanOrderIdentity.isRevision(number) || task.path("revisionId").asText().isBlank()
+        || task.path("oId").asLong() <= 0 || !Set.of("ACCEPTED", "PARTIAL", "SHIPPED", "EXCEPTION", "CANCELLED").contains(task.path("status").asText())) return false;
+    var linked = db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", id);
+    require(linked.size() == 1, "修订订单尚未确认聚水潭关联");
+    var shipment = db.parse(linked.getFirst().get("payload").toString());
+    require(id.equals(shipment.path("orderId").asText()) && number.equals(shipment.path("soId").asText())
+        && task.path("oId").asLong() == shipment.path("oId").asLong() && task.path("environment").equals(shipment.path("environment"))
+        && shipment.path("upstreamAttempted").asBoolean(), "修订订单聚水潭关联不一致");
+    ObjectNode order = null;
+    for (var row : state.path("orders")) if (id.equals(row.path("id").asText())) order = (ObjectNode) row;
+    require(order != null, "修订订单不存在");
+    String previous = OrderNumbers.display(order);
+    if (number.equals(previous)) return false;
+    require(JushuitanOrderIdentity.baseNumber(previous).equals(JushuitanOrderIdentity.baseNumber(number)), "修订订单编号与当前业务编号不一致");
+    var aliases = new LinkedHashSet<>(OrderNumbers.aliases(order));
+    aliases.add(previous); aliases.remove(number);
+    if (aliases.size() > 32) return false;
+    var updated = order.deepCopy();
+    updated.put("orderNumber", number);
+    var values = updated.putArray("previousOrderNumbers"); aliases.forEach(values::add);
+    revisionBase(db, updated, number);
+    for (var other : state.path("orders")) if (!id.equals(other.path("id").asText()))
+      require(!number.equals(other.path("id").asText()) && !number.equals(OrderNumbers.display(other)), "修订订单编号已经被其他订单使用");
+    order.set("orderNumber", updated.path("orderNumber"));
+    order.set("previousOrderNumbers", updated.path("previousOrderNumbers"));
+    ((ObjectNode) state).put("revision", state.path("revision").asLong() + 1);
+    db.state(state);
+    db.audit("SYSTEM", "同步已接单的修订订单业务编号：" + number,
+        db.object().put("type", "ORDER_REVISION_NUMBER_ADOPTED").put("orderId", id).put("revisionId", task.path("revisionId").asText())
+            .put("previousOrderNumber", previous).put("orderNumber", number).put("oId", task.path("oId").asLong()));
+    return true;
   }
 
   private static String restorationRequest(String number) {

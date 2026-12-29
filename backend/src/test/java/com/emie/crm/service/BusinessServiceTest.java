@@ -97,6 +97,41 @@ class BusinessServiceTest {
     verify(db, never()).state(any(JsonNode.class));
   }
 
+  @Test void shippingIsAddedOnceAfterRoundingTheMerchandiseAndCanBeCleared() {
+    order(stored).put("status", "草稿");
+    var next = draft();
+    var rows = order(next).put("freight", "8.90").put("total", 8.91).putArray("items");
+    for (int i = 0; i < 2; i++) rows.addObject().put("product", "p1").put("qty", 1).put("price", "0.004999");
+    save(next, sales);
+    assertEquals("8.90", order(stored).path("freight").asText());
+    var bad = draft(); order(bad).put("freight", 0);
+    assertThrows(ApiException.class, () -> save(bad, sales));
+    order(bad).put("total", 0.01);
+    save(bad, sales);
+    assertEquals(0, order(stored).path("freight").asInt());
+    assertTrue(history.isEmpty());
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"-1", "0.001", "1000000000000", "", "null", "abc", "1e2"})
+  void invalidShippingIsRejectedEvenWhenTheMerchandiseMatchesTheTotal(String value) {
+    order(stored).put("status", "草稿");
+    var next = draft();
+    if ("null".equals(value)) order(next).putNull("freight"); else order(next).put("freight", value);
+    assertTrue(assertThrows(ApiException.class, () -> save(next, sales)).getMessage().contains("运费"));
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
+  @Test void nonDomesticSalesAndPrepaymentsCannotAddShipping() {
+    order(stored).put("status", "草稿");
+    for (String type : List.of("海外提货单", "预收款订单", "销售订单")) {
+      var next = draft();
+      order(next).put("type", type).put("freight", 8).put("total", 108);
+      if ("销售订单".equals(type)) order(next).put("taxDeclaration", true);
+      assertThrows(ApiException.class, () -> save(next, overseasAdmin));
+    }
+    verify(db, never()).state(any(JsonNode.class));
+  }
+
   @Test void approvedCreditFreightCanBeActuallyCollectedBeyondTheFrozenOriginalTotal() throws Exception {
     order(stored).put("total", 1000); ((ObjectNode) order(stored).path("items").get(0)).put("price", 1000);
     var original = order(stored).deepCopy();
@@ -171,6 +206,7 @@ class BusinessServiceTest {
   }
 
   @Test void domesticSavesKeepHiddenOrdersAndNeverReturnThem() {
+    order(stored).put("status", "草稿");
     var tax = order(stored).deepCopy().put("id", "restricted").put("status", "草稿").put("taxDeclaration", true);
     ((ArrayNode) stored.path("orders")).insert(0, tax);
     var update = (ObjectNode) TaxOrderAccess.visibleState(draft(), admin);
@@ -216,10 +252,27 @@ class BusinessServiceTest {
     order(stored).put("status", "草稿");
     var next = draft(); order(next).put("taxDeclaration", true);
     assertTrue(order(save(next, overseasSales)).path("taxDeclaration").asBoolean());
+    assertEquals("16181624", order(stored).at("/approvalDraft/warehouseId").asText());
+    assertEquals("亿觅国际贸易有限公司", order(stored).at("/approvalDraft/warehouseName").asText());
     var ordinary = draft(); order(ordinary).put("taxDeclaration", false);
+    order(ordinary).withObject("approvalDraft").put("warehouseId", "5").put("warehouseName", "普通仓");
     assertFalse(order(save(ordinary, overseasSales)).path("taxDeclaration").asBoolean());
+    assertEquals("5", order(stored).at("/approvalDraft/warehouseId").asText());
     assertEquals("草稿", order(stored).path("status").asText());
     assertTrue(history.isEmpty());
+  }
+
+  @Test void onlyEditedTaxDraftsReplaceLegacyWarehouseFields() {
+    var original = order(stored).put("status", "草稿").put("taxDeclaration", true);
+    original.putObject("approvalDraft").put("warehouseId", "15136229").put("warehouseName", "原仓")
+        .put("recipientName", "原收货人");
+    assertEquals(original, order(save(draft(), overseasSales)));
+    var edited = draft();
+    order(edited).withObject("approvalDraft").put("warehouseId", "无效编号").put("warehouseName", "伪造仓");
+    var saved = order(save(edited, overseasSales));
+    assertEquals("16181624", saved.at("/approvalDraft/warehouseId").asText());
+    assertEquals("亿觅国际贸易有限公司", saved.at("/approvalDraft/warehouseName").asText());
+    assertEquals("原收货人", saved.at("/approvalDraft/recipientName").asText());
   }
 
   @Test void taxFlagRejectsNonBooleanAndNonSalesOrdersAndForgedSourceMetadata() {
@@ -414,11 +467,24 @@ class BusinessServiceTest {
     assertTrue(history.stream().allMatch(r->r.path("method").asText().equals("银行转账")));
   }
 
-  @Test void aSettlementChecksEveryPaymentDateRatherThanOnlyTheLatestBatchDate() {
+  @Test void aSettlementAcceptsPaymentsBeforeItsShipmentPeriod() {
     order(stored).put("source",JushuitanDocumentService.SETTLEMENT_SOURCE);order(stored).putArray("items");
     order(stored).putObject("settlement").put("cycle","month").put("periodStart","2026-11-21").put("periodEnd","2026-11-30");
     var body=directRowsBody(fundingRows("POS"),"组合收款");
-    assertTrue(assertThrows(ApiException.class,()->service.save(body,admin)).getMessage().contains("到账日期"));
+    service.save(body,admin);
+    assertEquals(50,order(stored).path("paid").asInt());
+    assertEquals(2,history.size());
+    assertEquals(Set.of("2026-11-20","2026-11-25"),
+        history.stream().map(receipt->receipt.path("receivedOn").asText()).collect(java.util.stream.Collectors.toSet()));
+  }
+
+  @Test void aSettlementRejectsFuturePaymentDates() {
+    order(stored).put("source",JushuitanDocumentService.SETTLEMENT_SOURCE);order(stored).putArray("items");
+    order(stored).putObject("settlement").put("cycle","month").put("periodStart","2026-11-21").put("periodEnd","2026-11-30");
+    var rows=fundingRows("POS");
+    ((ObjectNode)rows.get(0)).put("receiptDate",java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).plusDays(1).toString());
+    var body=directRowsBody(rows,"组合收款");
+    assertTrue(assertThrows(ApiException.class,()->service.save(body,admin)).getMessage().contains("到账日期不能晚于今天"));
     assertEquals(0,order(stored).path("paid").asInt());assertTrue(history.isEmpty());
     verify(db,never()).receipt(any());verify(db,never()).state(any(JsonNode.class));
   }
@@ -489,7 +555,7 @@ class BusinessServiceTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"PENDING", "APPROVED"})
-  void feishuSubmissionDetailsStayLockedWhileNotesAndAttachmentsRemainEditable(String approvalStatus) {
+  void feishuSubmissionDetailsStayLockedAndApprovedNotesRequireSeparateApproval(String approvalStatus) {
     order(stored).put("status", approvalStatus.equals("APPROVED") ? "已批准" : "审批中");
     order(stored).putObject("approvalDraft").put("recipientName", "原收货人").put("recipientPhone", "13000000000")
         .put("recipientAddress", "原地址").put("receiptDate", "2026-11-23").put("receiptCategory", "销售收入");
@@ -503,6 +569,14 @@ class BusinessServiceTest {
     verify(db, never()).state(any(JsonNode.class));
     var permitted = draft(); order(permitted).put("note", "提交后的补充备注");
     order(permitted).putArray("attachments").addObject().put("name", "补充附件.png").put("url", "/api/assets/fixture");
+    if ("APPROVED".equals(approvalStatus)) {
+      assertTrue(assertThrows(ApiException.class, () -> save(permitted, sales)).getMessage().contains("飞书变更审批"));
+      var imageOnly = draft();
+      order(imageOnly).set("attachments", order(permitted).path("attachments").deepCopy());
+      assertTrue(assertThrows(ApiException.class, () -> save(imageOnly, admin)).getMessage().contains("飞书变更审批"));
+      verify(db, never()).state(any(JsonNode.class));
+      return;
+    }
     var saved = save(permitted, sales);
     assertEquals("提交后的补充备注", order(saved).path("note").asText());
     assertEquals(1, order(saved).path("attachments").size());
@@ -572,6 +646,31 @@ class BusinessServiceTest {
     verify(db, never()).state(any(JsonNode.class)); verify(db, never()).receipt(any());
   }
 
+  @ParameterizedTest @ValueSource(strings = {"PENDING", "APPROVED"})
+  void addingCustomerPreservesSubmittedPrepaymentRowsAfterBrowserRoundTrip(String status) throws Exception {
+    var source = order(stored).put("type", "预收款订单")
+        .put("status", status.equals("APPROVED") ? "已批准" : "审批中").put("total", 50.25);
+    var rows = fundingRows("POS");
+    ((ObjectNode) rows.get(1)).put("amount", 30.25);
+    source.set("paymentDetails", rows);
+    PrepaymentPaymentDetails.normalize(source);
+    var originalRows = source.path("paymentDetails").deepCopy();
+    when(db.rows("SELECT order_id,status FROM feishu_order_approvals"))
+        .thenReturn(List.of(Map.of("order_id", "o1", "status", status)));
+
+    var changed = draft();
+    order(changed).set("paymentDetails", json("""
+        [{"lineNo":1,"method":"银行转账","amount":20,"receiptDate":"2026-11-20"},
+         {"lineNo":2,"method":"POS","amount":30.25,"receiptDate":"2026-11-25"}]
+        """));
+    changed.withArray("customers").addObject().put("id", "c2").put("name", "客户乙");
+    var saved = save(changed, sales);
+
+    assertEquals("客户乙", saved.at("/customers/1/name").asText());
+    assertEquals(originalRows, order(stored).path("paymentDetails"));
+    verify(db, never()).receipt(any());
+  }
+
   @Test void actualPrepaymentCashKeepsOriginalProposalRowsAndCanUseAnotherEnabledMethod() {
     var source = order(stored).put("type", "预收款订单").put("total", 50).put("method", "组合收款");
     source.set("paymentDetails", fundingRows("POS")); PrepaymentPaymentDetails.normalize(source);
@@ -609,9 +708,20 @@ class BusinessServiceTest {
     var next = draft(); order(next).put("status", "草稿");
     assertThrows(ApiException.class, () -> save(next, sales));
   }
-  @Test void salesCanEditApprovedNotesWithoutReapproval() {
+  @Test void neitherSalesNorAdministratorCanEditApprovedNotesWithoutReapproval() {
     var next = draft(); order(next).put("note", "补充说明");
-    assertEquals("补充说明", save(next, sales).path("orders").get(0).path("note").asText());
+    for (var actor : List.of(sales, admin))
+      assertTrue(assertThrows(ApiException.class, () -> save(next, actor)).getMessage().contains("飞书变更审批"));
+    verify(db, never()).state(any(JsonNode.class));
+  }
+  @Test void ordinarySaveCannotRewriteApprovedBusinessFieldsEvenIfTheOriginalApprovalIsMissing() {
+    for (String field : List.of("freight", "freeAmount", "method", "approvalRequestId", "executionApproval", "approvalDraft")) {
+      var next = draft();
+      if (field.equals("approvalDraft")) order(next).putObject(field).put("recipientName", "新收件人");
+      else order(next).put(field, "8");
+      assertThrows(ApiException.class, () -> save(next, admin), field);
+    }
+    verify(db, never()).state(any(JsonNode.class));
   }
   @Test void administratorCannotEditUnpaidApprovedCoreFieldsOutsideFeishu() {
     var next = draft(); order(next).put("total", 200);
@@ -965,6 +1075,7 @@ class BusinessServiceTest {
   }
 
   @Test void eachOrderEditRecordsExactBeforeAfterAndActor() {
+    order(stored).put("status", "草稿");
     var next=draft(); order(next).put("note", "新的备注"); save(next, admin);
     var capture=org.mockito.ArgumentCaptor.forClass(JsonNode.class);
     verify(db).audit(eq("admin"), eq("修改订单"), capture.capture());

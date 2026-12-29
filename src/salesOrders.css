@@ -1,19 +1,99 @@
 /* Keep the richer sales columns readable; scroll the table instead of shrinking labels. */
 .sales-order-type-select{height:36px;max-width:165px;min-width:0;padding:0 10px;border:1px solid #e4e9f3;border-radius:8px;background:#fff;color:#7b8ba5;font-size:12px}
-.data-table.sales-orders-table{min-width:2340px;table-layout:fixed}
+.table-scroll:has(> .sales-orders-table) { container-type: inline-size; }
+/* Let the fixed column widths determine the scroll width, including at compact sizes. */
+.data-table.sales-orders-table{min-width:0;table-layout:fixed}
 .data-table.sales-orders-table th:nth-child(1){width:188px}
-.data-table.sales-orders-table th:nth-child(2){width:120px}
-.data-table.sales-orders-table th:nth-child(3){width:112px}
-.data-table.sales-orders-table th:nth-child(4){width:108px}
-.data-table.sales-orders-table th:nth-child(5){width:210px}
-.data-table.sales-orders-table th:nth-child(6),.data-table.sales-orders-table th:nth-child(8),.data-table.sales-orders-table th:nth-child(9){width:150px}
-.data-table.sales-orders-table th:nth-child(7){width:120px}
-.data-table.sales-orders-table th:nth-child(10){width:220px}
-.data-table.sales-orders-table th:nth-child(11){width:112px}
-.data-table.sales-orders-table th:nth-child(12),.data-table.sales-orders-table th:nth-child(13){width:176px}
-.data-table.sales-orders-table th:nth-child(14){width:160px}
-.data-table.sales-orders-table th:nth-child(15){width:180px}
-.data-table.sales-orders-table th:last-child,.data-table.sales-orders-table td:last-child{overflow:visible}
+.data-table.sales-orders-table th:nth-child(2){width:116px}
+.data-table.sales-orders-table th:nth-child(3){width:96px}
+.sales-orders-table td.order-signer,
+.sales-orders-table td.order-submitter { font-size: 12px; color: #738098; }
+.data-table.sales-orders-table th:nth-child(4){width:106px}
+.data-table.sales-orders-table th:nth-child(5){width:124px}
+.data-table.sales-orders-table th:nth-child(6){width:190px}
+.data-table.sales-orders-table th:nth-child(7){width:104px}
+.data-table.sales-orders-table th:nth-child(8),.data-table.sales-orders-table th:nth-child(9),.data-table.sales-orders-table th:nth-child(10){width:146px}
+.data-table.sales-orders-table th:nth-child(11){width:188px}
+.data-table.sales-orders-table th:nth-child(12){width:100px}
+.data-table.sales-orders-table th:nth-child(13),.data-table.sales-orders-table th:nth-child(14){width:174px}
+.data-table.sales-orders-table th:nth-child(15){width:154px}
+.data-table.sales-orders-table th:last-child { width: 98px; }
+.data-table.sales-orders-table :is(th, td):last-child { overflow: visible; padding-inline: 12px; }
+.order-list-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-block: 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sales-orders-table .order-payment-inline { display: none; }
+.sales-orders-table td:nth-child(7) .badge,
+.sales-orders-table .order-payment-inline .badge {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sales-orders-table td:nth-child(8) { white-space: normal; overflow-wrap: anywhere; }
+
+/* Fit whole money columns before the sticky action button. The first eight
+   columns share the space left after actions and any visible payment totals. */
+@container (min-width: 770px) and (max-width: 1406px) {
+  .data-table.sales-orders-table {
+    --action-width: 90px;
+    --order-width: calc(100cqi - var(--action-width) - var(--payment-totals, 0px));
+  }
+  .data-table.sales-orders-table :is(th, td):nth-child(-n+8) { padding-inline: clamp(6px, 2cqi - 10px, 12px); }
+  .data-table.sales-orders-table :is(th, td):last-child { padding-inline: 10px; }
+  .data-table.sales-orders-table th:nth-child(1) { width: calc(var(--order-width) * .18); }
+  .data-table.sales-orders-table th:nth-child(2) { width: calc(var(--order-width) * .115); }
+  .data-table.sales-orders-table th:nth-child(3) { width: calc(var(--order-width) * .095); }
+  .data-table.sales-orders-table th:nth-child(4) { width: calc(var(--order-width) * .105); }
+  .data-table.sales-orders-table th:nth-child(5) { width: calc(var(--order-width) * .115); }
+  .data-table.sales-orders-table th:nth-child(6) { width: calc(var(--order-width) * .14); }
+  .data-table.sales-orders-table th:nth-child(7) { width: calc(var(--order-width) * .10); }
+  .data-table.sales-orders-table th:nth-child(8) { width: calc(var(--order-width) * .15); }
+  .data-table.sales-orders-table th:last-child { width: var(--action-width); }
+}
+@container (min-width: 1080px) {
+  .sales-orders-table { --payment-totals: 146px; }
+}
+@container (min-width: 1230px) {
+  .sales-orders-table { --payment-totals: 292px; }
+}
+.sales-orders-table td:nth-child(6) .badge {
+  display: inline-block;
+  max-width: 100%;
+}
+@container (max-width: 980px) {
+  .sales-orders-table td:nth-child(5) .badge,
+  .sales-orders-table td:nth-child(7) .badge {
+    padding-inline: 4px;
+    font-size: 11px;
+  }
+}
+@container (width < 770px) {
+  .data-table.sales-orders-table :is(th, td) { padding-inline: 7px; }
+  .data-table.sales-orders-table th:first-child { width: 134px; }
+  .data-table.sales-orders-table th:is(:nth-child(2), :nth-child(3)) { width: 64px; }
+  .data-table.sales-orders-table th:last-child { width: 84px; }
+  /* Keep the status with the identifier when the payment column would be offscreen. */
+  .sales-orders-table :is(th, td):nth-child(7) { display: none; }
+  .sales-orders-table th .order-payment-inline { display: inline; }
+  .sales-orders-table td .order-payment-inline { display: block; margin-top: 2px; }
+  .sales-orders-table .order-payment-inline .badge { padding-block: 1px; }
+}
+@container (width < 346px) {
+  .data-table.sales-orders-table th:first-child { width: calc(100cqi - 2 * 54px - 58px); padding-inline: 6px; }
+  .data-table.sales-orders-table th:is(:nth-child(2), :nth-child(3)) { width: 54px; }
+  .data-table.sales-orders-table th:last-child { width: 58px; }
+  .data-table.sales-orders-table :is(th, td):last-child { padding-inline: 6px; }
+  .sales-orders-table .order-menu-trigger svg { display: none; }
+}
+@container (width < 290px) {
+  .data-table.sales-orders-table th:first-child { width: max(124px, 100cqi - 2 * 54px); }
+  .data-table.sales-orders-table :is(th, td):last-child { position: static; }
+}
 
 .sales-orders-table .order-number-line {
   display: flex;
@@ -38,11 +118,6 @@
   font-size: 11px;
   line-height: 15px;
   font-weight: 400;
-}
-@media (max-width: 480px) {
-  /* Leave the order number and time clear of the sticky action column. */
-  .data-table.sales-orders-table th:last-child { width: 98px; }
-  .data-table.sales-orders-table :is(th, td):last-child { padding-inline: 12px; }
 }
 
 .sales-order-toolbar{position:relative;flex-wrap:wrap}

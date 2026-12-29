@@ -60,11 +60,114 @@ class JushuitanOrderMapperTest {
   }
   @Test void payloadUsesAuthoritativeAmountsAndPreservesIdentity() throws Exception {
     var r=JushuitanOrderMapper.build(m,order(),products(),input(),"CRM-identity",true);
+    assertEquals("0",r.path("freight").asText());
     assertEquals("CRM-identity-1",r.path("items").get(0).path("outer_oi_id").asText());
     assertEquals("19.98",r.path("pay").path("amount").asText());
     assertEquals(2,r.path("items").get(0).path("qty").asInt());
     assertEquals("SKU-1",r.path("items").get(0).path("sku_id").asText());
     assertTrue(r.path("remark").asText().contains("禁止实际发货"));
+  }
+
+  @Test void freightBelongsToTheOrderAndIsIncludedInBothErpAmountsOnEveryUploadPath() throws Exception {
+    var paid = order().put("freight", 8.35).put("total", 28.33).put("paid", 28.33);
+    var credit = paid.deepCopy().put("paid", 0);
+    var submitted = credit.deepCopy().put("status", "审批中");
+    submitted.putObject("approvalDraft").put("creditFulfillment", true);
+    var input = input().put("freight", 999);
+    for (var result : java.util.List.of(
+        JushuitanOrderMapper.build(m, paid, products(), input, "CRM-paid", true),
+        JushuitanOrderMapper.buildCredit(m, credit, products(), input, "CRM-credit", true),
+        JushuitanOrderMapper.buildSubmittedCredit(m, submitted, products(), input, "CRM-submitted", true))) {
+      assertTrue(result.path("freight").isNumber());
+      assertEquals("8.35", result.path("freight").asText());
+      assertEquals("28.33", result.path("pay_amount").asText());
+      assertEquals("28.33", result.at("/pay/amount").asText());
+      assertEquals(1, result.path("items").size());
+      assertEquals("19.98", result.at("/items/0/amount").asText());
+      assertEquals("9.99", result.at("/items/0/price").asText());
+    }
+    assertEquals(0, submitted.path("paid").intValue());
+    assertEquals(0, credit.path("paid").intValue());
+  }
+
+  @Test void eachFreightModePreservesTheContractOnAllUploadPaths() throws Exception {
+    var catalog = (ArrayNode) products();
+    catalog.addObject().put("id", "freight-product").put("name", "运费链接-").put("source", "jushuitan")
+        .put("enabled", true).put("jstSku", FreightMode.SKU).put("jstEnvironment", "sandbox");
+    for (String mode : java.util.List.of("SEPARATE", "PRODUCT", "ALLOCATED")) {
+      var paid = order().put("freightMode", mode).put("freight", 30).put("total", 3330).put("paid", 3330);
+      ((ObjectNode) paid.at("/items/0")).put("qty", 20).put("price", 165);
+      var snapshot = paid.deepCopy();
+      var credit = paid.deepCopy().put("paid", 0);
+      var submitted = credit.deepCopy().put("status", "审批中");
+      submitted.putObject("approvalDraft").put("creditFulfillment", true);
+      var frozen = JushuitanCreditPushPolicy.products(paid, catalog);
+      assertEquals(mode.equals("PRODUCT") ? 2 : 1, frozen.size());
+      for (var result : java.util.List.of(
+          JushuitanOrderMapper.build(m, paid, catalog, input(), "CRM-paid", true),
+          JushuitanOrderMapper.buildCredit(m, credit, frozen, input(), "CRM-credit", true),
+          JushuitanOrderMapper.buildSubmittedCredit(m, submitted, frozen, input(), "CRM-submit", true))) {
+        assertEquals(3330, result.path("pay_amount").asInt());
+        assertEquals(3330, result.at("/pay/amount").asInt());
+        assertEquals(mode.equals("SEPARATE") ? 30 : 0, result.path("freight").asInt());
+        if ("PRODUCT".equals(mode)) {
+          assertEquals(3300, result.at("/items/0/amount").asInt());
+          assertEquals(FreightMode.SKU, result.at("/items/1/sku_id").asText());
+          assertEquals(1, result.at("/items/1/qty").asInt());
+          assertEquals(30, result.at("/items/1/amount").asInt());
+        } else if ("ALLOCATED".equals(mode)) {
+          assertEquals(0, new java.math.BigDecimal("166.50").compareTo(result.at("/items/0/price").decimalValue()));
+          assertEquals(3330, result.at("/items/0/amount").asInt());
+        } else {
+          assertEquals(3300, result.at("/items/0/amount").asInt());
+        }
+        assertDoesNotThrow(() -> JushuitanOrderDifference.canonical(m, result, result, false));
+      }
+      assertEquals(snapshot, paid);
+      assertFalse(JushuitanCreditPushPolicy.sameApprovedContents(snapshot, paid.deepCopy().put("freightMode",
+          mode.equals("PRODUCT") ? "ALLOCATED" : "PRODUCT")));
+    }
+  }
+
+  @Test void allocatedFreightKeepsExactCentsAndQuantitiesForUnevenLines() throws Exception {
+    var paid = order().put("freightMode", "ALLOCATED").put("freight", 1).put("total", 61).put("paid", 61);
+    ((ArrayNode) paid.path("items")).removeAll()
+        .addObject().put("product", "p1").put("qty", 3).put("price", 10);
+    ((ArrayNode) paid.path("items")).addObject().put("product", "p1").put("qty", 6).put("price", 5);
+    var input = input();
+    input.withArray("items").addObject().put("skuId", "SKU-1");
+    var result = JushuitanOrderMapper.build(m, paid, products(), input, "CRM-uneven", true);
+    assertEquals(2, result.path("items").size());
+    assertEquals(30.5, result.at("/items/0/amount").asDouble());
+    assertEquals(30.5, result.at("/items/1/amount").asDouble());
+    assertDoesNotThrow(() -> JushuitanOrderDifference.canonical(m, result, result, false));
+    // Six decimals cannot carry one cent across a billion units, so split the price groups.
+    var huge = order().put("freightMode", "ALLOCATED").put("freight", 0.01).put("total", "1000000000.01").put("paid", "1000000000.01");
+    ((ObjectNode) huge.at("/items/0")).put("qty", 1000000000).put("price", 1);
+    var split = JushuitanOrderMapper.build(m, huge, products(), input(), "CRM-huge", true);
+    assertEquals(2, split.path("items").size());
+    assertEquals(1000000000, split.at("/items/0/qty").asInt() + split.at("/items/1/qty").asInt());
+    assertDoesNotThrow(() -> JushuitanOrderDifference.canonical(m, split, split, false));
+  }
+
+  @Test void productFreightRequiresTheEnabledSkuAndCannotDoubleChargeAManualLine() throws Exception {
+    var paid = order().put("freightMode", "PRODUCT").put("freight", 30).put("total", 49.98).put("paid", 49.98);
+    assertThrows(ApiException.class, () -> JushuitanOrderMapper.build(m, paid, products(), input(), "CRM-missing", true));
+    var catalog = (ArrayNode) products();
+    ((ObjectNode) catalog.get(0)).put("jstSku", FreightMode.SKU);
+    var duplicate = input();
+    ((ObjectNode) duplicate.at("/items/0")).put("skuId", FreightMode.SKU);
+    assertTrue(assertThrows(ApiException.class, () -> JushuitanOrderMapper.build(m, paid, catalog, duplicate, "CRM-duplicate", true)).getMessage().contains("移除手动"));
+    assertThrows(ApiException.class, () -> JushuitanOrderMapper.build(m, paid.put("freightMode", "INVALID"), products(), input(), "CRM-bad", true));
+  }
+
+  @Test void rejectsInvalidFreightAndTotalsThatOmitFreight() throws Exception {
+    for (String bad : new String[]{"-1", "1.111", "true", "{}", "5"}) {
+      var order = order();
+      order.set("freight", json(bad));
+      if (bad.equals("-1")) order.put("total", 18.98).put("paid", 18.98);
+      assertThrows(ApiException.class, () -> JushuitanOrderMapper.build(m, order, products(), input(), "CRM-invalid", true));
+    }
   }
 
   @Test void preservesSixDecimalPricesAndRoundsTheOrderAmountOnlyAfterMultiplication() throws Exception {
@@ -85,7 +188,7 @@ class JushuitanOrderMapperTest {
 
   @Test void allocatesPositiveAndNegativeLineRoundingResidualsWithoutChangingUnitPrices() throws Exception {
     for (String price : new String[]{"0.004", "0.005"}) {
-      var order = order().put("total", price.equals("0.004") ? "0.01" : "0.02");
+      var order = order().put("freight", 5).put("total", price.equals("0.004") ? "5.01" : "5.02");
       order.set("paid", order.path("total"));
       var lines = order.putArray("items"); var request = input(); var mappings = request.putArray("items");
       for (int i = 0; i < 3; i++) {
@@ -98,9 +201,10 @@ class JushuitanOrderMapperTest {
       assertEquals(price.equals("0.004") ? "0.01" : "0.00", items.get(2).path("amount").asText());
       var sum = java.math.BigDecimal.ZERO;
       for (var item : items) sum = sum.add(item.path("amount").decimalValue());
-      assertEquals(0, sum.compareTo(new java.math.BigDecimal(order.path("total").asText())));
+      var payable = sum.add(result.path("freight").decimalValue());
+      assertEquals(0, payable.compareTo(new java.math.BigDecimal(order.path("total").asText())));
       var canonical = JushuitanOrderDifference.canonical(m, result, result, false);
-      assertEquals(0, new java.math.BigDecimal(canonical.path("pay_amount").asText()).compareTo(sum));
+      assertEquals(0, new java.math.BigDecimal(canonical.path("pay_amount").asText()).compareTo(payable));
     }
   }
 

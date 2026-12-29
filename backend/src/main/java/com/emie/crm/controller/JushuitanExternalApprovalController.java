@@ -22,6 +22,21 @@ public class JushuitanExternalApprovalController {
     return approvals.submit(id, input, auth.actor(request));
   }
 
+  @PostMapping("/shipment")
+  public Object submitShipment(@PathVariable String id, @RequestBody JsonNode input, HttpServletRequest request) {
+    return approvals.submitShipment(id, input, auth.actor(request));
+  }
+
+  @PostMapping("/order")
+  public Object submitOrderEdit(@PathVariable String id, @RequestBody JsonNode input, HttpServletRequest request) {
+    return approvals.submitOrderEdit(id, input, auth.actor(request));
+  }
+
+  @PostMapping("/execute")
+  public Object executeShipment(@PathVariable String id, @RequestBody JsonNode input, HttpServletRequest request) {
+    return approvals.executeShipment(id, input, auth.actor(request));
+  }
+
   @PostMapping("/sync")
   public Object sync(@PathVariable String id, HttpServletRequest request) {
     return approvals.sync(id, auth.actor(request));

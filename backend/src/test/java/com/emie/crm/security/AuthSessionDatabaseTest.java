@@ -6,9 +6,12 @@ import com.emie.crm.controller.AuthController;
 import com.emie.crm.controller.FeishuAuthController;
 import com.emie.crm.controller.RememberedLoginController;
 import com.emie.crm.repository.CrmRepository;
+import com.emie.crm.service.OrderScopeService;
 import com.emie.crm.service.SystemService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.Cookie;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -129,6 +132,75 @@ class AuthSessionDatabaseTest {
     http(auth).perform(get("/api/me").header("Authorization", "Bearer " + token))
         .andExpect(status().isOk()).andExpect(jsonPath("$.pending").value(true));
     assertTrue(auth.actor(bearer(token)).permissions().isEmpty());
+  }
+
+  @Test void onlyTheBoundFeishuIdentityCanPreviewCurrentAccessWithoutTakingOverTheAccount() throws Exception {
+    jdbc.update("INSERT INTO roles(name,description,permissions) VALUES('管理员','','[\"system.manage\"]')");
+    jdbc.update("UPDATE users SET role='管理员' WHERE name='member'");
+    jdbc.update("""
+        INSERT INTO users(name,salt,password,role) VALUES
+          ('developer','salt','hash','管理员'),('海外专员','salt','hash','销售'),
+          ('pending','salt','hash','待授权'),('disabled','salt','hash','销售')
+        """);
+    jdbc.update("INSERT INTO departments(id,name) VALUES('overseas','海外事业部')");
+    jdbc.update("""
+        INSERT INTO user_profiles(name,display_name,department_id,status) VALUES
+          ('developer','测试成员',NULL,'启用'),('海外专员','海外销售','overseas','启用'),
+          ('pending','等待授权',NULL,'启用'),('disabled','已停用',NULL,'停用')
+        """);
+    // The other administrator shares the display name and the open ID in a different app.
+    jdbc.update("""
+        INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES
+          ('fixture-app','fixture-developer','developer'),('fixture-app','other','member'),
+          ('other-app','fixture-developer','member')
+        """);
+    jdbc.update("INSERT INTO order_shop_scope(id,revision,payload) VALUES(1,7,?)", """
+        {"enabled":true,"environment":"sandbox",
+         "departments":[{"departmentId":"overseas","shops":[{"id":"10","name":"甲店"},{"id":"11","name":"乙店"}]}],
+         "members":[{"name":"海外专员","departmentId":"overseas","mode":"selected","shopIds":["11"]}]}
+        """);
+    var auth = new AuthService(db, passwords, "1", "1");
+    auth.configurePersonView("fixture-app", "fixture-developer", "0");
+    ReflectionTestUtils.setField(auth, "scopes", new OrderScopeService(db, "sandbox"));
+    var http = http(auth);
+    String developer = "Bearer " + auth.createSession("developer").get("token");
+    String other = "Bearer " + auth.createSession("member").get("token");
+    String target = URLEncoder.encode("海外专员", StandardCharsets.UTF_8);
+    http.perform(get("/api/me").header("Authorization", other))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.canSwitchView").value(false));
+    http.perform(get("/api/auth/view-users").header("Authorization", other)).andExpect(status().isForbidden());
+    http.perform(get("/api/me").header("Authorization", other).header("X-CRM-View-As", target))
+        .andExpect(status().isForbidden());
+    http.perform(get("/api/auth/view-users").header("Authorization", developer))
+        .andExpect(status().isOk()).andExpect(jsonPath("$[*].name", containsInAnyOrder("member", "海外专员")))
+        .andExpect(jsonPath("$[?(@.name == '海外专员')].department", hasItem("海外事业部")))
+        .andExpect(jsonPath("$", everyItem(aMapWithSize(4))));
+    http.perform(get("/api/me").header("Authorization", developer).header("X-CRM-View-As", target))
+        .andExpect(status().isOk()).andExpect(header().doesNotExist("Set-Cookie"))
+        .andExpect(jsonPath("$.canSwitchView").value(true)).andExpect(jsonPath("$.viewingAs").value(true))
+        .andExpect(jsonPath("$.name").value("海外专员")).andExpect(jsonPath("$.displayName").value("海外销售"))
+        .andExpect(jsonPath("$.role").value("销售")).andExpect(jsonPath("$.permissions", containsInAnyOrder("business.read")))
+        .andExpect(jsonPath("$.departmentId").value("overseas")).andExpect(jsonPath("$.canDeclareOverseasTax").value(true))
+        .andExpect(jsonPath("$.shopRestricted").value(true)).andExpect(jsonPath("$.orderShops[*].id", containsInAnyOrder("11")));
+    http.perform(get("/api/users").header("Authorization", developer).header("X-CRM-View-As", target))
+        .andExpect(status().isForbidden());
+    // Even a target with system.manage cannot write in preview.
+    http.perform(post("/api/users").header("Authorization", developer).header("X-CRM-View-As", "member")
+        .contentType("application/json").content("{}")).andExpect(status().isForbidden());
+    http.perform(get("/api/me").header("Authorization", developer))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.name").value("developer"))
+        .andExpect(jsonPath("$.canSwitchView").value(true)).andExpect(jsonPath("$.viewingAs").value(false))
+        .andExpect(jsonPath("$.shopRestricted").value(false)).andExpect(jsonPath("$.canDeclareOverseasTax").value(false));
+    assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM auth_sessions", Integer.class));
+
+    jdbc.update("UPDATE user_profiles SET status='停用' WHERE name='海外专员'");
+    http.perform(get("/api/me").header("Authorization", developer).header("X-CRM-View-As", target))
+        .andExpect(status().isForbidden());
+    // The default MySQL collation may still match, but this is no longer the configured open ID.
+    jdbc.update("UPDATE feishu_identities SET open_id='FIXTURE-DEVELOPER' WHERE user_name='developer'");
+    http.perform(get("/api/me").header("Authorization", developer).header("X-CRM-View-As", "member"))
+        .andExpect(status().isForbidden());
+    http.perform(get("/api/auth/view-users").header("Authorization", developer)).andExpect(status().isForbidden());
   }
 
   @Test void failedLogoutPreservesRetryCredentialsAndRetryRevokesBothStoredSessions() throws Exception {

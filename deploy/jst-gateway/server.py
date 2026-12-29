@@ -31,6 +31,11 @@ def valid_external_order_number(value):
     # Retain the gateway's historical CRM-prefix contract for already frozen requests.
     if value.startswith('CRM-'):
         return len(value) <= 41
+    if len(value) > 41:
+        return False
+    value, separator, revision = value.partition('-R')
+    if separator and (not re.fullmatch(r'[1-9][0-9]{0,9}', revision) or int(revision) > 2147483647):
+        return False
     if len(value) > 32 or re.fullmatch(r'N[0-9]{6}[0-9]{4,}', value) is None:
         return False
     try:

@@ -77,6 +77,71 @@ class AuthServiceTest {
     var request = new MockHttpServletRequest(); if (token != null) request.addHeader("Authorization", "Bearer " + token); return request;
   }
 
+  private static MockHttpServletRequest preview(String token, String name) {
+    var req = request(token);
+    req.setMethod("GET");
+    req.addHeader("X-CRM-View-As", name);
+    return req;
+  }
+
+  @Test void previewRequiresFeishuOnlyLoginAnExplicitBindingAndARealBearer() {
+    var database = new SessionDatabase();
+    var token = database.token(database.service());
+    var req = preview(token, "other");
+    for (String[] config : List.of(new String[]{"0","app","openid","0"}, new String[]{"1","","openid","0"},
+        new String[]{"1","app","","0"}, new String[]{"1","app","openid","1"})) {
+      var service = new AuthService(database.db, database.passwords, "1", config[0], database.clock);
+      service.configurePersonView(config[1], config[2], config[3]);
+      assertEquals(false, service.currentUser(request(token)).get("canSwitchView"));
+      assertEquals(403, assertThrows(ApiException.class, () -> service.viewUsers(request(token))).status());
+      assertEquals(403, assertThrows(ApiException.class, () -> service.actor(req)).status());
+    }
+    var local = new AuthService(database.db, database.passwords, "0", "0", database.clock);
+    local.configurePersonView("app", "openid", "0");
+    assertEquals(401, assertThrows(ApiException.class, () -> local.actor(preview(null, "other"))).status());
+    assertEquals(401, assertThrows(ApiException.class, () -> local.viewUsers(request(null))).status());
+  }
+
+  @Test void previewRechecksBothAccountsWithoutReplacingTheLoginOrAllowingWrites() {
+    var database = new SessionDatabase();
+    var service = new AuthService(database.db, database.passwords, "1", "1", database.clock);
+    service.configurePersonView("app", "openid", "0");
+    when(database.db.rows(startsWith("SELECT app_id,open_id,user_name"), eq("app"), eq("openid")))
+        .thenReturn(List.of(Map.of("user_name", "member", "app_id", "app", "open_id", "openid")));
+    var target = new HashMap<>(database.users.get("member"));
+    target.put("name", "other");
+    target.put("role", "管理员");
+    database.users.put("other", target);
+    var token = database.token(service);
+    var req = preview(token, "other");
+    assertEquals(Set.of("system.manage"), service.actor(req).permissions());
+    target.put("role", "财务");
+    assertEquals(Set.of("business.read","payment.write"), service.actor(req).permissions());
+    for (String method : List.of("POST","PUT","PATCH","DELETE")) {
+      req.setMethod(method);
+      assertEquals(403, assertThrows(ApiException.class, () -> service.actor(req)).status());
+    }
+    req.setMethod("POST");
+    req.setAttribute(org.springframework.web.servlet.HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, "/api/jst/inventory");
+    assertEquals("other", service.actor(req).name());
+    req.setAttribute(org.springframework.web.servlet.HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, "/api/jst/settlements");
+    assertEquals(403, assertThrows(ApiException.class, () -> service.actor(req)).status());
+    req.setMethod("GET");
+    for (String invalid : List.of("", "member", "missing"))
+      assertEquals(403, assertThrows(ApiException.class, () -> service.actor(preview(token, invalid))).status());
+    assertEquals(400, assertThrows(ApiException.class, () -> service.actor(preview(token, "%xy"))).status());
+    target.put("role", "待授权");
+    assertEquals(403, assertThrows(ApiException.class, () -> service.actor(req)).status());
+    assertEquals("member", service.actor(request(token)).name());
+    assertEquals(1, database.sessions.size());
+    target.put("role", "销售");
+    database.users.get("member").put("role", "待授权");
+    assertEquals(403, assertThrows(ApiException.class, () -> service.actor(req)).status());
+    database.users.get("member").put("status", "停用");
+    assertEquals(401, assertThrows(ApiException.class, () -> service.actor(req)).status());
+    assertTrue(database.sessions.isEmpty());
+  }
+
   @Test void independentlyConstructedServicesRestoreTheSameDurableSessionWithoutRotation() {
     var database = new SessionDatabase(); var first = database.service(); var issued = first.createSession("member");
     String token = issued.get("token").toString(); var afterRestart = database.service();

@@ -9,6 +9,11 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.*;
 import java.time.format.DateTimeParseException;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
 
 /** Historical goal-card projection only; it never replaces current sales or financial records. */
 final class LegacyTargetPerformance {
@@ -23,13 +28,33 @@ final class LegacyTargetPerformance {
   private LegacyTargetPerformance() {}
 
   static Result resolve(CrmRepository db, JsonNode state, YearMonth selectedMonth,
-                        SalesTargetScopeService.Snapshot scope, BigDecimal currentOrderAmount) {
+                        Predicate<String> includesOwner, BigDecimal currentOrderAmount) {
+    return load(db, state, selectedMonth).resolve(includesOwner, currentOrderAmount);
+  }
+
+  // A single archive read supplies the company and both divisions. Bad amounts
+  // only affect the rosters that include their owner.
+  record Month(LocalDate cutoff, boolean invalid, Map<String, BigDecimal> amounts, Set<String> invalidOwners) {
+    static final Month CURRENT = new Month(null, false, Map.of(), Set.of());
+
+    Result resolve(Predicate<String> includesOwner, BigDecimal currentOrderAmount) {
+      if (cutoff == null) return current(currentOrderAmount);
+      if (invalid || invalidOwners.stream().anyMatch(includesOwner))
+        return new Result(null, "legacy-unavailable", cutoff.toString());
+      var achieved = amounts.entrySet().stream().filter(e -> includesOwner.test(e.getKey()))
+          .map(Map.Entry::getValue).reduce(BigDecimal.ZERO, BigDecimal::add);
+      return new Result(achieved.setScale(2, RoundingMode.HALF_UP), "legacy-monthly", cutoff.toString());
+    }
+  }
+
+  static Month load(CrmRepository db, JsonNode state, YearMonth selectedMonth) {
     LocalDate cutoff = cutoff(state);
     if (cutoff == null || !selectedMonth.isBefore(YearMonth.from(cutoff)))
-      return current(currentOrderAmount);
+      return Month.CURRENT;
 
     boolean sourceMonthPresent = false, invalid = false;
-    BigDecimal achieved = BigDecimal.ZERO;
+    var amounts = new HashMap<String, BigDecimal>();
+    var invalidOwners = new HashSet<String>();
     for (var row : db.rows(ARCHIVE_SELECT, "销售业绩目标")) {
       JsonNode values;
       try {
@@ -59,16 +84,11 @@ final class LegacyTargetPerformance {
       sourceMonthPresent = true;
       JsonNode ownerNode = values.path("销售人员");
       String owner = ownerNode.isTextual() ? ownerNode.asText().strip() : "";
-      if (owner.isEmpty()) { invalid = true; continue; }
-      if (!scope.includes(owner)) continue;
       BigDecimal value = sourceAmount(values.path("已完成（订单）"));
-      if (value == null) invalid = true;
-      else achieved = achieved.add(value);
-      // A blank 本月目标 still contributes to the source card's SUM(已完成（订单）).
+      if (owner.isEmpty() || value == null) invalidOwners.add(owner);
+      else amounts.merge(owner, value, BigDecimal::add);
     }
-    if (!sourceMonthPresent) return current(currentOrderAmount);
-    if (invalid) return new Result(null, "legacy-unavailable", cutoff.toString());
-    return new Result(achieved.setScale(2, RoundingMode.HALF_UP), "legacy-monthly", cutoff.toString());
+    return sourceMonthPresent ? new Month(cutoff, invalid, amounts, invalidOwners) : Month.CURRENT;
   }
 
   private static Result current(BigDecimal currentOrderAmount) {

@@ -71,13 +71,15 @@ public class JushuitanOrderMapper {
         && input.path("shopId").asLong() > 0, "请选择聚水潭店铺");
     require(input.path("warehouseId").isIntegralNumber() && input.path("warehouseId").canConvertToLong()
         && input.path("warehouseId").asLong() > 0, "请手工选择发货仓库");
+    var freight = BusinessService.freight(order);
+    require(freight.signum() == 0 || JushuitanCreditPushPolicy.ordinary(order), "仅普通国内销售订单可填写运费");
     ObjectNode out = mapper.createObjectNode();
     out.put("wms_co_id", input.path("warehouseId").asLong());
     out.put("shop_id", input.path("shopId").asLong()).put("so_id", soId)
         .put("shop_buyer_id", buyerAccount(order.path("customer").asText())).put("shop_status", "WAIT_SELLER_SEND_GOODS")
         .put("labels", CRM_SOURCE_LABEL)
         .put("order_date", LocalDateTime.now(ZoneId.of("Asia/Shanghai")).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")))
-        .put("pay_amount", total).put("freight", 0)
+        .put("pay_amount", total).put("freight", freight)
         .put("remark", warehouseRemark(order.path("note"), sandbox, 1000));
     var recipient = input.path("recipient");
     if (credit) require(CreditShippingAddress.valid(recipient), CreditShippingAddress.MESSAGE);
@@ -124,10 +126,10 @@ public class JushuitanOrderMapper {
           .put("qty", qty.intValueExact()).put("amount", amount).put("price", price).put("base_price", price)
           .put("outer_oi_id", soId + "-" + (i + 1));
     }
-    require(sum.setScale(2, RoundingMode.HALF_UP).compareTo(total) == 0, "订单总额与商品合计不一致");
-    // CRM rounds the full order once. Allocate line rounding cents from the end
-    // so the ERP item amounts still add up to that authoritative total.
-    var difference = total.subtract(roundedSum);
+    var subtotal = sum.setScale(2, RoundingMode.HALF_UP);
+    require(subtotal.add(freight).compareTo(total) == 0, "订单总额与商品合计加运费不一致");
+    // Only the merchandise rounding residual belongs on the ERP item lines.
+    var difference = subtotal.subtract(roundedSum);
     for (int i = items.size() - 1; difference.signum() != 0 && i >= 0; i--) {
       var line = (ObjectNode) items.get(i);
       var adjustment = new BigDecimal(difference.signum() > 0 ? "0.01" : "-0.01");
@@ -136,6 +138,7 @@ public class JushuitanOrderMapper {
       line.put("amount", amount); difference = difference.subtract(adjustment);
     }
     require(difference.signum() == 0, "订单商品舍入金额无效");
+    FreightMode.apply(order, products, out, sandbox);
     // Credit explicitly settles the ERP order for release; it is not a CRM cash receipt.
     // The legacy path continues to record only CRM's already collected amount.
     out.putObject("pay").put("outer_pay_id", soId + "-PAY").put("pay_date", out.path("order_date").asText())
