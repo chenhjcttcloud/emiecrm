@@ -38,6 +38,83 @@ class JushuitanLogisticsCatalogTest {
     verify(client,never()).query(eq("/open/logistic/query"),any());
   }
 
+  private Map<String, Object> page(long warehouse, int index) {
+    return Map.of("wms_co_id",warehouse,"page_index",index,"page_size",50);
+  }
+
+  private void branchAndMain() throws Exception {
+    when(client.query(eq("/open/wms/partner/query"),any())).thenReturn(json("""
+        {"code":0,"data":{"datas":[
+          {"co_id":10,"wms_co_id":20,"name":"分仓","is_main":false},
+          {"co_id":10,"wms_co_id":10,"name":"主仓","is_main":true},
+          {"co_id":30,"wms_co_id":30,"name":"其他公司","is_main":true}
+        ]}}
+        """));
+    when(client.query("/open/logisticscompany/query",page(20,1))).thenReturn(json("""
+        {"code":0,"data":{"has_next":false,"datas":[
+          {"lc_id":"SF.5","lc_name":"顺丰速运_5"},{"lc_id":"001","lc_name":"分仓专线"},{"lc_id":"SF","lc_name":"顺丰速运"}
+        ]}}
+        """));
+  }
+
+  @Test void sameCompanyMainLabelsPreserveBranchNamesOrderAndExactCodes() throws Exception {
+    branchAndMain();
+    when(client.query("/open/logisticscompany/query",page(10,1))).thenReturn(json("""
+        {"code":0,"data":{"has_next":true,"datas":[
+          {"lc_id":"SF","lc_name":"顺丰速运"},{"lc_id":"1","lc_name":"主仓专线"},{"lc_id":"sf.5","lc_name":"其他编码"}
+        ]}}
+        """));
+    when(client.query("/open/logisticscompany/query",page(10,2))).thenReturn(json("""
+        {"code":0,"data":{"has_next":false,"datas":[{"lc_id":"SF.5","lc_name":"顺丰到付"}]}}
+        """));
+    assertEquals(json("""
+        [{"code":"SF.5","name":"顺丰速运_5","displayName":"顺丰到付"},
+         {"code":"001","name":"分仓专线"},{"code":"SF","name":"顺丰速运"}]
+        """),service.logisticsCatalog(20));
+    verify(client).query(eq("/open/wms/partner/query"),any());
+    verify(client,never()).query("/open/logisticscompany/query",page(30,1));
+    assertFalse(service.logisticsCatalog(10).get(0).has("displayName"));
+    verify(client,times(2)).query("/open/logisticscompany/query",page(10,1));
+  }
+
+  @Test void failedOrIncompleteMainCatalogDoesNotChangeBranchChoices() throws Exception {
+    branchAndMain();
+    when(client.query("/open/logisticscompany/query",page(10,1))).thenReturn(json("""
+        {"code":0,"data":{"has_next":true,"datas":[{"lc_id":"SF.5","lc_name":"顺丰到付"}]}}
+        """));
+    when(client.query("/open/logisticscompany/query",page(10,2))).thenThrow(new ApiException(503,"查询失败"));
+    var rows=service.logisticsCatalog(20);
+    assertEquals(3,rows.size());
+    assertEquals("顺丰速运_5",rows.get(0).path("name").asText());
+    assertFalse(rows.get(0).has("displayName"));
+    when(client.query("/open/logisticscompany/query",page(20,1))).thenThrow(new ApiException(503,"分仓不可用"));
+    assertThrows(ApiException.class,()->service.logisticsCatalog(20));
+    verify(client).query("/open/logisticscompany/query",page(10,1));
+  }
+
+  @Test void unrelatedDisabledAndAmbiguousMainWarehousesCannotLabelTheBranch() throws Exception {
+    branchAndMain();
+    when(client.query(eq("/open/wms/partner/query"),any())).thenReturn(json("""
+        {"code":0,"data":{"datas":[{"co_id":10,"wms_co_id":20},
+          {"co_id":10,"wms_co_id":10,"is_main":true,"status":"停用"},{"co_id":30,"wms_co_id":30,"is_main":true}]}}
+        """),json("""
+        {"code":0,"data":{"datas":[{"co_id":10,"wms_co_id":20},
+          {"co_id":10,"wms_co_id":10,"is_main":true},{"co_id":10,"wms_co_id":11,"is_main":true}]}}
+        """),json("""
+        {"code":0,"data":{"datas":[{"wms_co_id":20},{"wms_co_id":10,"is_main":true}]}}
+        """));
+    for(int i=0;i<3;i++) assertFalse(service.logisticsCatalog(20).get(0).has("displayName"));
+    verify(client,times(3)).query(eq("/open/logisticscompany/query"),any());
+  }
+
+  @Test void uploadValidationNeverUsesOrFetchesMainDisplayNames() throws Exception {
+    branchAndMain();
+    var branch=request("SF.5","顺丰速运_5").put("wms_co_id",20);
+    assertDoesNotThrow(()->service.requireLogistics(branch));
+    assertThrows(ApiException.class,()->service.requireLogistics(branch.put("logistics_company","顺丰到付")));
+    verify(client,never()).query("/open/logisticscompany/query",page(10,1));
+  }
+
   @Test void validatesTheWarehouseBeforeReadingTheCatalog() {
     assertThrows(ApiException.class,()->service.logisticsCatalog(0));
     assertThrows(ApiException.class,()->service.logisticsCatalog(-1));

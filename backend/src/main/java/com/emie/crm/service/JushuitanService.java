@@ -508,14 +508,21 @@ public class JushuitanService {
 
   public JsonNode warehouses() {
     var result = mapper.createArrayNode();
+    for (var row : activeWarehouses()) {
+      result.addObject().put("id", row.path("wms_co_id").asLong()).put("name", row.path("name").asText())
+          .put("main", row.path("is_main").asBoolean());
+    }
+    return result;
+  }
+
+  private List<JsonNode> activeWarehouses() {
+    var result = new ArrayList<JsonNode>();
     for (int page = 1; page <= 100; page++) {
       var response = data(client.query("/open/wms/partner/query", Map.of("page_index", page, "page_size", 100)));
       require(response.path("datas").isArray(), "仓库接口返回格式异常");
       for (var row : response.path("datas")) {
         if (row.hasNonNull("status") && !row.path("status").asText().equals("生效")) continue;
-        long id = row.path("wms_co_id").asLong();
-        if (id > 0) result.addObject().put("id", id).put("name", row.path("name").asText())
-            .put("main", row.path("is_main").asBoolean());
+        if (row.path("wms_co_id").asLong() > 0) result.add(row);
       }
       if (!response.path("has_next").asBoolean()) return result;
     }
@@ -524,8 +531,41 @@ public class JushuitanService {
 
   public ArrayNode logisticsCatalog(long warehouseId) {
     require(warehouseId > 0, "请先选择有效的发货仓库");
-    requireWarehouse(warehouseId);
+    var warehouses = activeWarehouses();
+    var warehouse = requireWarehouse(warehouses, warehouseId);
+    var names = logisticsNames(warehouseId);
     ArrayNode companies = mapper.createArrayNode();
+    if (names.isEmpty()) return companies;
+    var mainNames = mainLogisticsNames(warehouses, warehouse);
+    names.forEach((code, name) -> {
+      var company = companies.addObject().put("code", code).put("name", name);
+      String label = mainNames.get(code);
+      if (label != null && !label.equals(name)) company.put("displayName", label);
+    });
+    return companies;
+  }
+
+  // The main warehouse supplies labels only. Its catalog never authorizes a shipment.
+  private Map<String, String> mainLogisticsNames(List<JsonNode> warehouses, JsonNode selected) {
+    String companyId = selected.path("co_id").asText("");
+    if (selected.path("is_main").asBoolean() || !companyId.matches("[1-9][0-9]*")) return Map.of();
+    long mainId = 0;
+    for (var row : warehouses) {
+      if (!row.path("is_main").asBoolean() || !companyId.equals(row.path("co_id").asText())) continue;
+      long id = row.path("wms_co_id").asLong();
+      if (mainId != 0 && mainId != id) return Map.of();
+      mainId = id;
+    }
+    if (mainId == 0 || mainId == selected.path("wms_co_id").asLong()) return Map.of();
+    try {
+      return logisticsNames(mainId);
+    } catch (ApiException unavailable) {
+      // Keep the validated branch directory usable if the optional main lookup fails.
+      return Map.of();
+    }
+  }
+
+  private Map<String, String> logisticsNames(long warehouseId) {
     var names = new LinkedHashMap<String, String>();
     for (int page = 1; page <= 100; page++) {
       var result = data(client.query("/open/logisticscompany/query", Map.of("wms_co_id", warehouseId, "page_index", page, "page_size", 50)));
@@ -537,9 +577,8 @@ public class JushuitanService {
         require(!code.isBlank() && !name.isBlank(), "物流公司目录缺少有效编码或名称");
         String previous = names.putIfAbsent(code, name);
         require(previous == null || previous.equals(name), "物流公司目录出现同编码不同名称，请在聚水潭核对配置");
-        if (previous == null) companies.addObject().put("code", code).put("name", name);
       }
-      if (!result.path("has_next").booleanValue()) return companies;
+      if (!result.path("has_next").booleanValue()) return names;
     }
     throw new ApiException("物流公司目录分页未完成，请稍后重试或由仓库安排物流");
   }
@@ -552,9 +591,9 @@ public class JushuitanService {
     require(!code.isEmpty() && !name.isEmpty(), "请完整选择有效的物流公司");
     var warehouse = request.path("wms_co_id");
     require(warehouse.isIntegralNumber() && warehouse.canConvertToLong() && warehouse.asLong() > 0, "请选择有效的发货仓库");
-    for (var company : logisticsCatalog(warehouse.longValue()))
-      if (code.equals(company.path("code").asText()) && name.equals(company.path("name").asText())) return;
-    throw new ApiException("所选物流公司在该仓库未配置或名称已变化，请核对聚水潭目录后重新提交");
+    requireWarehouse(warehouse.longValue());
+    require(name.equals(logisticsNames(warehouse.longValue()).get(code)),
+        "所选物流公司在该仓库未配置或名称已变化，请核对聚水潭目录后重新提交");
   }
 
   public JsonNode warehouseProducts(long warehouseId) {
@@ -573,7 +612,11 @@ public class JushuitanService {
   }
 
   private JsonNode requireWarehouse(long id) {
-    for (var row : warehouses()) if (row.path("id").asLong() == id) return row;
+    return requireWarehouse(activeWarehouses(), id);
+  }
+
+  private JsonNode requireWarehouse(List<JsonNode> warehouses, long id) {
+    for (var row : warehouses) if (row.path("wms_co_id").asLong() == id) return row;
     throw new ApiException("所选仓库不存在或未生效，请刷新仓库列表");
   }
 

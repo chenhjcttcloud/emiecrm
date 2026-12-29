@@ -6,11 +6,14 @@ import {logisticsDetails, logisticsDraftValues} from '../src/orderLogisticsModel
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
 const fixture = `
-  <div id="root"></div>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <div class="modal-body" id="root"></div>
   <script type="module">
     import React, {act, useState} from 'react';
     import {createRoot} from 'react-dom/client';
+    import '/src/styles.css';
     import Picker from '/src/OrderLogisticsPicker.jsx';
+    import '/src/orderWarehousePicker.css';
     // Ignore cancellation deliberately. Old responses must be harmless even if delivered.
     window.reads = [];
     const api = path => new Promise((resolve, reject) => {
@@ -30,7 +33,7 @@ const fixture = `
       const [warehouseId, selectWarehouse] = useState('101');
       const [value, onChange] = useState({});
       window.draft = value;
-      return React.createElement('form', null,
+      return React.createElement('form', {className:'order-warehouse-picker'},
         React.createElement('button', {type:'button', onClick:()=>selectWarehouse('202')}, '切换仓库'),
         React.createElement(Picker, {api, value, onChange, warehouseId}));
     }
@@ -83,6 +86,7 @@ try {
     const selected = {logisticsMode: 'CARRIER', logisticsCode: row.code, logisticsCompany: row.name};
     const fields = new Map(await page.locator('form').evaluate(form => [...new FormData(form)]));
     assert.deepEqual(await page.evaluate(() => window.draft), selected);
+    if (row.displayName) assert.equal([...fields.values()].includes(row.displayName), false);
     assert.deepEqual(logisticsDraftValues({}, fields), selected);
     if (issue) assert.throws(() => logisticsDetails({}, fields), issue);
     else assert.deepEqual(logisticsDetails({}, fields), selected);
@@ -160,9 +164,64 @@ try {
   const fields = new Map(await page.locator('form').evaluate(form => [...new FormData(form)]));
   assert.deepEqual(logisticsDetails({}, fields), {});
   assert.deepEqual(await page.evaluate(() => window.draft), {});
+
+  // The main warehouse supplies a searchable label, never the branch's shipping identity.
+  await page.setViewportSize({width: 320, height: 640});
+  const branch = {code: 'SF.5', name: '顺丰速运_5'};
+  const linked = {...branch, displayName: '顺丰到付'};
+  async function checkNames(locator, row) {
+    const text = await locator.innerText();
+    assert.ok(text.includes(row.displayName), text);
+    assert.ok(text.includes(row.name), text);
+    assert.ok(await locator.evaluate(element => {
+      const box = element.getBoundingClientRect();
+      const contents = document.createRange();
+      contents.selectNodeContents(element);
+      return box.left >= 0 && box.right <= innerWidth && [...contents.getClientRects()].every(rect =>
+        rect.left >= box.left - 1 && rect.right <= box.right + 1 &&
+        rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1);
+    }), '窄屏文字超出选项或按钮范围：' + text);
+  }
+  await openMenu();
+  await reply('202', [standard, linked]);
+  const matching = menu.getByRole('option');
+  for (const keyword of [linked.displayName, linked.name, linked.code]) {
+    await search.fill(keyword);
+    assert.equal(await matching.count(), 1, keyword);
+    await checkNames(matching, linked);
+  }
+  await matching.click();
+  await checkNames(trigger, linked);
+  await checkSelection(linked);
+
+  const relabeled = {...branch, displayName: '顺丰收方付'};
+  await openMenu();
+  await reply('202', [standard, relabeled]);
+  await checkNames(trigger, relabeled);
+  await checkNames(option(/顺丰收方付/), relabeled);
+  await checkSelection(relabeled);
+  await openMenu();
+  await reply('202', [standard, branch]);
+  assert.match(await trigger.innerText(), /顺丰速运_5/);
+  assert.doesNotMatch(await trigger.innerText(), /顺丰收方付|顺丰到付/);
+  assert.equal(await option(/顺丰收方付|顺丰到付/).count(), 0);
+  await checkSelection(branch);
+
+  // A stable main-warehouse label cannot mask a real change in the branch.
+  await openMenu();
+  await reply('202', [standard, linked]);
+  await checkSelection(linked);
+  const changed = {...linked, name: '顺丰分仓新版'};
+  await openMenu();
+  await reply('202', [standard, changed]);
+  await page.getByRole('status').filter({hasText: /重新选择|重新确认/}).waitFor();
+  await checkSelection(linked, /重新选择|重新确认/);
+  await option(/顺丰分仓新版/).click();
+  await checkSelection(changed);
+
   assert.equal(await page.evaluate(() => window.reads.length), count);
   assert.deepEqual(errors, []);
-  console.log('物流目录展开和切回刷新、改名确认、失败恢复及切仓并发验证通过');
+  console.log('物流目录展开和切回刷新、改名确认、失败恢复、切仓并发及主分仓名称关联验证通过');
 } finally {
   await browser?.close();
   await server.close();

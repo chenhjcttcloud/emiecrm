@@ -2,15 +2,32 @@ import React, {useCallback, useEffect, useRef, useState} from 'react';
 import OrderSelect from './OrderSelect';
 import {logisticsOptionValue, plannedLogistics, validLogisticsCode, WAREHOUSE_LOGISTICS_OPTION} from './orderLogisticsModel';
 
+function validCompanyName(name) {
+  return typeof name === 'string' && name.trim() && name.length <= 191 && !/[\u0000-\u001f\u007f-\u009f]/.test(name);
+}
+
 function companyRows(result) {
   if (!Array.isArray(result)) throw Error('物流目录格式无效，请重试');
   const seen = new Set();
   return result.filter(row => {
-    if (!validLogisticsCode(row?.code) || typeof row.name !== 'string' || !row.name.trim()
-        || row.name.length > 191 || /[\u0000-\u001f\u007f-\u009f]/.test(row.name) || seen.has(row.code)) return false;
+    if (!validLogisticsCode(row?.code) || !validCompanyName(row.name) || seen.has(row.code)) return false;
     seen.add(row.code);
     return true;
   });
+}
+
+function hasAlias({name, displayName}) {
+  return validCompanyName(displayName) && displayName !== name;
+}
+
+function companyOption(row) {
+  const {code, name, displayName} = row;
+  const alias = hasAlias(row);
+  return {
+    value: logisticsOptionValue(code),
+    label: alias ? displayName : name,
+    detail: (alias ? '分仓原名 ' + name + ' · ' : '') + '编码 ' + code,
+  };
 }
 
 export default function OrderLogisticsPicker({api, value = {}, warehouseId = '', disabled = false, onChange}) {
@@ -94,7 +111,7 @@ function WarehouseLogistics({api, warehouseId, value, onChange}) {
       placeholder={!warehouseId ? '请先选择发货仓库' : '请选择物流公司'} searchPlaceholder="搜索物流公司或编码"
       menuStatus={menuStatus}
       options={[{value: WAREHOUSE_LOGISTICS_OPTION, label: warehouseId ? '由仓库安排' : '请先选择发货仓库'},
-        ...rows.map(row => ({value: logisticsOptionValue(row.code), label: row.name, detail: '编码 ' + row.code})),
+        ...rows.map(companyOption),
         ...(unresolved ? [{value: selected, label: company || '原选物流待核对',
           detail: (code ? '编码 ' + code : '未完成选择') + (unavailable ? ' · 当前仓库不可用' : ' · 等待目录核对')}] : [])]}
       onChange={select}/>
@@ -108,6 +125,9 @@ function WarehouseLogistics({api, warehouseId, value, onChange}) {
     <input type="hidden" name="logisticsCompany" value={mode === 'CARRIER' ? company : ''}/>
     <input type="hidden" name="logisticsReady" value={ready ? 'true' : 'false'}/>
     <input type="hidden" name="logisticsChoiceValid" value={unavailable ? 'false' : 'true'}/>
-    <p className="form-hint" role="status">{loading ? '正在更新当前仓库的物流目录…' : '展开时自动更新物流目录。'}实际承运公司和运单号以出库回传为准。</p>
+    <p className="form-hint" role="status">{loading ? '正在更新当前仓库的物流目录…' : '展开时自动更新物流目录。'}
+      {rows.some(hasAlias)
+        ? '同编码名称不同时显示主仓名，保存和推单使用分仓原名。'
+        : '实际承运公司和运单号以出库回传为准。'}</p>
   </section>;
 }

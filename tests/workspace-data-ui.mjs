@@ -107,6 +107,7 @@ const server = createServer(async (req, res) => {
       }
       await delay(path === 'state' ? 100 : 10);
       if (path === 'state') return respond(200, url.searchParams.get('knownRevision') === String(stored.revision) ? {unchanged: true, revision: stored.revision} : stored);
+      if(path==='orders/recent-recipient' && req.method==='GET') return respond(200, {recipient:null});
       if(path==='orders/editor-context'){
         try{return respond(200,fixtureEditorContext(stored,{orderId:url.searchParams.get('orderId')||undefined}))}
         catch(error){return respond(error.status||500,{error:error.message})}
@@ -531,6 +532,34 @@ try {
       assert.equal(stored.orders[0].freight,0);
       assert.equal(stored.orders[0].total,0.01);
       noFullSince(first,'new-draft-freight-reopen-clear');
+
+      await restart();first=requests.length;await newForm();
+      await dialog.getByRole('button',{name:'添加产品明细',exact:true}).click();
+      const picker=p.getByRole('dialog',{name:'添加商品',exact:true});
+      const product=i=>picker.getByRole('checkbox',{name:'选择商品 测试商品'+i,exact:true});
+      await product(4).check();
+      await product(2).check();
+      await product(0).check(); // Already in the order with a custom quantity and price.
+      await picker.getByRole('button',{name:'下一页'}).click();
+      await product(8).check();
+      await picker.getByRole('textbox',{name:'搜索商品'}).fill('测试商品2');
+      await product(2).uncheck();
+      await product(2).check();
+      await picker.getByRole('button',{name:'添加所选商品'}).click();
+      await picker.waitFor({state:'detached'});
+      const order=[0,4,8,2];
+      const names=()=>dialog.getByRole('button',{name:/^选择产品（第/}).allInnerTexts();
+      assert.deepEqual(await names(),order.map(i=>'测试商品'+i));
+      const quantities=dialog.getByRole('spinbutton',{name:'数量',exact:true});
+      for(let i=1;i<order.length;i++)await quantities.nth(i).fill(String(i));
+      await clickSave();await dialog.waitFor({state:'hidden'});
+      assert.deepEqual(stored.orders[0].items.map(item=>item.product),order.map(i=>'p'+i));
+      assert.equal(stored.orders[0].items[0].qty,'2.333333');
+      assert.equal(stored.orders[0].items[0].price,'0.002612');
+      await editFirst();
+      assert.deepEqual(await names(),order.map(i=>'测试商品'+i));
+      noFullSince(first,'product-selection-order');
+
       await restart();first=requests.length;await editFirst();await dialog.getByLabel('备注',{exact:true}).fill('local kept');await dialog.getByRole('spinbutton',{name:'数量',exact:true}).fill('2');
       stored={...stored,revision:stored.revision+1,orders:stored.orders.map((row,i)=>i?row:{...row,owner:'远端签单人',paid:5})};
       await clickSave(409);assert.equal(await dialog.getByLabel('备注',{exact:true}).inputValue(),'local kept');assert(await dialog.getByRole('button',{name:'提交订单',exact:true}).isDisabled());
