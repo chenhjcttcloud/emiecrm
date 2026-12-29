@@ -3,6 +3,13 @@
 .receipt-approval-panel-heading h2 { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 0; color: #34466a; font-size: 16px; }
 .receipt-approval-panel-heading h2 span { padding: 4px 8px; border-radius: 20px; background: #eff3ff; color: #4a64d8; font-size: 11px; font-weight: 500; }
 .receipt-approval-panel-heading p { margin: 9px 0 0; color: #8190a8; font-size: 12px; line-height: 1.6; }
+.receipt-approval-filters { padding: 0 22px 18px; }
+.receipt-approval-filters [role="status"] { color: #64748b; font-size: 12px; }
+@media (max-width: 760px) {
+  .receipt-approval-filters { padding: 0 12px 12px; }
+  .receipt-approval-filters .sales-toolbar-controls { display: flex; flex-wrap: wrap; }
+  .receipt-approval-filters .sales-toolbar-controls label { width: 100%; }
+}
 .receipt-approval-panel > .system-error { margin: 0 22px 18px; }
 .receipt-approval-orders { display: block; min-width: 140px; max-width: 300px; white-space: normal; overflow-wrap: anywhere; line-height: 1.7; }
 .receipt-approval-notice { padding: 12px 15px; border: 1px solid #e0e8fb; border-radius: 9px; background: #f4f7ff; color: #5e729d; font-size: 12px; line-height: 1.8; }

@@ -12,6 +12,16 @@ export const receiptApprovalActive = record => ['QUEUED','SUBMITTING','PENDING',
   || (record?.status === 'APPROVED' && record.booked !== true);
 export const receiptApprovalCompleted = record => ['APPROVED','REJECTED','CANCELED','DELETED'].includes(record?.status);
 export const receiptApprovalCompletionKey = record => `${record.id}:${record.status}:${record.booked === true}`;
+export function filterReceiptApprovals(rows, customer, amount) {
+  const name = customer.trim().toLowerCase();
+  const value = amount.trim().replace(/^[¥￥]\s*/, '').replace(/[,，]/g, '');
+  const cents = moneyCents(value);
+  if (amount.trim() && cents === null) return [];
+  return rows.filter(row =>
+    (!name || String(row.customer ?? '').toLowerCase().includes(name)) &&
+    (cents === null || moneyCents(row.amount) === cents));
+}
+
 export function receiptApprovalList(value) {
   const {rows,blockedOrderIds} = Array.isArray(value) ? {rows:value,blockedOrderIds:[]} : value || {};
   if (!Array.isArray(rows) || !Array.isArray(blockedOrderIds) ||

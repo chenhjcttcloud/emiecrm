@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildDirectReceiptChange,buildReceiptApprovalRequest,receiptApprovalActive,receiptApprovalCompletionKey,receiptApprovalProblem,
+import {filterReceiptApprovals,buildDirectReceiptChange,buildReceiptApprovalRequest,receiptApprovalActive,receiptApprovalCompletionKey,receiptApprovalProblem,
   reservedReceiptOrderIds,receiptPaymentMethods,validReceiptDate} from '../src/receiptApprovalModel.js';
 import {orderExecutionView} from '../src/feishuApprovalModel.js';
 
@@ -106,4 +106,14 @@ test('this receipt snapshots only its own uploaded vouchers and direct booking r
  assert.deepEqual(direct.verification.attachments,request.attachments);assert.notEqual(direct.verification.attachments,request.attachments);
  assert.equal(Object.hasOwn(direct.data.orders[0],'attachments'),false);
  assert.equal(source.db.orders[0].paid,10);
+});
+
+test('收款审批按客户和本次合计金额组合筛选，保留原始审批列表',()=>{
+  const rows=[{customer:'夜轩',amount:'1021.00',paymentDetails:[{amount:21},{amount:1000}]},
+    {customer:'HelloKitty专卖店',amount:1021},{customer:'夜轩',amount:1021.01}];
+  assert.deepEqual(filterReceiptApprovals(rows,' 夜 ','￥1,021.00'),[rows[0]]);
+  assert.deepEqual(filterReceiptApprovals(rows,'hello',''),[rows[1]]);
+  assert.deepEqual(filterReceiptApprovals(rows,'','1021'),rows.slice(0,2));
+  assert.deepEqual(filterReceiptApprovals(rows,'','21'),[]);
+  assert.deepEqual(filterReceiptApprovals(rows,'',''),rows);
 });
