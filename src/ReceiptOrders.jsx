@@ -1,4 +1,4 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useEffect,useMemo,useRef,useState} from 'react';
 import PaymentMethodPicker from './PaymentMethodPicker';
 import {enabledPaymentMethodNames,receiptMethodChoices} from './paymentMethodModel';
 import {allocateReceiptPaymentDetails,canonicalReceiptPaymentDetails,MAX_RECEIPT_PAYMENT_DETAILS,receiptPaymentDetailsForDisplay,receiptPaymentDetailTotals,receiptToday} from './receiptPaymentDetailsModel';
@@ -23,7 +23,7 @@ const paymentDetailsForAttempt=attempt=>receiptPaymentDetailsForDisplay(attempt)
 
 export default function ReceiptOrders({api,db,Icon,save,DialogLayer,entryOnly=false,onEntryClose,onRegistered,
   approvals,canRegister=true,attempt=null,onAttemptChange,initialOrderId,shipments={},onOpenOrder}){
-  const preset=db.orders.find(order=>order.id===initialOrderId);
+  const preset=initialOrderId ? db.orders.find(order=>order.id===initialOrderId) : null;
   const[selecting,setSelecting]=useState(entryOnly),
     [customer,setCustomer]=useState(attempt?.customerId||preset?.customerId||''),[payments,setPayments]=useState(()=>attempt?Object.fromEntries(attempt.allocations.map(row=>[row.orderId,String(row.amount)])):preset?{[preset.id]:''}:{}),
     [paymentDetails,setPaymentDetails]=useState(()=>attempt?paymentDetailsForAttempt(attempt):[newPaymentDetail()]),
@@ -47,8 +47,12 @@ export default function ReceiptOrders({api,db,Icon,save,DialogLayer,entryOnly=fa
     const record=approvals.rows.find(row=>row.id===pending.requestId||row.requestId===pending.requestId);
     if(record)completeSubmission(record);
   },[approvals.rows,checkingSubmission]);
-  const eligible=db.orders.map(order=>({...order,...orderExecutionView(order,shipments[order.id])})).filter(canReceiveOrder);
-  const customerOrders=eligible.filter(order=>order.customerId===customer);
+  const customerOrders=useMemo(()=>{
+    if(!selecting || !customer)return [];
+    return db.orders.filter(order=>order.customerId===customer)
+      .map(order=>({...order,...orderExecutionView(order,shipments[order.id])}))
+      .filter(canReceiveOrder);
+  },[selecting,customer,db.orders,shipments]);
   const selected=customerOrders.filter(order=>Object.hasOwn(payments,order.id));
   const reserved=reservedReceiptOrderIds(approvals.rows,approvals.blockedOrderIds),methods=receiptPaymentMethods(paymentMethods,selected);
   const selectionReserved=!checkingSubmission&&selected.some(order=>reserved.has(order.id));

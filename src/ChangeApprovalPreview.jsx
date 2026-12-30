@@ -30,14 +30,14 @@ export function useChangeApprovalPreview(scope){
   <ChangeApprovalPreview {...request} onDecide={close}/>:null};
 }
 
-function ChangeApprovalPreview({title,order,signerName,submitterName,reason,impact,children,onDecide}){
+function ChangeApprovalPreview({title,order,signerName,submitterName,requesterName,reason,impact,directCancellation=false,children,onDecide}){
  const ref=useRef(null);
  useEffect(()=>{
   const dialog=ref.current;
   dialog.showModal();
   return ()=>dialog.close();
  },[]);
- return createPortal(<dialog ref={ref} className="change-approval-preview" aria-label="确认变更审批"
+ return createPortal(<dialog ref={ref} className="change-approval-preview" aria-label={directCancellation?'确认取消销售订单':'确认变更审批'}
   onKeyDown={event=>event.stopPropagation()}
   onCancel={event=>{event.preventDefault();onDecide(false)}}>
   <div className="modal-title"><h2>{title}</h2></div>
@@ -45,13 +45,14 @@ function ChangeApprovalPreview({title,order,signerName,submitterName,reason,impa
    <p>订单　{orderNumber(order)}　{order.customer}</p>
    <p>签单人　<strong>{signerName||order.owner||'未指定'}</strong></p>
    {submitterName&&<p>提交人　<strong>{submitterName}</strong></p>}
+   {requesterName&&<p>本次申请人　<strong>{requesterName}</strong></p>}
    {children}
    <p className="change-reason"><strong>变更原因</strong>　{reason}</p>
    <p className="change-impact">{impact}</p>
   </div>
   <div className="modal-footer">
    <button type="button" className="secondary" onClick={()=>onDecide(false)}>返回修改</button>
-   <button type="button" className="primary" onClick={()=>onDecide(true)}>确认提交飞书审批</button>
+   <button type="button" className="primary" onClick={()=>onDecide(true)}>{directCancellation?'确认取消并同步聚水潭':'确认提交飞书审批'}</button>
   </div>
  </dialog>,document.body);
 }

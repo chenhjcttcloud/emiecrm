@@ -60,7 +60,7 @@ final class UnsentOrderEdit {
 
   private static void requireUnsent(JsonNode task, String id) {
     require(task != null && JushuitanCreditPushPolicy.isParallelJob(task)
-        && Set.of("QUEUED", "BLOCKED", "FAILED").contains(task.path("status").asText())
+        && Set.of("WAITING_APPROVAL", "QUEUED", "BLOCKED", "FAILED").contains(task.path("status").asText())
         && task.path("attempted").isBoolean() && !task.path("attempted").booleanValue()
         && !task.path("upstreamAttempted").asBoolean() && !task.hasNonNull("oId") && !task.path("busy").asBoolean()
         && task.path("attemptId").asText("").isEmpty() && task.path("leaseUntil").asLong() <= System.currentTimeMillis()

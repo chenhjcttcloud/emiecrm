@@ -117,3 +117,17 @@ test('收款审批按客户和本次合计金额组合筛选，保留原始审�
   assert.deepEqual(filterReceiptApprovals(rows,'','21'),[]);
   assert.deepEqual(filterReceiptApprovals(rows,'',''),rows);
 });
+
+test('收款审批按任一关联单号、登记人、日期区间和实际展示状态组合筛选',()=>{
+  const base={customer:'夜轩',amount:126,operator:'孙瑞婷',receiptDate:'2026-12-28',
+    allocations:[{orderNumber:'A123'},{orderId:'old'}],status:'APPROVED'};
+  const rows=[base,{...base,booked:true},{...base,cancelPending:true},{...base,receiptDate:null}];
+  const numbers=new Map([['old','N2612280006']]);
+  const search=filters=>filterReceiptApprovals(rows,'夜','126',filters,numbers);
+  assert.deepEqual(search({number:'n2612',operator:'瑞',from:'2026-12-28',to:'2026-12-28',status:'审批通过，入账待处理'}),[base]);
+  assert.deepEqual(search({number:'123',status:'已通过并入账'}),[rows[1]]);
+  assert.deepEqual(search({status:'撤回待确认'}),[rows[2]]);
+  assert.deepEqual(search({to:'2026-12-27'}),[]);
+  assert.deepEqual(search({from:'2026-12-29'}),[]);
+  assert.deepEqual(search({operator:'其他'}),[]);
+});

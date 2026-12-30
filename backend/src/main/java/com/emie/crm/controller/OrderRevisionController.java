@@ -13,5 +13,9 @@ public class OrderRevisionController {
   private final OrderRevisionService revisions;
   public OrderRevisionController(AuthService auth, OrderRevisionService revisions) { this.auth = auth; this.revisions = revisions; }
   @GetMapping public Object history(@PathVariable String id, HttpServletRequest request) { return revisions.history(id, auth.actor(request)); }
+  @PostMapping("/cancel-approved")
+  public Object cancelApproved(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest request) {
+    return revisions.cancelApproved(id, body, auth.actor(request));
+  }
   @PostMapping public Object reopen(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest request) { return revisions.reopen(id, body, auth.actor(request)); }
 }

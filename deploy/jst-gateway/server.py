@@ -102,17 +102,56 @@ def initialize():
         db.execute('CREATE TABLE IF NOT EXISTS uploads(env TEXT,shop TEXT,so TEXT,digest TEXT,status TEXT,response TEXT,updated INTEGER,PRIMARY KEY(env,shop,so))')
 
 
-def upload_once(order):
+def preapproval_shop_ids():
+    entries = os.getenv('JST_PREAPPROVAL_SHOPS', '').split(',')
+    if len(entries) > 100 or not all(re.fullmatch(r'[1-9][0-9]{0,18}', x) and int(x) < 2**63 for x in entries):
+        return []
+    return sorted(set(map(int, entries)))
+
+
+def preapproval_enabled():
+    return bool(preapproval_shop_ids()) and all(os.getenv(flag) == '1' for flag in
+               ('JST_ALLOW_PREAPPROVAL', 'JST_ALLOW_ORDER_UPLOAD', 'JST_ALLOW_ORDER_CANCEL'))
+
+
+def order_digest(order):
+    return hashlib.sha256(json.dumps(order, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def upload_once(order, stage=None, oid=None):
     key = (environment(), str(order['shop_id']), order['so_id'])
-    digest = hashlib.sha256(json.dumps(order, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    digest = order_digest(order)
     with closing(sqlite3.connect(DATABASE)) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if stage == 'lookup':
+            prior = db.execute('SELECT digest,status,response FROM uploads WHERE env=? AND shop=? AND so=?', key).fetchone()
+            if prior and prior[0] == digest and prior[1] == 'accepted':
+                return 200, json.loads(prior[2])
+            return 409, {'error': 'no_confirmed_receipt'}
+        if stage == 'release':
+            # Authorize exactly the accepted hold, changing only the payment envelope.
+            hold = dict(order, shop_status='WAIT_BUYER_PAY')
+            pay = hold.pop('pay', None)
+            prior = db.execute('SELECT digest,status,response FROM uploads WHERE env=? AND shop=? AND so=?', key).fetchone()
+            if (not prior or prior[1] != 'accepted' or prior[0] != order_digest(hold)
+                    or not isinstance(pay, dict) or pay.get('payment') != '账期挂账（非实收）'
+                    or pay.get('amount') != order.get('pay_amount') or type(oid) is not int or oid <= 0):
+                return 409, {'error': 'hold_mismatch'}
+            ack = json.loads(prior[2])
+            rows = (ack.get('data') or {}).get('datas') or ack.get('datas', [])
+            if (ack.get('code') != 0 or len(rows) != 1 or rows[0].get('issuccess') is not True
+                    or rows[0].get('so_id') != order['so_id'] or rows[0].get('o_id') != oid):
+                return 409, {'error': 'hold_identity_mismatch'}
+            # Keep the ordinary order key occupied permanently, including after release.
+            key = (key[0], key[1], 'release:' + key[2])
         row = db.execute('SELECT digest,status,response,updated FROM uploads WHERE env=? AND shop=? AND so=?', key).fetchone()
         if row:
             if not hmac.compare_digest(row[0], digest):
                 return 409, {'error': 'Order payload differs from previous submission'}
             if row[1] == 'accepted':
                 return 200, json.loads(row[2])
+            if stage:
+                return 409, {'error': 'reconcile_only'}
             if row[1] == 'unknown' and int(time.time()) - row[3] < 300:
                 return 409, {'error': 'Outcome unknown; reconcile order before retry'}
         db.execute('INSERT OR REPLACE INTO uploads VALUES(?,?,?,?,?,?,?)', (*key, digest, 'unknown', None, int(time.time())))
@@ -203,7 +242,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {'error': 'unauthorized'})
         if self.path == '/ready':
             return self.reply(200 if configured() else 503, {'configured': configured(), 'environment': environment(),
+                              'preapproval_enabled': preapproval_enabled(),
+                              'preapproval_shop_ids': preapproval_shop_ids() if preapproval_enabled() else [],
                               'order_upload_enabled': os.getenv('JST_ALLOW_ORDER_UPLOAD') == '1',
+                              'order_cancel_enabled': os.getenv('JST_ALLOW_ORDER_CANCEL') == '1',
                               'order_change_enabled': os.getenv('JST_ALLOW_ORDER_CHANGE') == '1', 'callbacks_enabled': False,
                               'authorization': token_store.status()})
         self.reply(404, {'error': 'not_found'})
@@ -234,7 +276,9 @@ class Handler(BaseHTTPRequestHandler):
                     if type(warehouse) is not int or not 0 < warehouse <= 9223372036854775807:
                         raise ValueError()
             elif self.path == '/v1/mutations':
-                if os.getenv('JST_ALLOW_ORDER_CHANGE') != '1' or expected != environment():
+                cancel_allowed = (os.getenv('JST_ALLOW_ORDER_CANCEL') == '1' and isinstance(body, dict)
+                                  and body.get('path') == '/open/jushuitan/orderbyoid/cancel')
+                if expected != environment() or (not cancel_allowed and os.getenv('JST_ALLOW_ORDER_CHANGE') != '1'):
                     return self.reply(403, {'error': 'order_change_disabled_or_environment_missing'})
                 if not isinstance(body, dict) or body.get('path') not in WRITE_PATHS or not isinstance(body.get('biz'), dict) or not isinstance(body.get('id'), str):
                     raise ValueError()
@@ -242,13 +286,25 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 if os.getenv('JST_ALLOW_ORDER_UPLOAD') != '1' or expected != environment():
                     return self.reply(403, {'error': 'order_upload_disabled_or_environment_missing'})
+                stage, oid = None, None
+                if isinstance(body, dict):
+                    if not preapproval_enabled():
+                        return self.reply(403, {'error': 'preapproval_disabled'})
+                    stage, oid = body.get('stage'), body.get('oId')
+                    if stage not in ('hold', 'release', 'lookup'):
+                        raise ValueError()
+                    body = [body.get('order')]
                 if not isinstance(body, list) or len(body) != 1 or not isinstance(body[0], dict):
                     raise ValueError()
                 order = body[0]
                 if (not isinstance(order.get('shop_id'), int) or order['shop_id'] <= 0 or
-                    not valid_external_order_number(order.get('so_id')) or order.get('shop_status') != 'WAIT_SELLER_SEND_GOODS' or
+                    not valid_external_order_number(order.get('so_id')) or order.get('shop_status') !=
+                    ('WAIT_BUYER_PAY' if stage in ('hold', 'lookup') else 'WAIT_SELLER_SEND_GOODS') or
+                    (stage in ('hold', 'lookup') and 'pay' in order) or
                     not isinstance(order.get('items'), list) or not order['items']):
                     raise ValueError()
+                if stage and order['shop_id'] not in preapproval_shop_ids():
+                    return self.reply(403, {'error': 'shop_not_enabled'})
                 path = '/open/jushuitan/orders/upload'
         except (ValueError, TypeError, TimeoutError):
             return self.reply(400, {'error': 'invalid_request'})
@@ -258,7 +314,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/v1/mutations':
                 status, result = mutate_once(body)
             elif self.path == '/v1/orders':
-                status, result = upload_once(body[0])
+                status, result = upload_once(body[0], stage, oid) if stage else upload_once(body[0])
             else:
                 result = upstream(path, body.get('biz', {}))
                 status = 200

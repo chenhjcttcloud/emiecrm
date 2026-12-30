@@ -105,6 +105,7 @@ public class FeishuExternalChangeApprovalService {
         requireFrozenCurrent(current, original, state);
         original.put("status", "QUEUED").remove("message");
         persist(current, original);
+        db.audit(actor.name(), "重试聚水潭变更审批：" + orderId, OrderChangeAudit.details(original,"RETRY"));
       });
       dispatch(orderId);
       return response(record(orderId, false), actor);
@@ -160,13 +161,8 @@ public class FeishuExternalChangeApprovalService {
     String orderId = order.path("id").asText();
     String reason = change.path("reason").asText();
     boolean orderEdit = CreditOrderEdit.requested(change);
-    boolean fromErp = action == null && !orderEdit;
-    if (fromErp) {
-      require(openId.equals(OrderSubmitter.requireOpenId(db, client.appId(), orderId, actor.name())),
-          "订单提交人或飞书绑定已变化，请重新核对");
-    } else {
-      require(verification.matchesSigner(order, actor.name(), openId), "签单人或绑定账号已变化，请重新核对");
-    }
+    var confirmation = verification.requireConfirmation(order, actor, orderEdit || editableShipment(action));
+    require(confirmation.openId().equals(openId), "变更发起人的飞书账号已变化，请重新核对");
     var form = orderEdit
         ? FeishuSalesApprovalForm.buildOrderEdit(mapper, definition, beforeOrder, candidate, state.path("products"),
             reason, ownerOpenId, true)
@@ -179,7 +175,7 @@ public class FeishuExternalChangeApprovalService {
         .put("status", "QUEUED").put("applicationStatus", "PENDING").put("requestedBy", actor.name())
         .put("confirmed", true).put("signerName", FeishuChangeVerification.signerName(order))
         .put("reason", reason).put("createdAt", CrmRepository.now());
-    if (fromErp) next.put("confirmedAs", "ORDER_CREATOR");
+    next.put("confirmedAs", confirmation.confirmedAs());
     if (action != null) {
       next.set("action", action.deepCopy());
       next.set("actionLabel", change.path("actionLabel"));
@@ -192,9 +188,10 @@ public class FeishuExternalChangeApprovalService {
     next.set("form", form.deepCopy());
     next.set("formOptions", verification.formOptions(definition));
     if (current != null) shipment.withArray("externalApprovalHistory").add(current.deepCopy());
+    OrderChangeAudit.capture(db, actor, order, next, change, state.path("products"));
     persist(shipment, next);
     String label = orderEdit ? "发起账期订单修改审批：" : action == null ? "发起聚水潭订单变更飞书审批：" : "发起CRM发货变更飞书审批：";
-    db.audit(actor.name(), label + OrderNumbers.display(order), audit(next));
+    db.audit(actor.name(), label + OrderNumbers.display(order), OrderChangeAudit.details(next,"REQUESTED"));
   }
 
   /** A CRM shipping change is approved before any ERP mutation. Execution is a separate, explicit action. */
@@ -211,8 +208,9 @@ public class FeishuExternalChangeApprovalService {
     actor.require("business.write");
     jst.requireShipmentAccess(orderId, actor);
     require(input.path("confirmed").isBoolean() && input.path("confirmed").asBoolean(),
-        "请签单人核对变更并确认发起飞书审批");
-    String openId = verification.requireSigner(order(db.state(false), orderId), actor);
+        "请本人核对变更并确认发起飞书审批");
+    String openId = verification.requireConfirmation(order(db.state(false), orderId), actor,
+        orderEdit || editableShipment(input)).openId();
     require(client.ready("销售订单"), "销售订单飞书审批尚未配置完成");
     requireOriginalApproval(orderId);
     require(!input.path("reason").asText().isBlank() && input.path("reason").asText().strip().length() <= 200,
@@ -272,6 +270,10 @@ public class FeishuExternalChangeApprovalService {
     // The browser supplies only the approval ID. The frozen action is checked again under lock before use.
     var action = current.path("action");
     return "AMEND".equals(action.path("kind").asText()) ? jst.amend(orderId, action, actor) : jst.change(orderId, action, actor);
+  }
+
+  private static boolean editableShipment(JsonNode action) {
+    return action != null && Set.of("ADDRESS", "REMARK", "AMEND").contains(action.path("kind").asText());
   }
 
   private static boolean shipmentAction(JsonNode approval) {
@@ -394,6 +396,7 @@ public class FeishuExternalChangeApprovalService {
       if (!instanceCode.isBlank()) current.put("instanceCode", instanceCode);
       if (!message.isBlank()) current.put("message", message); else current.remove("message");
       persist(shipment, current);
+      if ("FAILED".equals(status) || "UNKNOWN".equals(status)) auditDelivery(current,status);
     });
   }
 
@@ -408,6 +411,7 @@ public class FeishuExternalChangeApprovalService {
       // A second concurrent older response may not roll a known terminal decision back.
       if (TERMINAL.contains(current.path("status").asText()) && !current.path("status").asText().equals(status)) return;
       verification.verifyInstance(current, instance, current.path("instanceCode").asText().isBlank());
+      boolean newDecision = TERMINAL.contains(status) && !current.path("status").asText().equals(status);
       current.put("instanceCode", instance.path("instance_code").asText()).put("status", status);
       current.remove(List.of("attempt", "leaseUntil", "message"));
       if (TERMINAL.contains(status) && !current.hasNonNull("decidedAt")) current.put("decidedAt", CrmRepository.now());
@@ -422,9 +426,11 @@ public class FeishuExternalChangeApprovalService {
           current.remove("applicationMessage");
         }
       }
+      if (newDecision) {
+        db.audit("飞书审批", "聚水潭订单变更审批结果：" + status + " / " + orderId, OrderChangeAudit.details(current,"DECISION"));
+        if ("APPLY_BLOCKED".equals(current.path("applicationStatus").asText())) current.put("lastAuditedBlock","APPLY_BLOCKED");
+      } else if ("APPLY_BLOCKED".equals(current.path("applicationStatus").asText())) auditBlocked(current);
       persist(shipment, current);
-      if (TERMINAL.contains(status) && !expected.path("status").asText().equals(status))
-        db.audit("飞书审批", "聚水潭订单变更审批结果：" + status + " / " + orderId, audit(current));
     });
   }
 
@@ -440,7 +446,7 @@ public class FeishuExternalChangeApprovalService {
         var shipment = record(orderId, true);
         var current = approval(shipment);
         if (current == null || !sameApplication(current, expected) || !unappliedApproved(current) || !current.path("formVerified").asBoolean()) return;
-        if (orderEdit || confirmedByCreator(current)) {
+        if (orderEdit || current.hasNonNull("confirmedAs")) {
           requireConfirmedRequester(state, shipment, current);
           require(current.path("approvalCode").asText().equals(client.approvalCode("销售订单")), "审批模板已变化，请重新核对");
         }
@@ -449,7 +455,7 @@ public class FeishuExternalChangeApprovalService {
           current.put("applicationStatus", "AUTHORIZED").put("reviewedAt", CrmRepository.now())
               .put("applicationMessage", "飞书已通过，请在发货详情核对后执行本次变更");
           persist(shipment, current);
-          db.audit("飞书审批", "CRM发货变更已批准，待执行：" + orderId, audit(current));
+          db.audit("飞书审批", "CRM发货变更已批准，待执行：" + orderId, OrderChangeAudit.details(current,"APPLICATION"));
         } else jst.applyApprovedExternalChange(orderId, current);
       });
     } catch (ApiException blocked) {
@@ -481,6 +487,7 @@ public class FeishuExternalChangeApprovalService {
           } catch (ApiException missingOriginal) { stale = true; }
         }
         current.put("applicationStatus", stale ? "STALE" : "APPLY_BLOCKED").put("applicationMessage", blocked.getMessage());
+        auditBlocked(current);
         persist(shipment, current);
       });
     }
@@ -533,10 +540,6 @@ public class FeishuExternalChangeApprovalService {
     return original;
   }
 
-  private static boolean confirmedByCreator(JsonNode frozen) {
-    return "ORDER_CREATOR".equals(frozen.path("confirmedAs").asText());
-  }
-
   private void requireConfirmedRequester(JsonNode state, JsonNode shipment, JsonNode frozen) {
     require(frozen.path("confirmed").isBoolean() && frozen.path("confirmed").asBoolean(),
         "原申请没有本人确认记录，请重新核对并提交");
@@ -546,14 +549,8 @@ public class FeishuExternalChangeApprovalService {
     actor.require("business.write");
     JushuitanOrderAccess.requireOrder(state, id, actor);
     JushuitanOrderAccess.requireShipment(shipment, actor);
-    // In-flight requests issued before the creator rule retain their original signer check.
-    if (confirmedByCreator(frozen)) {
-      require(OrderSubmitter.requireOpenId(db, client.appId(), id, actor.name()).equals(frozen.path("openId").asText()),
-          "订单提交人或飞书绑定已变化，请重新核对");
-      return;
-    }
-    require(verification.matchesSigner(order(state, id), actor.name(), frozen.path("openId").asText()),
-        "签单人或飞书绑定已变化，请由当前签单人核对后提交");
+    verification.verifyConfirmation(order(state, id), actor, frozen, CreditOrderEdit.requested(frozen)
+        || (shipmentAction(frozen) && editableShipment(frozen.path("action"))));
   }
 
   private void requireFrozenCurrent(ObjectNode shipment, ObjectNode frozen, JsonNode state) {
@@ -668,8 +665,10 @@ public class FeishuExternalChangeApprovalService {
       var current = approval(shipment);
       if (current == null || !sameApplication(current, expected)
           || !("UNKNOWN".equals(current.path("status").asText()) || ("SUBMITTING".equals(current.path("status").asText()) && expired(current)))) return;
+      boolean changed = !"UNKNOWN".equals(current.path("status").asText());
       current.put("status", "UNKNOWN").put("message", message).remove(List.of("attempt", "leaseUntil"));
       persist(shipment, current);
+      if (changed) auditDelivery(current,"UNKNOWN");
     });
   }
 
@@ -681,14 +680,21 @@ public class FeishuExternalChangeApprovalService {
       if (current == null || !sameApplication(current, expected) || !"QUEUED".equals(current.path("status").asText())) return;
       current.put("status", "STALE").put("applicationStatus", "STALE").put("message", message);
       persist(shipment, current);
+      auditDelivery(current,"STALE");
     });
   }
 
-  private ObjectNode audit(JsonNode approval) {
-    var detail = mapper.createObjectNode().put("type", "JST_EXTERNAL_CHANGE_APPROVAL").put("source", "FEISHU_APPROVAL");
-    for (String field : List.of("id", "orderId", "changeId", "fingerprint", "status", "applicationStatus", "approvalMode", "requestedBy", "signerName", "confirmedAs", "confirmed", "reason", "instanceCode"))
-      if (approval.has(field)) detail.set(field, approval.path(field).deepCopy());
-    return detail;
+  private void auditBlocked(ObjectNode approval) {
+    String result = approval.path("applicationStatus").asText();
+    if (result.equals(approval.path("lastAuditedBlock").asText())) return;
+    approval.put("lastAuditedBlock",result);
+    db.audit("飞书审批", "聚水潭变更审批通过，尚未生效：" + approval.path("orderId").asText(),
+        OrderChangeAudit.details(approval,"APPLICATION"));
+  }
+
+  private void auditDelivery(JsonNode approval, String stage) {
+    db.audit("系统", "聚水潭订单变更审批提交状态：" + stage + " / " + approval.path("orderId").asText(),
+        OrderChangeAudit.details(approval, stage));
   }
 
 }

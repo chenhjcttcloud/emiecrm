@@ -17,6 +17,7 @@ public class JushuitanCreditPushController {
   private final JushuitanCreditPushService queue;
   private final JushuitanCreditPushService.Transport transport;
   private final String accountingMode;
+  @Value("${CRM_JST_PREAPPROVAL:false}") private boolean preapproval;
 
   public JushuitanCreditPushController(AuthService auth, JushuitanService jst,
       JushuitanCreditPushService queue, JushuitanCreditPushService.Transport transport,
@@ -32,9 +33,13 @@ public class JushuitanCreditPushController {
     boolean enabled = "ON_ACCOUNT_TENDER".equals(accountingMode) && transport.ready();
     var result = new LinkedHashMap<String, Object>();
     result.put("enabled", enabled); result.put("mode", "CREDIT");
+    var shops = enabled ? jst.shops(true, actor) : null;
+    var allowed = shops != null && preapproval ? jst.preapprovalShops(shops) : java.util.List.<Long>of();
+    result.put("preapproval", !allowed.isEmpty());
+    result.put("preapprovalShopIds", allowed);
     result.put("accountingMode", "ON_ACCOUNT_TENDER".equals(accountingMode) ? accountingMode : "UNCONFIGURED");
     result.put("creditTermDescription", "ERP以全额账期挂账（非实收）放行，付款状态显示已付；CRM实收和应收按实际收款核算。");
-    result.put("shops", enabled ? jst.shops(true, actor) : java.util.List.of());
+    result.put("shops", shops != null ? shops : java.util.List.of());
     result.put("warehouses", enabled ? jst.warehouses() : java.util.List.of());
     if (!enabled) result.put("message", transport.unavailableMessage());
     return result;

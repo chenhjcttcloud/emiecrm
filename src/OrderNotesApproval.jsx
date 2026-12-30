@@ -146,8 +146,8 @@ export function OrderNotesApproval({approval,disabled=false,editing=false,onSync
    <strong role="status">{loading?'正在读取…':status}</strong>
   </div>
   {record?.message&&<p>{record.message}</p>}
-  {record&&(editing||!hasRequest)?<p>仅签单人{record.signerName?'（'+record.signerName+'）':''}本人可发起。填写原因并预览后，确认提交至飞书。</p>:
-   record?.signerName&&<p>签单人　{record.signerName}</p>}
+  {record&&(editing||!hasRequest)?<p>订单提交人{record.submitterName?'（'+record.submitterName+'）':''}或管理员可发起。填写原因并预览后，确认提交至飞书。</p>:
+   record?.submitterName&&<p>提交人　{record.submitterName}</p>}
   {hasRequest&&<>
    {record.requestedBy&&<p>变更发起人　{record.requestedBy}　{approvalTime(record.createdAt)}</p>}
    {record.reason&&<p>变更原因　{record.reason}</p>}

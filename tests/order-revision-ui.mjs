@@ -19,7 +19,7 @@ const syncCases=['not-cancelled','sync-cancelled','sync-error'];
 const reopenLabel = '核对并开始修改';
 const autoOpenCases = ['reopen', 'reopen-read-fails', 'paused', 'stale', 'auto-retry'];
 const resubmitCases = ['reopen', 'sync-cancelled'];
-const scenarios = [...autoOpenCases, 'direct', 'non-credit', 'direct-funded', 'unknown', ...syncCases, 'has-receipt', 'history'];
+const scenarios = ['cancel-approved',...autoOpenCases, 'direct', 'non-credit', 'direct-funded', 'unknown', ...syncCases, 'has-receipt', 'history'];
 const blockedReasons = {
   'not-cancelled': '聚水潭原单尚未取消，不能修改订单核心资料',
   'has-receipt': '订单已有收款，不能开始修订',
@@ -39,7 +39,7 @@ function fixture() {
     ],
     products: [{id: 'p1', name: '测试商品', model: '测试型号', source: 'jushuitan',
       enabled: true, jstSku: 'TEST', price: 100}],
-    orders: [{id: orderId, orderNumber, type: '销售订单', status: '草稿',
+    orders: [{id: orderId, orderNumber, type: '销售订单', status: scenario==='cancel-approved'?'已批准':'草稿',
       customerId: 'c1', customer: '原客户', owner: '测试员', total: 100,
       paid: ['has-receipt','direct-funded'].includes(scenario) ? 5 : 0,
       items: [{product: 'p1', qty: 1, price: 100}], note: '原备注', attachments: [],
@@ -58,14 +58,14 @@ function revision(status = 'DRAFT') {
 
 function approval() {
   if(newApproval)return newApproval;
-  return {orderId, status: 'REJECTED', instanceCode: 'fixture-instance', retryVersion: 'fixture-version',
+  return {orderId, status: scenario==='cancel-approved'?'APPROVED':'REJECTED', instanceCode: 'fixture-instance', retryVersion: 'fixture-version',
     ...(reopened || ['direct','non-credit','direct-funded'].includes(scenario) ? {} : {creditPush: {status: scenario === 'paused' ? 'PAUSED' : scenario === 'unknown' ? 'UNKNOWN' : 'ACCEPTED', soId: oldSoId, ...(scenario === 'paused' || scenario === 'unknown' ? {} : {oId: 123})}})};
 }
 
 function shipment() {
   return reopened || ['direct','non-credit','direct-funded','paused','unknown'].includes(scenario) ? null : {orderId, status: awaitingSync() ? 'ACCEPTED' : 'CANCELLED',
     nativeStatus: awaitingSync() ? 'WaitPay' : 'Cancelled',
-    soId: oldSoId, oId: 123, creditFulfillment: true, shipments: []};
+    soId: oldSoId, oId: 123, creditFulfillment: true, canSubmitForOrder:scenario==='cancel-approved', shipments: []};
 }
 
 function revisionResponse() {
@@ -94,6 +94,12 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
           const chunks = [];
           for await (const chunk of req) chunks.push(chunk);
           request.body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+          if(scenario==='cancel-approved'&&req.method==='POST'&&path===revisionPath+'/cancel-approved'){
+            assert.deepEqual(request.body,{revision:17,reason:'重复开单'});
+            stored.orders[0].status='已取消';
+            stored.revision++;
+            return respond(200,{status:'已取消',orderId});
+          }
           if(req.method==='POST'&&path===syncPath){
             assert(awaitingSync());
             assert.deepEqual(request.body,{});
@@ -160,7 +166,7 @@ const server = await createServer({root, configFile: false, logLevel: 'error',
           if (scenario === 'reopen-read-fails' && reopened) return respond(503,{error:'读取修订条件失败，请重试'});
           data = revisionResponse();
         }
-        else if (path === 'orders/list') data = {displayOnly: true, rows: stored.orders,
+        else if (path === 'orders/list') data = {displayOnly: true, revision:stored.revision, rows: stored.orders,
           total: 1, page: 1, pageSize: 20, summary: {orderCount: 1, pendingCount: 0, total: '100.00'},
           options: {customers: ['原客户', '新客户'], owners: ['测试员'], statuses: ['草稿']},
           shipments: ship ? {[orderId]: ship} : {}};
@@ -217,6 +223,21 @@ try {
     await page.goto(origin + '/#sales-orders');
     await page.locator('.order-menu-trigger').first().click();
     const menu=page.getByRole('group', {name: '订单操作', exact: true});
+    if(scenario==='cancel-approved'){
+      await page.getByText('待确认作废',{exact:true}).filter({visible:true}).first().waitFor();
+      await menu.getByRole('button',{name:'取消已批准订单',exact:true}).click();
+      const dialog=page.getByRole('dialog',{name:'取消已批准订单'});
+      await dialog.getByText(orderNumber,{exact:true}).waitFor();
+      assert.equal(requests.slice(start).filter(r=>r.method==='POST').length,0);
+      await dialog.locator('textarea').fill('重复开单');
+      await dialog.getByRole('button',{name:'确认取消订单'}).click();
+      await page.getByText('已取消',{exact:true}).filter({visible:true}).first().waitFor();
+      assert.equal(stored.orders[0].status,'已取消');
+      assert.equal(requests.slice(start).filter(r=>r.method==='POST').length,1);
+      reports.push({scenario,approvalRetained:approval().status==='APPROVED'});
+      await context.close();
+      continue;
+    }
     const menuLabel=scenario==='non-credit'?'编辑':['direct-funded','has-receipt'].includes(scenario)?'查看修改限制':
       scenario==='unknown'?'核对聚水潭状态':'修改并重新提交';
     assert.equal(await menu.getByRole('button', {name:'重新发起飞书审批', exact:true}).count(),0);

@@ -40,7 +40,7 @@ function SelectableWarehousePicker({api,assignedShops=[],value={},disabled=false
     }
     return next;
    }
-   if(active){setRows(choices(source,'仓库'));setShops(credit?choices(result.shops??[],'店铺'):[]);setReady(!credit||result.enabled===true);setMessage(credit?String(result.message??''):'');setTerms(credit?{mode:result.accountingMode||'UNCONFIGURED',description:String(result.creditTermDescription??'')}:{mode:'UNCONFIGURED',description:''});setLoaded(true)}
+   if(active){setRows(choices(source,'仓库'));setShops(credit?choices(result.shops??[],'店铺'):[]);setReady(!credit||result.enabled===true);setMessage(credit?String(result.message??''):'');setTerms(credit?{preapprovalShopIds:result.preapproval===true&&Array.isArray(result.preapprovalShopIds)?result.preapprovalShopIds.map(String):[],mode:result.accountingMode||'UNCONFIGURED',description:String(result.creditTermDescription??'')}:{mode:'UNCONFIGURED',description:''});setLoaded(true)}
   }).catch(problem=>{if(active)setError(problem.message||'发货设置加载失败，请重试')})
     .finally(()=>{if(active)setLoading(false)});
   return()=>{active=false};
@@ -52,6 +52,7 @@ function SelectableWarehousePicker({api,assignedShops=[],value={},disabled=false
  const draftShops=assignedShops.filter(row=>(!order?.approvalRequestId||row.id===assignedId)
    &&(row.id==='0'||warehouseIdentifier(row.id))&&!uploadIds.has(row.id));
  const shops=[...uploadShops,...draftShops];
+ const preapproval=terms.preapprovalShopIds?.includes(shopId)===true;
  const selected=rows.find(row=>row.id===warehouseId);
  const name=selected?.name||savedName;
  const shop=shops.find(row=>row.id===shopId),shopName=shop?.name||savedShopName;
@@ -85,10 +86,10 @@ function SelectableWarehousePicker({api,assignedShops=[],value={},disabled=false
     row&&!upload?id:assignedId?null:undefined);
  }
  return <section className="order-warehouse-picker" aria-label="订单发货仓库">
-  {credit&&<><div className="order-credit-policy"><strong>{terms.mode==='ON_ACCOUNT_TENDER'?'账期挂账（非实收） · 提交即推送聚水潭':terms.mode==='NATIVE_CREDIT'?'原生授信账期 · 提交即推送聚水潭':'账期发货 · 待确认推送设置'}</strong>
+  {credit&&<><div className="order-credit-policy"><strong>{preapproval?'账期挂账（非实收） · 飞书审批中预推待付款单':terms.mode==='ON_ACCOUNT_TENDER'?'账期挂账（非实收） · 飞书审批通过后推送聚水潭':terms.mode==='NATIVE_CREDIT'?'原生授信账期 · 飞书审批通过后推送聚水潭':'账期发货 · 待确认推送设置'}</strong>
    {terms.description&&<p>{terms.description}</p>}
    {terms.mode==='ON_ACCOUNT_TENDER'&&<p>账期挂账只满足聚水潭支付节点，不代表销售或财务审核通过；CRM 已收金额仍按实际到账记录。</p>}
-   <p>正式提交即并行发起飞书审批并推送聚水潭，聚水潭销售审核、财务审核与飞书审批分别处理；保存草稿不推送。</p>
+   {preapproval?<p>草稿不推送。飞书受理后尝试预推待付款单，通过后挂账，驳回或撤回后申请取消原单。网关未开启预推时，改为审批通过后推送。</p>:<p>草稿和审批中的订单不会推送。飞书审批通过后自动推送聚水潭，再由聚水潭进行销售和财务审核。</p>}
    <p>请确认店铺、仓库和收货资料。推送不登记收款，已收金额仍以实际入账为准。</p></div>
    <OrderSelect label="聚水潭店铺" required value={shopId} options={[{value:'',label:'请选择聚水潭店铺'},
     ...shops.map(row=>({value:row.id,label:row.name,detail:'编号 '+row.id,badge:uploadIds.has(row.id)?undefined:'仅存草稿'})),

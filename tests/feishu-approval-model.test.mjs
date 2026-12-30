@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {activeBusinessOrders, approvalDetails, approvalDiscount, approvalDraftValues, approvalInstanceUrl, approvalLocksOrder, approvalSettings, approvalStatus, approvalTime,
-  canCancelOrder, canDeleteOrder, canSubmitApproval, isApprovalOrder, isLegacyApprovedSettlement, isSalesApprovalOrder, isSettlementApprovalOrder, orderExecutionView, recipientAddressText, submissionProblem, visibleBusinessOrders} from '../src/feishuApprovalModel.js';
+  canEditShipmentOrder, canCancelApprovedOrder, canCancelOrder, canDeleteOrder, canSubmitApproval, isApprovalOrder, isLegacyApprovedSettlement, isSalesApprovalOrder, isSettlementApprovalOrder, orderExecutionView, recipientAddressText, submissionProblem, visibleBusinessOrders} from '../src/feishuApprovalModel.js';
 
 const order = {id: '2026-11-00000001', type: '销售订单', status: '审批中'};
 const configured = {required: true, salesEnabled: true, salesCanSubmit: true};
@@ -296,4 +296,27 @@ test('order details use current execution items together with current execution 
   assert.deepEqual(original.items, [{product: 'old', qty: '1', price: '100'}]);
   assert.deepEqual(orderExecutionView(original, {effectiveOrder: {total: '80.00'}}).items, original.items);
   assert.equal(orderExecutionView({...original, status: '已取消'}, {effectiveOrder: changed}).unpaid, 0);
+});
+
+test('shipment edit follows explicit server permission and supports earlier creator-only responses',()=>{
+ assert.equal(canEditShipmentOrder(null),false);
+ assert.equal(canEditShipmentOrder({}),false);
+ assert.equal(canEditShipmentOrder({canSubmitForOrder:true}),true);
+ assert.equal(canEditShipmentOrder({canEditOrder:true,canSubmitForOrder:false}),true);
+ for(const denied of [false,'true',null])assert.equal(canEditShipmentOrder({canEditOrder:denied,canSubmitForOrder:true}),false);
+});
+
+test('only the submitter can cancel an approved unpaid credit order after ERP cancellation',()=>{
+ const sale={...order,status:'已批准',approvalDraft:{creditFulfillment:true},total:18660,paid:0};
+ const approval={status:'APPROVED'},submitter={role:'销售',permissions:['business.read','business.write']};
+ const shipment={status:'CANCELLED',nativeStatus:'Cancelled',creditFulfillment:true,oId:123,canSubmitForOrder:true};
+ assert.equal(canCancelApprovedOrder(sale,approval,shipment,submitter),true);
+ assert.equal(canCancelApprovedOrder(sale,approval,{...shipment,canEditOrder:true,canSubmitForOrder:false},{...submitter,role:'管理员'}),false);
+ assert.equal(canCancelApprovedOrder({...sale,paid:1},approval,shipment,submitter),false);
+ assert.equal(canCancelApprovedOrder(sale,approval,{...shipment,status:'SHIPPED'},submitter),false);
+ assert.equal(orderExecutionView(sale,shipment).unpaid,18660);
+ const canceled={...sale,status:'已取消'};
+ assert.equal(approvalStatus(canceled,approval,configured),'已取消');
+ assert.equal(orderExecutionView(canceled,shipment).unpaid,0);
+ assert.deepEqual(activeBusinessOrders([canceled,sale]),[sale]);
 });

@@ -27,11 +27,11 @@ test('空订单关闭请求，暂无申请时仅显示权限提示',()=>{
  assert.equal(renderToStaticMarkup(React.createElement(Disabled)),'');
  assert.equal(render({status:'NONE',canSubmit:true}),'');
  const editable=renderToStaticMarkup(React.createElement(OrderNotesApproval,{
-  approval:{record:{status:'NONE',canSubmit:true,signerName:'销售甲'}},editing:true}));
- assert.match(editable,/签单人（销售甲）本人可发起.*确认提交至飞书/);
+  approval:{record:{status:'NONE',canSubmit:true,signerName:'销售甲',submitterName:'建单乙'}},editing:true}));
+ assert.match(editable,/提交人（建单乙）或管理员可发起.*确认提交至飞书/);
  assert.doesNotMatch(editable,/同步备注审批|textarea/);
- const denied=render({status:'NONE',canSubmit:false,signerName:'销售甲',message:'请联系签单人'});
- assert.match(denied,/请联系签单人/);assert.match(denied,/销售甲/);
+ const denied=render({status:'NONE',canSubmit:false,signerName:'销售甲',submitterName:'建单乙',message:'请联系订单提交人或管理员'});
+ assert.match(denied,/请联系订单提交人或管理员/);assert.match(denied,/建单乙/);
  assert.doesNotMatch(denied,/同步备注审批|查看飞书审批/);
 });
 

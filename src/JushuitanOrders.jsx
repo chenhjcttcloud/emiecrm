@@ -4,7 +4,7 @@ import {useWarehouseProducts,WarehouseProductStatus} from './WarehouseProducts';
 import React,{useState,useEffect,useRef,useCallback} from 'react';
 import {orderAmounts} from './orderMoney';
 import {orderNumber} from './orderNumber';
-import {jstNativeStatusLabel,shippingWarehouseId} from './feishuApprovalModel';
+import {canEditShipmentOrder,jstNativeStatusLabel,shippingWarehouseId} from './feishuApprovalModel';
 import {isCompletedLegacyOrder} from './legacyHistoryModel';
 import {externalApprovalLabel,externalApprovalNeedsPolling,shipmentPollingDelay} from './externalApprovalModel';
 import {ChangeRows,useChangeApprovalPreview} from './ChangeApprovalPreview';
@@ -18,7 +18,7 @@ export const shipmentLabel=record=>{
  if(change.approvalMode==='JST_REVIEW')return '聚水潭变更待核对';
  return record.externalApproval?'聚水潭变更'+externalApprovalLabel(record.externalApproval):'聚水潭变更待核对';
 };
-export function useJushuitan(api,revision){
+export function useJushuitan(api,revision,needsShipments=true){
  const[records,setRecords]=useState({});const[config,setConfig]=useState(null);const[error,setError]=useState('');
  const mounted=useRef(false),inFlight=useRef(null),currentApi=useRef(api),updateVersion=useRef(0);currentApi.current=api;
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
@@ -38,15 +38,15 @@ export function useJushuitan(api,revision){
   const load=()=>{
    if(document.visibilityState==='hidden')return;
    api('jst/config').then(value=>{if(active)setConfig(value)}).catch(e=>{if(active)setError(e.message)});
-   void refreshShipments().catch(()=>{});
+   if(needsShipments)void refreshShipments().catch(()=>{});
   };
   load();const timer=setInterval(load,pollDelay);
   window.addEventListener('focus',load);document.addEventListener('visibilitychange',load);
   return()=>{active=false;clearInterval(timer);window.removeEventListener('focus',load);document.removeEventListener('visibilitychange',load)};
- },[api,revision,refreshShipments,pollDelay]);
+ },[api,revision,refreshShipments,pollDelay,needsShipments]);
  return {records,config,error,refreshShipments,update:record=>{updateVersion.current++;setRecords(rows=>({...rows,[record.orderId]:record}))}};
 }
-const changeTitles={CORE:'关联变更单',CORE_MANUAL:'核对手工取消并重推',ADDRESS:'变更收件信息',REMARK:'变更发货备注',CANCEL:'取消发货订单'};
+const changeTitles={CANCEL_CRM:'取消销售订单并同步聚水潭',CORE:'关联变更单',CORE_MANUAL:'核对手工取消并重推',ADDRESS:'变更收件信息',REMARK:'变更发货备注',CANCEL:'取消发货订单'};
 const recipientFields=[['name','收件人','receiver_name'],['phone','联系电话','receiver_mobile'],['province','省','receiver_state'],
  ['city','市','receiver_city'],['district','区/县','receiver_district'],['address','详细地址','receiver_address']];
 function shipmentPreview(body,record,shippingOrder,db,warehouses){
@@ -62,7 +62,10 @@ function shipmentPreview(body,record,shippingOrder,db,warehouses){
   impact+='执行后将按新的收件信息发货。';
  }else if(body.kind==='CANCEL'){
   rows.push(['发货订单',record.soId||record.oId,'取消发货']);
-  impact+='仅取消聚水潭发货单，保留原订单和收款记录，退款需另行处理。';
+  if(body.cancelCrm){
+   rows.push(['CRM 销售订单','已批准','核对后作废']);
+   impact='确认后立即向聚水潭发送取消请求，无需审批。核实取消且无出库、无收款后，CRM 同步作废并移除业绩和待回款。此操作无法恢复。';
+  }else impact+='仅取消聚水潭发货单，保留原订单和收款记录，退款需另行处理。';
  }else if(body.kind==='AMEND'){
   const warehouse=id=>warehouses.find(w=>String(w.id)===String(id))?.name||String(id||'未指定');
   const goods=(items,mappings)=>items.map(({product,qty,price},i)=>{
@@ -78,20 +81,21 @@ function shipmentPreview(body,record,shippingOrder,db,warehouses){
  return {rows,impact};
 }
 
-export default function ShipmentDialog({order,db,api,record,config,onUpdate,onClose,DialogLayer,canWrite:writeAllowed,canSettle:settleAllowed,paymentMethods=[],canRequestExternalApproval=false}){
+export default function ShipmentDialog({onCancellation,order,requesterName,db,api,record,config,onUpdate,onClose,DialogLayer,canWrite:writeAllowed,canSettle:settleAllowed,paymentMethods=[],canRequestExternalApproval=false}){
  const completedHistory=isCompletedLegacyOrder(order),canWrite=writeAllowed&&!completedHistory,canSettle=settleAllowed&&!completedHistory;
- const isSigner=canRequestExternalApproval&&!completedHistory&&record?.canSubmitForOrder===true;
+ const isSubmitter=canRequestExternalApproval&&!completedHistory&&record?.canSubmitForOrder===true;
+ const canEdit=canRequestExternalApproval&&!completedHistory&&canEditShipmentOrder(record);
  const [approvalVersion,setApprovalVersion]=useState('');
  const confirmation=useChangeApprovalPreview(JSON.stringify([order?.id,record?.editVersion||record?.updatedAt,record?.externalApproval?.id,
-  record?.externalApproval?.status,record?.externalDifference?.id,record?.signerName,isSigner,config?.changesEnabled,config?.uploadsEnabled]));
+  record?.externalApproval?.status,record?.externalDifference?.id,record?.signerName,record?.submitterName,requesterName,isSubmitter,canEdit,config?.changesEnabled,config?.cancellationEnabled,config?.uploadsEnabled]));
  const[replacementWarehouse,setReplacementWarehouse]=useState('');
  const[lines,setLines]=useState([]);const[settlement,setSettlement]=useState({amount:'',method:'',reference:''});const[changeKind,setChangeKind]=useState('');const[reason,setReason]=useState('');const[remark,setRemark]=useState('');const[changeVersion,setChangeVersion]=useState('');const[form,setForm]=useState(null);const[shops,setShops]=useState([]);const[warehouses,setWarehouses]=useState([]);const[busy,setBusy]=useState(false);const[error,setError]=useState('');const[stocks,setStocks]=useState({});
  useEffect(()=>{if(!order){setForm(null);return}let active=true;setError('');setStocks({});setSettlement({amount:'',method:'',reference:''});setChangeKind('');setReason('');setRemark('');
  const shippingOrder=record?.effectiveOrder||order;
  const c=db.customers.find(c=>c.id===order.customerId)||{};const prior=record?.request;
  setForm({shopId:prior?.shop_id||'',warehouseId:shippingWarehouseId(order,record),recipient:{name:prior?.receiver_name||c.contact||'',phone:prior?.receiver_mobile||c.phone||'',province:prior?.receiver_state||'',city:prior?.receiver_city||'',district:prior?.receiver_district||'',address:prior?.receiver_address||''},items:(shippingOrder.items||[]).map((line,i)=>({skuId:prior?.items?.[i]?.sku_id||db.products.find(p=>p.id===line.product)?.jstSku||''}))});
- if(config?.configured&&(canWrite||isSigner))Promise.all([canWrite?api('jst/shops'):[],api('jst/warehouses')]).then(([rows,ws])=>{if(active){setShops(rows);setWarehouses(ws)}}).catch(e=>{if(active)setError(e.message)});
- return()=>{active=false};},[order?.id,record?.soId,config?.configured,canWrite,isSigner]);
+ if(config?.configured&&(canWrite||canEdit))Promise.all([canWrite?api('jst/shops'):[],api('jst/warehouses')]).then(([rows,ws])=>{if(active){setShops(rows);setWarehouses(ws)}}).catch(e=>{if(active)setError(e.message)});
+ return()=>{active=false};},[order?.id,record?.soId,config?.configured,canWrite,canEdit]);
  useEffect(()=>{if(record?.externalDifference)setChangeKind('')},[record?.externalDifference?.id]);
  useEffect(()=>{setSettlement({amount:'',method:'',reference:''})},[order?.id,record?.amendment?.id]);
  useEffect(()=>{
@@ -99,6 +103,9 @@ export default function ShipmentDialog({order,db,api,record,config,onUpdate,onCl
   const r=record.request;
   setForm(f=>f?{...f,shopId:r.shop_id||'',warehouseId:r.wms_co_id||'',items:(r.items||[]).map(line=>({skuId:line.sku_id||''})),recipient:{name:r.receiver_name||'',phone:r.receiver_mobile||'',province:r.receiver_state||'',city:r.receiver_city||'',district:r.receiver_district||'',address:r.receiver_address||''}}:f);
  },[record?.request,changeKind]);
+ useEffect(()=>{
+  if(order?.id&&record?.orderId===order.id&&record?.change?.crmResult==='CANCELLED'&&order.status==='已批准')onCancellation?.();
+ },[order?.id,record?.orderId,record?.change?.crmResult]);
  const manualCancellation=changeKind==='CORE_MANUAL';
  const replacing=changeKind==='CORE'||manualCancellation;
  const replacement=warehouses.find(warehouse=>String(warehouse.id)===String(replacementWarehouse));
@@ -119,14 +126,25 @@ export default function ShipmentDialog({order,db,api,record,config,onUpdate,onCl
  const canManage=canRequestExternalApproval&&!completedHistory&&!approvalLocked&&config?.configured&&record?.oId>0&&record.request
   &&!unresolved&&!activeAmendment&&!record?.externalDifference;
  const canChange=canManage&&config?.changesEnabled&&['ACCEPTED','EXCEPTION'].includes(record?.status);
+ const canCancelSale=canManage&&(config?.changesEnabled||config?.cancellationEnabled)&&record.creditFulfillment&&
+  order.status==='已批准'&&order.paid!=null&&Number(order.paid)===0&&['ACCEPTED','EXCEPTION'].includes(record.status)&&!record.shipments?.length;
  const canReplaceManually=!record?.creditFulfillment&&canManage&&config?.uploadsEnabled&&['ACCEPTED','EXCEPTION','CANCELLED'].includes(record?.status);
  const version=record?.editVersion||record?.updatedAt;
  const currentApprovalId=pendingApproval?.id||'';
- const canApply=isSigner&&changeVersion===version&&approvalVersion===currentApprovalId&&
-  (manualCancellation?canReplaceManually:canChange&&(changeKind!=='CORE'||(!record.creditFulfillment&&config.uploadsEnabled)));
+ function canStart(kind){
+  switch(kind){
+   case 'CANCEL_CRM': return isSubmitter&&canCancelSale;
+   case 'CANCEL': return isSubmitter&&canChange;
+   case 'CORE_MANUAL': return canEdit&&canReplaceManually;
+   case 'CORE': return canEdit&&canChange&&!record.creditFulfillment&&config.uploadsEnabled;
+   case 'ADDRESS': case 'REMARK': return canEdit&&canChange;
+   default: return false;
+  }
+ }
+ const canApply=canStart(changeKind)&&changeVersion===version&&approvalVersion===currentApprovalId;
 
  function beginChange(kind){
-  if(!isSigner)return;
+  if(!canStart(kind))return;
   setChangeKind(kind);
   setChangeVersion(version);
   setApprovalVersion(currentApprovalId);
@@ -154,6 +172,7 @@ export default function ShipmentDialog({order,db,api,record,config,onUpdate,onCl
    setError(replacementCatalog.problem||'请核对仓库和商品明细');return;
   }
   const body={kind:replacing?'AMEND':changeKind,version:changeVersion,originalVersion:approvalVersion,reason:reason.trim()};
+  if(changeKind==='CANCEL_CRM')Object.assign(body,{kind:'CANCEL',cancelCrm:true});
   if(changeKind==='REMARK')body.remark=remark;
   if(changeKind==='ADDRESS')body.recipient=form.recipient;
   if(replacing)Object.assign(body,{manualCancellation,warehouseId:Number(selectedReplacementWarehouse),
@@ -162,11 +181,14 @@ export default function ShipmentDialog({order,db,api,record,config,onUpdate,onCl
   const {rows,impact}=shipmentPreview(body,record,shippingOrder,db,warehouses);
   if(!rows.length){setError('请先修改发货信息，再预览变更');return}
   setError('');
-  if(!await confirmation.preview({title:changeTitles[changeKind],order,signerName:record.signerName,
+  if(!await confirmation.preview({directCancellation:body.cancelCrm,title:changeTitles[changeKind],order,requesterName:body.cancelCrm?undefined:requesterName,signerName:record.signerName,submitterName:record.submitterName,
     reason:body.reason,impact,children:<ChangeRows rows={rows}/>}))return;
   setBusy(true);
   try{
-   const r=await api('jst/orders/'+encodeURIComponent(order.id)+'/external/approval/shipment',{...body,confirmed:true});
+   const path='jst/orders/'+encodeURIComponent(order.id);
+   const r=body.cancelCrm
+    ?await api(path+'/cancel-sale',{reason:body.reason,version:body.version,confirmed:true})
+    :await api(path+'/external/approval/shipment',{...body,confirmed:true});
    onUpdate(r);setChangeKind('');
   }catch(e){setError(e.message)}finally{setBusy(false)}
  }
@@ -192,22 +214,23 @@ export default function ShipmentDialog({order,db,api,record,config,onUpdate,onCl
  <p>{completedHistory?'历史流程已完成（用户确认），保留已有聚水潭发货和物流记录供查阅。':record?.creditFulfillment?'本单按账期挂账推送。聚水潭显示已付时，CRM 实收仍以实际到账为准。可在此核对仓库、物流及收件信息。':'批准且全额收款的销售订单可提交。提交后可在此变更收件信息、发货备注或取消发货。在 CRM 修改商品、数量或金额需通过关联变更单处理，原订单及收款记录保留。'}</p>
  {record&&<section className="jst-progress"><strong>{shipmentLabel(record)}</strong><p>{record.message}</p>{record.syncError&&<p role="alert">{record.syncError}（保留上次状态）</p>}<small>聚水潭订单号：{record.soId}<br/>内部单号：{record.oId||'待回传'}<br/>最后同步：{record.lastSyncedAt?new Date(record.lastSyncedAt).toLocaleString():'尚未同步'}</small></section>}
  {record?.change&&<section className="jst-progress" role="status"><strong>订单变更 · {{PENDING:'待核对',UNKNOWN:'结果待核对',CONFIRMED:'已生效',REJECTED:'已拒绝'}[record.change.status]||record.change.status}</strong><p>{record.change.message}</p><small>操作人：{record.change.operator} · 原因：{record.change.reason}</small></section>}
- {record&&!config?.changesEnabled&&<p>订单变更服务尚未启用，请联系管理员开通接口并启用同步服务。</p>}
+ {record&&!config?.changesEnabled&&!config?.cancellationEnabled&&<p>订单变更服务尚未启用，请联系管理员开通接口并启用同步服务。</p>}
+ {record?.status==='CANCELLED'&&record.creditFulfillment&&order.status==='已批准'&&<p role="status">聚水潭已取消，CRM 订单仍然有效。请原提交人核对后在订单列表的“操作”中确认是否作废。</p>}
  {approvedAction&&canWrite&&<div className="management-actions">
   <button type="button" className="primary" disabled={busy} onClick={executeApproved}>执行已批准的变更</button>
  </div>}
  {confirmation.dialog}
- {(canChange||canReplaceManually)&&<p>{isSigner?'仅':'请联系'}签单人{(record.signerName||order.owner)&&'（'+(record.signerName||order.owner)+'）'}本人核对并确认提交发货变更审批。</p>}
- {isSigner&&(canChange||canReplaceManually)&&!changeKind&&<div className="management-actions">
-  {!record?.creditFulfillment&&canChange&&config?.uploadsEnabled&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('CORE')}>变更商品与金额</button>}
-  {canReplaceManually&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('CORE_MANUAL')}>已在聚水潭取消，修改并重推</button>}
-  {canChange&&<>
-   <button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('ADDRESS')}>变更收件信息</button>
-   <button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('REMARK')}>变更发货备注</button>
-   <button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('CANCEL')}>取消发货订单</button>
-  </>}
+ {(canChange||canReplaceManually)&&<p>{canEdit?'':'请联系'}提交人{record.submitterName&&'（'+record.submitterName+'）'}或管理员{canEdit?'可':''}申请修改。</p>}
+ {(canChange||canCancelSale)&&<p>取消操作仅限原提交人。</p>}
+ {!changeKind&&(canStart('ADDRESS')||canStart('CORE_MANUAL')||canStart('CANCEL')||canStart('CANCEL_CRM'))&&<div className="management-actions">
+  {canStart('CANCEL_CRM')&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('CANCEL_CRM')}>取消销售订单并同步聚水潭</button>}
+  {canStart('CORE')&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('CORE')}>变更商品与金额</button>}
+  {canStart('CORE_MANUAL')&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('CORE_MANUAL')}>已在聚水潭取消，修改并重推</button>}
+  {canStart('ADDRESS')&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('ADDRESS')}>变更收件信息</button>}
+  {canStart('REMARK')&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('REMARK')}>变更发货备注</button>}
+  {canStart('CANCEL')&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('CANCEL')}>取消发货订单</button>}
  </div>}
- {changeKind&&<section className="jst-progress"><h3>{changeTitles[changeKind]}</h3><p>填写原因并预览后，确认提交至飞书。通过后由有发货操作权限的人员在这里执行，结果以聚水潭同步为准。</p>{!canApply&&<p role="alert">发货记录或申请权限已变化，请重新核对后再编辑。</p>}{changeKind==='CANCEL'&&<p>仅取消聚水潭发货订单，CRM原订单和收款保留；退款及重新下单需另行处理。</p>}<label className="field"><span>变更原因 *</span><input required maxLength={replacing?160:200} disabled={busy} value={reason} onChange={e=>setReason(e.target.value)}/></label>{replacing&&<>
+ {changeKind&&<section className="jst-progress"><h3>{changeTitles[changeKind]}</h3>{changeKind!=='CANCEL_CRM'&&<p>填写原因并预览后，确认提交至飞书。通过后由有发货操作权限的人员在这里执行，结果以聚水潭同步为准。</p>}{!canApply&&<p role="alert">发货记录或申请权限已变化，请重新核对后再编辑。</p>}{changeKind==='CANCEL_CRM'&&<p>提交人本人确认后直接取消，无需飞书审批。聚水潭取消成功且核对无出库、无收款后，CRM 订单同步作废。</p>}{changeKind==='CANCEL'&&<p>仅取消聚水潭发货订单，CRM原订单和收款保留；退款及重新下单需另行处理。</p>}<label className="field"><span>变更原因 *</span><input required maxLength={replacing?160:200} disabled={busy} value={reason} onChange={e=>setReason(e.target.value)}/></label>{replacing&&<>
   <p>{manualCancellation?'请先在聚水潭取消旧单。CRM 核对旧单状态和出库记录后，方可推送新单。':'保留原单及原收款，先取消旧发货单，再按差额补收或退款。'}</p>
   <p>当前单金额 ¥ {Number(shippingOrder.total).toFixed(2)}{Number(shippingOrder.freight)>0&&<> · 新单沿用运费 ¥ {Number(shippingOrder.freight).toFixed(2)}</>}</p>
   <label className="field">
@@ -249,5 +272,5 @@ export default function ShipmentDialog({order,db,api,record,config,onUpdate,onCl
  {record?.changes?.length>0&&<details><summary>订单变更记录（{record.changes.length}）</summary>{[...record.changes].reverse().map(c=><section className="jst-progress" key={c.id}><strong>{{ADDRESS:'收件信息',REMARK:'发货备注',CANCEL:'取消发货'}[c.kind]} · {c.status==='CONFIRMED'?'已生效':'已拒绝'}</strong><p>{c.reason} · {c.operator}</p><small>{new Date(c.createdAt).toLocaleString()}</small>{c.kind==='ADDRESS'&&<p>原收件信息：{c.before?.receiver_name} · {c.before?.receiver_mobile} · {c.before?.receiver_state}{c.before?.receiver_city}{c.before?.receiver_district}{c.before?.receiver_address}<br/>变更为：{c.target?.receiver_name} · {c.target?.receiver_mobile} · {c.target?.receiver_state}{c.target?.receiver_city}{c.target?.receiver_district}{c.target?.receiver_address}</p>}{c.kind==='REMARK'&&<p>原备注：{c.before?.remark}<br/>变更为：{c.target?.remark}</p>}</section>)}</details>}
  {record?.events?.length>0&&<details><summary>同步记录</summary>{[...record.events].reverse().map((event,i)=><p key={i}><small>{new Date(event.time).toLocaleString()} · {event.message}</small></p>)}</details>}
  {error&&<p role="alert" className="jst-error">{error}</p>}
- </div><div className="modal-footer"><button className="secondary" type="button" disabled={busy} onClick={onClose}>关闭</button>{record&&canWrite&&<button className="secondary" type="button" disabled={busy} onClick={sync}>{busy?'处理中…':'同步状态'}</button>}{changeKind&&<><button type="button" className="secondary" disabled={busy} onClick={()=>setChangeKind('')}>放弃变更</button><button type="submit" className="primary" disabled={busy||!canApply||!reason.trim()||(replacing&&(!selectedReplacementWarehouse||Boolean(replacementCatalog.problem)))}>{busy?'正在处理…':'预览变更审批'}</button></>}{canSubmit&&!changeKind&&<button className="primary" type="submit" disabled={busy}>{busy?'正在提交…':record?'重试原订单':'提交发货'}</button>}</div></form></DialogLayer>;
+ </div><div className="modal-footer"><button className="secondary" type="button" disabled={busy} onClick={onClose}>关闭</button>{record&&canWrite&&<button className="secondary" type="button" disabled={busy} onClick={sync}>{busy?'处理中…':'同步状态'}</button>}{changeKind&&<><button type="button" className="secondary" disabled={busy} onClick={()=>setChangeKind('')}>放弃变更</button><button type="submit" className="primary" disabled={busy||!canApply||!reason.trim()||(replacing&&(!selectedReplacementWarehouse||Boolean(replacementCatalog.problem)))}>{busy?'正在处理…':changeKind==='CANCEL_CRM'?'核对取消信息':'预览变更审批'}</button></>}{canSubmit&&!changeKind&&<button className="primary" type="submit" disabled={busy}>{busy?'正在提交…':record?'重试原订单':'提交发货'}</button>}</div></form></DialogLayer>;
 }

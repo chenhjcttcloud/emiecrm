@@ -19,19 +19,22 @@ export default function ReceiptLedger({api,Icon,DialogLayer,revision,onOpenOrder
  const exportPending=useRef(false),mounted=useRef(true),activeKey=useRef('');
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
  useEffect(()=>{const timer=setTimeout(()=>setSearch(query.trim()),240);return()=>clearTimeout(timer)},[query]);
+ const pendingQuery=query.trim()!==search;
  const key=JSON.stringify({filters,q:search,page,pageSize,reload,revision});
  const exportKey=JSON.stringify({key,query:query.trim()});
  activeKey.current=exportKey;
  useEffect(()=>{
+  if(pendingQuery)return;
+  const controller=new AbortController();
   let active=true;const id=++generation.current;setState({key,loading:true,data:null,error:''});
-  api('sales/receipts?'+new URLSearchParams({...filters,q:search,page,pageSize})).then(data=>{
+  api('sales/receipts?'+new URLSearchParams({...filters,q:search,page,pageSize}),undefined,{signal:controller.signal}).then(data=>{
    if(!active||generation.current!==id)return;
    if(!Array.isArray(data?.rows)||!data.summary||!Number.isSafeInteger(data.total)||!Number.isSafeInteger(data.page)||!Array.isArray(data.options?.owners)||!Array.isArray(data.options?.customers)||!Array.isArray(data.options?.methods))throw Error('收款流水格式无效，请重试');
    setOptions(data.options);setState({key,loading:false,data,error:''});
   }).catch(error=>{if(active&&generation.current===id)setState({key,loading:false,data:null,error:error.message||'收款流水加载失败'})});
-  return()=>{active=false};
- },[api,key]);
- const loading=state.key!==key||state.loading||query.trim()!==search;
+  return()=>{active=false;controller.abort()};
+ },[api,key,pendingQuery]);
+ const loading=state.key!==key||state.loading||pendingQuery;
  const data=loading?null:state.data,error=!loading&&state.key===key?state.error:'';
  function change(name,value){setPage(1);setFilters(previous=>({...previous,[name]:value}))}
  function reset(){setQuery('');setPage(1);setFilters({...emptyFilters})}

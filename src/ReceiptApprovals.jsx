@@ -7,7 +7,7 @@ import './OrderDetails.css';
 import './feishuApproval.css';
 import {approvalInstanceUrl,approvalTime} from './feishuApprovalModel';
 import {orderNumberForId} from './orderNumber';
-import {filterReceiptApprovals,receiptApprovalActive,receiptApprovalLabels,receiptApprovalCompleted,receiptApprovalCompletionKey,receiptApprovalList} from './receiptApprovalModel';
+import {allocationNumber,receiptApprovalStatus,filterReceiptApprovals,receiptApprovalActive,receiptApprovalLabels,receiptApprovalCompleted,receiptApprovalCompletionKey,receiptApprovalList} from './receiptApprovalModel';
 import {allocationPaymentRows,hasReceiptPaymentDetails,paymentLineLabel,receiptPaymentRows} from './receiptPaymentDisplay';
 import {createBusinessStateSync} from './businessStateSync';
 export {receiptApprovalActive,receiptApprovalLabels} from './receiptApprovalModel';
@@ -159,7 +159,7 @@ export function useReceiptApprovals(api, enabled, onStateChange, refreshData) {
 function Status({record}) {
   const waitingForBooking = record.status === 'APPROVED' && record.booked !== true;
   const tone = waitingForBooking ? 'warning' : record.status === 'APPROVED' ? 'cyan' : ['QUEUED', 'SUBMITTING', 'PENDING'].includes(record.status) ? 'green' : 'warning';
-  return <span className={'badge badge-' + tone}>{record.cancelPending ? '撤回待确认' : waitingForBooking ? '审批通过，入账待处理' : receiptApprovalLabels[record.status] || '状态待核对'}</span>;
+  return <span className={'badge badge-' + tone}>{receiptApprovalStatus(record)}</span>;
 }
 
 const nodeLabels = {APPROVED: '已通过', DONE: '已处理', PENDING: '待处理', UPCOMING: '后续节点', REJECTED: '已驳回', CANCELED: '已撤回', DELETED: '已删除', TRANSFERRED: '已转交', SKIPPED: '已跳过', ROLLBACK: '已退回'};
@@ -251,13 +251,21 @@ function ApprovalDetails({record, api, approvals, DialogLayer, Icon, onClose, or
 
 export default function ReceiptApprovalPanel({approvals, api, DialogLayer, Icon, orders=[]}) {
   const [viewingId, setViewingId] = useState(null);
-  const [customer, setCustomer] = useState('');
-  const [amount, setAmount] = useState('');
+  const [filters, setFilters] = useState({});
+  const numbers = React.useMemo(() => new Map(orders.map(order => [order.id, order.orderNumber])), [orders]);
+  const statuses = new Set(approvals.rows.map(receiptApprovalStatus));
+  if (filters.status) statuses.add(filters.status);
+  function field(key) {
+    return {value: filters[key] || '', onChange: event => {
+      const value = event.target.value;
+      setFilters(previous => ({...previous, [key]: value}));
+    }};
+  }
   const viewing = approvals.rows.find(row => row.id === viewingId);
-  if (!approvals.config?.enabled && !rows.length && !approvals.error && !approvals.loading) return null;
-  const rows = filterReceiptApprovals(approvals.rows, customer, amount);
+  if (!approvals.config?.enabled && !approvals.rows.length && !approvals.error && !approvals.loading) return null;
+  const rows = filterReceiptApprovals(approvals.rows, filters.customer || '', filters.amount || '', filters, numbers);
   const active = rows.filter(receiptApprovalActive).length;
-  const filtered = customer.trim() || amount.trim();
+  const filtered = Object.values(filters).some(Boolean);
   return <>
     <section className="panel receipt-approval-panel" aria-label="收款审批">
       <div className="receipt-approval-panel-heading"><div><h2>收款审批{active > 0 && <span>{active} 笔处理中</span>}</h2><p>审批通过后入账，审批中的金额不计入下方收款流水。</p></div><button type="button" className="secondary" onClick={approvals.retry} disabled={approvals.loading}>刷新</button></div>
@@ -265,21 +273,46 @@ export default function ReceiptApprovalPanel({approvals, api, DialogLayer, Icon,
         <div className="sales-toolbar-controls">
           <label className="sales-search-control">
             <Icon name="search" size={16}/>
-            <input aria-label="收款审批客户名称" placeholder="搜索客户名称" value={customer} onChange={e => setCustomer(e.target.value)}/>
+            <input aria-label="收款审批客户名称" placeholder="搜索客户名称" {...field('customer')}/>
           </label>
           <label className="sales-inline-control">
             <span>本次收款</span>
-            <input aria-label="收款审批金额" inputMode="decimal" placeholder="精确金额（元）" value={amount} onChange={e => setAmount(e.target.value)}/>
+            <input aria-label="收款审批金额" inputMode="decimal" placeholder="精确金额（元）" {...field('amount')}/>
           </label>
+          <label className="sales-search-control">
+            <Icon name="search" size={16}/>
+            <input aria-label="关联订单号" placeholder="搜索关联订单号" {...field('number')}/>
+          </label>
+          <label className="sales-inline-control">
+            <span>登记人</span><input placeholder="输入姓名" {...field('operator')}/>
+          </label>
+          <label className="sales-inline-control">
+            <span>审批状态</span>
+            <select {...field('status')}>
+              <option value="">全部状态</option>
+              {[...statuses].map(status => <option key={status}>{status}</option>)}
+            </select>
+          </label>
+          <div className="receipt-date-range" role="group" aria-label="收款日期">
+            <label className="sales-inline-control">
+              <span>收款日期</span>
+              <input type="date" aria-label="收款开始日期" max={filters.to || undefined} {...field('from')}/>
+            </label>
+            <span>至</span>
+            <label className="sales-inline-control">
+              <input type="date" aria-label="收款结束日期" min={filters.from || undefined} {...field('to')}/>
+            </label>
+          </div>
+          {filters.from && filters.to && filters.from > filters.to && <span role="alert">结束日期不能早于开始日期</span>}
           {filtered && <>
             <span role="status">匹配 {rows.length} 笔</span>
-            <button type="button" className="sales-quiet-button" onClick={() => {setCustomer(''); setAmount('')}}>重置</button>
+            <button type="button" className="sales-quiet-button" onClick={() => setFilters({})}>重置</button>
           </>}
         </div>
       </div>
       {approvals.error && <p className="system-error" role="alert">{approvals.error} <button type="button" className="link-btn" onClick={approvals.retry}>重新加载</button></p>}
       <div className="table-scroll"><table className="data-table"><thead><tr>{['客户名称', '本次收款', '关联订单', '收款日期', '审批状态', '登记人', '操作'].map(label => <th key={label}>{label}</th>)}</tr></thead><tbody>{rows.map(record => <tr key={record.id}>
-        <td><span className="badge badge-blue">{record.customer}</span></td><td>{money(record.amount)}{hasReceiptPaymentDetails(record)&&<small className="receipt-approval-payment-summary">{record.paymentDetails.length}笔收款</small>}</td><td><span className="receipt-approval-orders">{(record.allocations || []).map(row => row.orderNumber||orderNumberForId(row.orderId,orders)).join('、')}</span></td><td>{record.receiptDate || '—'}{hasReceiptPaymentDetails(record)&&<small className="receipt-approval-payment-summary">明细最晚日期</small>}</td><td><Status record={record}/></td><td>{record.operator || '—'}</td><td><button type="button" className="link-btn" aria-label={'查看收款审批 ' + record.id} onClick={() => setViewingId(record.id)}>查看详情</button></td>
+        <td><span className="badge badge-blue">{record.customer}</span></td><td>{money(record.amount)}{hasReceiptPaymentDetails(record)&&<small className="receipt-approval-payment-summary">{record.paymentDetails.length}笔收款</small>}</td><td><span className="receipt-approval-orders">{(record.allocations || []).map(row => allocationNumber(row, numbers)).join('、')}</span></td><td>{record.receiptDate || '—'}{hasReceiptPaymentDetails(record)&&<small className="receipt-approval-payment-summary">明细最晚日期</small>}</td><td><Status record={record}/></td><td>{record.operator || '—'}</td><td><button type="button" className="link-btn" aria-label={'查看收款审批 ' + record.id} onClick={() => setViewingId(record.id)}>查看详情</button></td>
       </tr>)}</tbody></table>{!rows.length && !approvals.error && <div className="empty" role="status">{approvals.loading ? '正在读取收款审批…' : filtered ? '没有符合条件的收款审批' : '暂无收款审批申请'}</div>}</div>
     </section>
     {viewing && <ApprovalDetails key={viewing.id} record={viewing} api={api} approvals={approvals} orders={orders} DialogLayer={DialogLayer} Icon={Icon} onClose={() => setViewingId(null)}/>}

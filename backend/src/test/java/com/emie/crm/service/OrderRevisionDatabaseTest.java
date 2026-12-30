@@ -63,6 +63,7 @@ class OrderRevisionDatabaseTest {
     jdbc.update("INSERT INTO roles(name,description,permissions) VALUES('销售','','[\"business.read\",\"business.write\"]')");
     jdbc.update("INSERT INTO users(name,salt,password,role) VALUES('sales','fixture','fixture','销售')");
     jdbc.update("INSERT INTO user_profiles(name,display_name,status) VALUES('sales','销售员','启用')");
+    jdbc.update("INSERT INTO order_number_reservations(actor_name,scope,request_id,number_day,sequence_no,order_number,order_id,consumed) VALUES('sales','ORDINARY','fixture','2026-12-11',14,?,?,TRUE)",ID,ID);
     var task = db.object().put("orderId", ID).put("soId", ID).put("oId", 573066).put("status", "ACCEPTED")
         .put("environment", "production").put("attempted", true).put("submissionId", "old-submission");
     task.set("orderSnapshot", order.deepCopy());
@@ -93,6 +94,165 @@ class OrderRevisionDatabaseTest {
   private void saveOrder(ObjectNode order) { var state = (ObjectNode) db.state(false); state.withArray("orders").set(0, order); db.state(state); }
   private JsonNode archive() { return db.parse(jdbc.queryForObject("SELECT payload FROM order_revisions", String.class)); }
   private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
+
+  private Actor approvedCancellation() {
+    jdbc.update("INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES('test-app','ou_sales','sales')");
+    jst = spy(new JushuitanService(db, mock(JushuitanClient.class), mapper, manager, "production"));
+    org.springframework.test.util.ReflectionTestUtils.setField(jst,"feishuAppId","test-app");
+    doNothing().when(jst).verifyCancelledCreditRevision(any());
+    revisions = new OrderRevisionService(db, business, jst, manager);
+    saveOrder(stateOrder().put("status", "已批准").put("owner","另一个签单人"));
+    update("feishu_order_approvals", document("feishu_order_approvals").put("status", "APPROVED"));
+    jdbc.update("UPDATE feishu_order_approvals SET status='APPROVED' WHERE order_id=?", ID);
+    update("jst_credit_pushes", document("jst_credit_pushes").put("approvalUuid", "old-approval"));
+    update("jst_shipments", document("jst_shipments").put("externalReadVerified", true).put("submissionId","old-submission"));
+    return writer;
+  }
+
+  private java.util.List<JsonNode> auditDetails(String type) {
+    return mapper.valueToTree(business.orderHistory(ID, writer)).path("entries").findValues("details")
+        .stream().filter(detail -> type.equals(detail.path("type").asText())).toList();
+  }
+
+  @Test void onlySubmitterCanCancelVerifiedDuplicateWithoutErasingApprovalOrShipment() {
+    var signer = approvedCancellation();
+    var input = request().put("reason", "重复开单");
+    var original = document("feishu_order_approvals");
+    var shipment = document("jst_shipments");
+    assertThrows(ApiException.class, () -> revisions.cancelApproved(ID, input, new Actor("other", "管理员", writer.permissions())));
+    assertThrows(ApiException.class, () -> revisions.cancelApproved(ID, request(), signer));
+    assertEquals("已取消", revisions.cancelApproved(ID, input, signer).path("status").asText());
+    assertEquals("已取消", stateOrder().path("status").asText());
+    assertFalse(DashboardService.reportableSale(stateOrder()));
+    assertFalse(CreditFulfillmentView.exception(stateOrder(), shipment, original));
+    assertEquals(original, document("feishu_order_approvals"));
+    assertEquals(shipment, document("jst_shipments"));
+    assertThrows(ApiException.class, () -> revisions.cancelApproved(ID, input, signer));
+    verify(jst).verifyCancelledCreditRevision(shipment);
+    var entries = auditDetails("ORDER_CANCELED");
+    assertEquals(1,entries.size());
+    var audit = entries.getFirst();
+    assertEquals("ORDER_CREATOR",audit.path("confirmedAs").asText());
+    assertEquals("sales",audit.path("requestedBy").asText());
+    assertEquals("销售",audit.path("requestRole").asText());
+    assertEquals("销售员",audit.path("submitterName").asText());
+    assertEquals("重复开单",audit.path("reason").asText());
+    assertEquals("已批准",audit.at("/changes/0/before").asText());
+    assertEquals("已取消",audit.at("/changes/0/after").asText());
+    assertFalse(audit.toString().contains("13800000000"));
+    assertFalse(audit.toString().contains("隔离测试地址"));
+  }
+
+  @ParameterizedTest @ValueSource(strings={"paid","shipped","outbounds","stale","pending","changed","bindingChanged","missingCreator"})
+  void unsafeApprovedCancellationLeavesOrderUntouched(String scenario) {
+    var signer = approvedCancellation();
+    var input = request().put("reason", "重复开单");
+    var shipment = document("jst_shipments");
+    switch (scenario) {
+      case "missingCreator" -> jdbc.update("DELETE FROM order_number_reservations");
+      case "bindingChanged" -> doAnswer(call -> {
+        jdbc.update("DELETE FROM feishu_identities WHERE user_name='sales'"); return null;
+      }).when(jst).verifyCancelledCreditRevision(any());
+      case "paid" -> saveOrder(stateOrder().put("paid", 1));
+      case "shipped" -> update("jst_shipments", shipment.put("status","SHIPPED"));
+      case "outbounds" -> {
+        shipment.withObject("lastExternalObservation").withArray("outbounds").addObject();
+        update("jst_shipments", shipment);
+      }
+      case "stale" -> input.put("revision",-1);
+      case "pending" -> update("feishu_order_approvals", document("feishu_order_approvals").put("status","PENDING"));
+      case "changed" -> doAnswer(call -> {
+        update("jst_shipments", shipment.put("status","SHIPPED")); return null;
+      }).when(jst).verifyCancelledCreditRevision(any());
+    }
+    assertThrows(ApiException.class, () -> revisions.cancelApproved(ID, input, signer));
+    assertEquals("已批准", stateOrder().path("status").asText());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"success","external","timeout","paid","archive","operator","rejected","delayed","wrongShop","unconfirmed","missingCreator","pendingApproval","duplicate"})
+  void linkedCancellationUsesOnlyTheApprovedOrderAndConfirmedErpResult(String scenario) throws Exception {
+    saveOrder(stateOrder().put("status","已批准").put("owner","另一个签单人"));
+    update("feishu_order_approvals",document("feishu_order_approvals").put("status","APPROVED"));
+    jdbc.update("UPDATE feishu_order_approvals SET status='APPROVED' WHERE order_id=?", ID);
+    update("jst_credit_pushes",document("jst_credit_pushes").put("approvalUuid","old-approval"));
+    jdbc.update("INSERT INTO feishu_identities(app_id,open_id,user_name) VALUES('test-app','ou_sales','sales')");
+    if (scenario.equals("missingCreator"))
+      jdbc.update("DELETE FROM order_number_reservations");
+    var gateway = mock(JushuitanClient.class);
+    when(gateway.configured()).thenReturn(true);
+    when(gateway.cancellationEnabled()).thenReturn(true);
+    var service = new JushuitanService(db, gateway, mapper, manager, "production");
+    org.springframework.test.util.ReflectionTestUtils.setField(service,"feishuAppId","test-app");
+    var fixture = new ShipmentChangeProposalTest();
+    fixture.setup();
+    var shipment = document("jst_shipments").put("status","ACCEPTED").put("nativeStatus","WaitConfirm");
+    var request = ((ObjectNode)fixture.shipment.path("request")).put("so_id",ID);
+    shipment.set("request",request);
+    var remote = request.deepCopy().put("status","WaitConfirm").put("o_id",573066);
+    shipment.put("externalReadVerified",true).put("submissionId","old-submission");
+    var action = db.object().put("reason","客户取消").put("version","old-edit").put("confirmed",!scenario.equals("unconfirmed"));
+    if (scenario.equals("pendingApproval")) shipment.putObject("externalApproval").put("status","PENDING");
+    update("jst_shipments",shipment);
+    when(gateway.query(eq("/open/orders/single/query"),any())).thenAnswer(call->{
+      var response = db.object().put("code",0);
+      response.putObject("data").putArray("orders").add(remote.deepCopy());
+      return response;
+    });
+    when(gateway.query(eq("/open/orders/out/simple/query"),any())).thenAnswer(call->{
+      var response = db.object().put("code",0);
+      var rows = response.putObject("data").putArray("datas");
+      if (scenario.equals("archive") && call.getArgument(1,JsonNode.class).path("archive").asBoolean()) rows.addObject().put("io_id",1);
+      return response;
+    });
+    when(gateway.mutate(anyString(),eq("/open/jushuitan/orderbyoid/cancel"),any())).thenAnswer(call->{
+      assertEquals(573066,call.getArgument(2,JsonNode.class).at("/o_ids/0").asLong());
+      if (scenario.equals("rejected")) return db.object().put("code",123);
+      if (!scenario.equals("delayed")) remote.put("status","Cancelled");
+      if (scenario.equals("wrongShop")) remote.put("shop_id",2);
+      if (scenario.equals("paid")) saveOrder(stateOrder().put("paid",1));
+      if (scenario.equals("timeout")) throw new IllegalStateException("timeout");
+      return db.object().put("code",0);
+    });
+    if (scenario.equals("external")) {
+      remote.put("status","Cancelled");
+      service.sync(ID);
+      verify(gateway,never()).mutate(anyString(),anyString(),any());
+    } else if (Set.of("operator","archive","missingCreator","unconfirmed","pendingApproval").contains(scenario)) {
+      var actor = scenario.equals("operator") ? new Actor("manager","管理员",writer.permissions()) : writer;
+      assertThrows(ApiException.class,()->service.cancelSale(ID,action,actor));
+      verify(gateway,never()).mutate(anyString(),anyString(),any());
+    } else {
+      service.cancelSale(ID,action,writer);
+      if (scenario.equals("duplicate")) assertThrows(ApiException.class,()->service.cancelSale(ID,action,writer));
+      if (scenario.equals("delayed")) {
+        assertEquals("已批准",stateOrder().path("status").asText());
+        remote.put("status","Cancelled");
+      }
+      service.sync(ID);
+      service.sync(ID);
+      verify(gateway,times(1)).mutate(anyString(),anyString(),any());
+    }
+    boolean cancelled = Set.of("success","delayed","duplicate").contains(scenario);
+    assertEquals(cancelled?"已取消":"已批准",stateOrder().path("status").asText(),document("jst_shipments").at("/change/message").asText());
+    assertEquals("APPROVED",document("feishu_order_approvals").path("status").asText());
+    var log = auditDetails("JST_SHIPMENT_CHANGE");
+    var voids = auditDetails("ORDER_CANCELED");
+    assertEquals(cancelled ? 1 : 0,voids.size());
+    if (cancelled) {
+      assertEquals(2,log.size());
+      assertEquals("EXECUTING",log.getFirst().path("stage").asText());
+      assertEquals("CONFIRMED",log.getLast().path("stage").asText());
+      assertEquals("CANCELLED",log.getLast().path("crmResult").asText());
+      assertEquals("sales",log.getLast().path("operator").asText());
+      assertEquals("客户取消",log.getLast().path("reason").asText());
+      assertEquals(log.getLast().path("operationId"),voids.getFirst().path("shipmentChangeId"));
+      assertFalse(log.toString().contains("receiver_mobile"));
+    } else if (Set.of("timeout","paid","wrongShop").contains(scenario)) {
+      assertEquals("REVIEW",log.getLast().path("crmResult").asText());
+      if (scenario.equals("timeout")) assertEquals("UNKNOWN",log.get(1).path("stage").asText());
+    } else if (scenario.equals("rejected")) assertEquals("REJECTED",log.getLast().path("stage").asText());
+    else assertTrue(log.isEmpty());
+  }
 
   private void unsent() {
     jdbc.update("DELETE FROM jst_shipments WHERE order_id=?", ID);

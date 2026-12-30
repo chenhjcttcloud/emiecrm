@@ -58,6 +58,7 @@ public class FeishuSalesApprovalService {
   private final OverseasTaxTransferService taxTransfers;
   @Value("${CRM_JST_ENV:sandbox}")
   private String jstEnvironment = "sandbox";
+  @Value("${CRM_JST_PREAPPROVAL:false}") private boolean preapproval;
   @Value("${CRM_FEISHU_NATIVE_SYNC_SINCE:}")
   private String nativeSyncSince = "";
   @Value("${CRM_JST_READ_ONLY:false}")
@@ -522,7 +523,7 @@ public class FeishuSalesApprovalService {
     }
     if (!BusinessService.isTaxDeclaration(order)) {
       JushuitanCreditPushPolicy.markSubmission(record, order, products, jstEnvironment);
-      JushuitanCreditPushService.registerSubmission(db, record, order, products, jstEnvironment);
+      JushuitanCreditPushService.registerSubmission(db, record, order, products, jstEnvironment, preapproval);
     }
     db.audit(actor.name(), "发起飞书" + order.path("type").asText() + "审批：" + OrderNumbers.display(order));
     return record;

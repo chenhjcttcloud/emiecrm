@@ -184,7 +184,7 @@ export default function OrderDetails({order, orderOnly=false, submitterName, cus
         </div>
         <LegacyOrderSource order={order} approval={record} execution={execution}/>
         {!orderOnly&&!readOnlyTax&&isLegacyOrder(order)&&!completedHistory&&<LegacyOrderReview order={order} api={api} customers={customers} products={products} revision={revision} canReview={canReviewHistory} onState={onHistoryReviewed}/>}
-        {canceled && <p className="order-detail-source">{creditPush?.oId ? 'CRM订单已取消，聚水潭原单及真实应收须单独核对。' : '订单已取消，不再计入待回款金额。'}</p>}
+        {canceled && <p className="order-detail-source">{creditPush?.oId && shipment?.status !== 'CANCELLED' ? 'CRM订单已取消，聚水潭原单及真实应收须单独核对。' : '订单已取消，不再计入待回款金额。'}</p>}
         <dl className="order-detail-fields">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{display(value)}</dd></div>)}</dl>
         <dl className="order-detail-amounts">{[[prepayment ? '预收款金额' : '订单总额', execution.total],
           ...(taxOrder ? [] : [['已收款', execution.paid], ...balance])].map(([label, value]) =>

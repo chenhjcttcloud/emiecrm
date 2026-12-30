@@ -5,7 +5,7 @@ import {approvalDetails,isCreditSalesOrder} from './feishuApprovalModel';
 import {isCompletedLegacyOrder} from './legacyHistoryModel';
 import './orderWarehousePicker.css';
 
-const activePushes=new Set(['QUEUED','SUBMITTING','UNKNOWN','ACCEPTED','PARTIAL','SHIPPED','EXCEPTION','CANCELLED','PAUSED']);
+const activePushes=new Set(['PRE_APPROVAL','WAITING_APPROVAL','QUEUED','SUBMITTING','UNKNOWN','ACCEPTED','PARTIAL','SHIPPED','EXCEPTION','CANCELLED','PAUSED']);
 
 export default function CreditOrderPush({order,approval,shipment,api,canWrite=false,onPush}){
  const[open,setOpen]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[saved,setSaved]=useState(false);

@@ -137,6 +137,147 @@ public class OrderRevisionService {
     result.set("revision", publicRevision(db, revision)); return result;
   }
 
+  public ObjectNode cancelApproved(String id, JsonNode input, Actor actor) {
+    String reason = input.path("reason").asText("").strip();
+    require(input.path("reason").isTextual() && !reason.isEmpty() && reason.length() <= 200, "请填写取消原因，最多200字");
+    require(input.path("revision").isIntegralNumber() && input.path("revision").canConvertToLong(), "请刷新订单后重试");
+    var snapshot = cancellationCandidate(id, input, actor, false);
+    jst.verifyCancelledCreditRevision(snapshot.shipment());
+    return tx.execute(transaction -> {
+      var current = cancellationCandidate(id, input, actor, true);
+      require(snapshot.order().equals(current.order()) && snapshot.approval().equals(current.approval())
+          && snapshot.task().equals(current.task()) && snapshot.shipment().equals(current.shipment()),
+          "订单、审批或聚水潭记录已变化，请刷新后重新核对");
+      commitCancellation(db, current, actor.name(), actor.role(), reason);
+      return db.object().put("orderId", id).put("status", "已取消");
+    });
+  }
+
+  private static void commitCancellation(CrmRepository db, Eligibility current, String operator, String role, String reason) {
+    String id = current.order().path("id").asText();
+    var state = (ObjectNode) current.state();
+    var order = current.order();
+    var audit = db.object().put("type", "ORDER_CANCELED").put("source", "CRM").put("orderId", id)
+        .put("reason", reason).put("instanceCode", current.approval().path("instanceCode").asText())
+        .put("soId", current.shipment().path("soId").asText()).put("oId", current.shipment().path("oId").asLong());
+    if ("ORDER_CREATOR".equals(current.shipment().at("/change/confirmedBy").asText()))
+      audit.put("shipmentChangeId", current.shipment().at("/change/id").asText());
+    if (appliedCancellation(current.shipment())) {
+      audit.put("shipmentApprovalId", current.shipment().at("/externalApproval/id").asText())
+          .put("shipmentChangeId", current.shipment().at("/change/id").asText());
+    }
+    audit.setAll(OrderChangeAudit.identity(db,order,role));
+    audit.put("requestedBy",operator).put("confirmedAs","ORDER_CREATOR").put("stage","CONFIRMED")
+        .put("signerName",FeishuChangeVerification.signerName(order)).put("actionLabel","取消销售订单");
+    var before = OrderChangeAudit.scope(order).put("status",order.path("status").asText());
+    audit.set("before",before);
+    order.put("status", "已取消").put("approvedCancellationAt", CrmRepository.now()).put("updated", java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Shanghai"))
+        .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+    audit.set("after",before.deepCopy().put("status",order.path("status").asText()));
+    audit.putArray("changes").addObject().put("field","status")
+        .put("before",before.path("status").asText()).put("after",order.path("status").asText());
+    state.put("revision", state.path("revision").asLong() + 1);
+    db.state(state);
+    db.audit(operator, "取消已批准订单：" + OrderNumbers.display(order), audit);
+    db.publish(new SalesTargetUpdates.Changed());
+  }
+
+  // Only a cancellation confirmed by the original submitter can close both orders.
+  // A cancellation discovered by polling without this journal requires separate confirmation by the submitter.
+  static void finishLinkedCancellation(CrmRepository db, ObjectNode shipment) {
+    var change = shipment.path("change");
+    if (!change.path("cancelCrm").asBoolean() || change.hasNonNull("crmResult")
+        || !"CONFIRMED".equals(change.path("status").asText())
+        || !"CANCELLED".equals(shipment.path("status").asText())
+        || !shipment.path("externalReadVerified").asBoolean() || shipment.hasNonNull("syncError")) return;
+    var journal = (ObjectNode) change;
+    String id = shipment.path("orderId").asText();
+    Eligibility candidate;
+    try {
+      require(change.path("acknowledged").asBoolean() && "CANCEL".equals(change.path("kind").asText())
+          && "ORDER_CREATOR".equals(change.path("confirmedBy").asText()) && !change.path("operator").asText().isBlank(),
+          "取消请求结果不明确，请提交人核对后确认作废");
+      var state = db.state(true);
+      var order = order(state, id);
+      require(OrderEditorService.token(order).equals(change.path("orderVersion").asText()), "原订单已变化，请提交人核对");
+      var actual = shipment.at("/lastExternalObservation/orders/0");
+      require(shipment.at("/lastExternalObservation/orders").size() == 1
+          && actual.path("so_id").equals(shipment.path("soId"))
+          && actual.path("o_id").asLong() == shipment.path("oId").asLong()
+          && actual.path("shop_id").asLong() == shipment.at("/request/shop_id").asLong()
+          && "Cancelled".equals(actual.path("status").asText()), "聚水潭取消结果不唯一或身份不一致");
+      candidate = validateCancellation(db, state, order, shipment, true, true);
+      require(change.path("approvalVersion").asText().equals(approvalVersion(candidate.approval())), "原飞书审批已变化");
+    } catch (ApiException blocked) {
+      journal.put("crmResult", "REVIEW").put("message", "聚水潭已取消，CRM 尚未作废。"+blocked.getMessage());
+      return;
+    }
+    commitCancellation(db, candidate, change.path("operator").asText(), change.path("operatorRole").asText(), change.path("reason").asText());
+    journal.put("crmResult", "CANCELLED").put("message", "聚水潭和 CRM 订单均已取消");
+  }
+
+  private static boolean appliedCancellation(JsonNode shipment) {
+    var approval = shipment.path("externalApproval");
+    return "SHIPMENT_ACTION".equals(approval.path("approvalMode").asText())
+        && "APPROVED".equals(approval.path("status").asText()) && "APPLIED".equals(approval.path("applicationStatus").asText())
+        && "CANCEL".equals(approval.at("/action/kind").asText()) && "CANCEL".equals(shipment.at("/change/kind").asText())
+        && !approval.path("id").asText().isBlank() && approval.path("id").equals(shipment.at("/change/approval/id"));
+  }
+
+  private static String approvalVersion(JsonNode approval) {
+    return OrderEditorService.token(approval.<ObjectNode>deepCopy().retain("uuid", "instanceCode", "orderId"));
+  }
+
+  static void authorizeSubmitterCancellation(CrmRepository db, JsonNode state, ObjectNode shipment, Actor actor, ObjectNode change) {
+    requireWriter(db, actor);
+    var order = order(state, shipment.path("orderId").asText());
+    TaxOrderAccess.requireVisible(order, actor);
+    var candidate = validateCancellation(db, state, order, shipment, true, false);
+    change.put("cancelCrm", true).put("confirmedBy", "ORDER_CREATOR").put("operatorRole",actor.role())
+        .put("orderVersion", OrderEditorService.token(order)).put("approvalVersion", approvalVersion(candidate.approval()));
+  }
+
+  private Eligibility cancellationCandidate(String id, JsonNode input, Actor actor, boolean lock) {
+    var state = db.state(lock);
+    requireWriter(db, actor);
+    var order = order(state, id);
+    TaxOrderAccess.requireVisible(order, actor);
+    jst.requireSubmitter(id, actor);
+    requireVersion(input, state);
+    return validateCancellation(db, state, order, document("jst_shipments", id, lock), lock, true);
+  }
+
+  private static Eligibility validateCancellation(CrmRepository db, JsonNode state, ObjectNode order,
+      ObjectNode shipment, boolean lock, boolean cancelled) {
+    String id = order.path("id").asText();
+    require("已批准".equals(order.path("status").asText()), "仅可取消已批准的订单");
+    requireUnpaidCreditOrder(db, order);
+    var approval = document(db, "feishu_order_approvals", id, lock);
+    var task = document(db, "jst_credit_pushes", id, lock);
+    require(approval != null && "APPROVED".equals(approval.path("status").asText())
+        && id.equals(approval.path("orderId").asText()) && !approval.path("instanceCode").asText().isBlank()
+        && !approval.hasNonNull("nativeModificationPending") && !approval.hasNonNull("cancelRequestedBy")
+        && task != null && !approval.path("uuid").asText().isBlank()
+        && approval.path("uuid").equals(task.path("approvalUuid")), "原审批或推单关联不一致，请先核对");
+    require(shipment != null && shipment.path("creditFulfillment").asBoolean(), "请核对账期发货记录");
+    if (cancelled) cancelledExecution(id, state, order, approval, task, shipment);
+    else {
+      require(Set.of("ACCEPTED","EXCEPTION").contains(shipment.path("status").asText())
+          && shipment.path("shipments").isEmpty() && shipment.at("/lastExternalObservation/outbounds").isEmpty(),
+          "发货状态已变化，请核对出库记录");
+      requireExecutionIdentity(id, task, shipment);
+    }
+    require(task.path("submissionId").equals(shipment.path("submissionId"))
+        && !task.path("submissionId").asText().isBlank(), "推单记录与发货记录不一致，请先核对");
+    require(order.hasNonNull("paid") && shipment.path("externalReadVerified").asBoolean()
+        && shipment.path("shipments").isArray() && shipment.at("/lastExternalObservation/outbounds").isArray(),
+        "请先同步聚水潭取消和出库状态");
+    for (var event : shipment.path("externalTimeline"))
+      require(event.at("/observation/outbounds").isEmpty(), "历史记录中存在出库，不能取消");
+    if (lock) FeishuOrderNotesApprovalService.requireNoPending(db, id);
+    return new Eligibility(state, order, approval, task, shipment, "CANCEL");
+  }
+
   private Eligibility eligible(String id, JsonNode state, boolean lock) {
     require(!id.isBlank() && id.length() <= 191, "订单编号无效");
     var order = order(state, id); requireRevisionOrder(db, order);
@@ -164,20 +305,29 @@ public class OrderRevisionService {
           "原推单可能已发送或正在执行，请先同步核对，不能直接修改");
       return new Eligibility(state, order, approval, task, shipment, "UNSENT");
     }
-    require(ACCEPTED.contains(task.path("status").asText())
-        && !task.path("busy").asBoolean() && task.path("leaseUntil").asLong() <= System.currentTimeMillis(),
-        "原聚水潭推送尚未完成核对，不能重新编辑");
+    return cancelledExecution(id, state, order, approval, task, shipment);
+  }
+
+  private static Eligibility cancelledExecution(String id, JsonNode state, ObjectNode order, ObjectNode approval,
+      ObjectNode task, ObjectNode shipment) {
     require(shipment != null && shipment.path("creditFulfillment").asBoolean()
         && "CANCELLED".equals(shipment.path("status").asText())
         && "Cancelled".equals(shipment.path("nativeStatus").asText())
         && !shipment.path("busy").asBoolean() && !shipment.hasNonNull("syncError")
         && shipment.path("shipments").isEmpty() && shipment.path("lastExternalObservation").path("outbounds").isEmpty(),
-        "请先在聚水潭取消原订单并同步确认，已有出库的订单不能重新编辑");
+        "请先在聚水潭取消原订单并同步确认，已有出库的订单不能执行此操作");
     require((!shipment.path("externalDifference").isObject() || cancelledContentDifference(shipment))
-        && !shipment.path("externalApproval").isObject()
+        && (!shipment.path("externalApproval").isObject() || ("已批准".equals(order.path("status").asText()) && appliedCancellation(shipment)))
         && (!shipment.path("change").isObject() || Set.of("CONFIRMED", "REJECTED").contains(shipment.path("change").path("status").asText()))
         && (!shipment.path("amendment").isObject() || Set.of("COMPLETE", "ABANDONED").contains(shipment.path("amendment").path("status").asText())),
         "原订单存在待处理变更，请先完成核对");
+    requireExecutionIdentity(id, task, shipment);
+    return new Eligibility(state, order, approval, task, shipment, "CANCELLED_ERP");
+  }
+
+  private static void requireExecutionIdentity(String id, ObjectNode task, ObjectNode shipment) {
+    require(ACCEPTED.contains(task.path("status").asText()) && !task.path("busy").asBoolean()
+        && task.path("leaseUntil").asLong() <= System.currentTimeMillis(), "原推单任务尚未完成");
     require(id.equals(task.path("orderId").asText()) && id.equals(shipment.path("orderId").asText())
         && task.path("soId").equals(shipment.path("soId")) && !task.path("soId").asText().isBlank()
         && task.path("environment").equals(shipment.path("environment"))
@@ -186,7 +336,6 @@ public class OrderRevisionService {
         && shipment.path("oId").isIntegralNumber() && shipment.path("oId").canConvertToLong()
         && task.path("oId").asLong() == shipment.path("oId").asLong(),
         "原订单的聚水潭身份不一致，请人工核对");
-    return new Eligibility(state, order, approval, task, shipment, "CANCELLED_ERP");
   }
 
   // A cancelled order's contents may be missing or changed in the ERP response.
@@ -205,7 +354,7 @@ public class OrderRevisionService {
   }
 
   private static boolean neverUploadedTask(JsonNode task) {
-    return Set.of("QUEUED", "BLOCKED", "FAILED", "PAUSED").contains(task.path("status").asText())
+    return Set.of("WAITING_APPROVAL", "QUEUED", "BLOCKED", "FAILED", "PAUSED").contains(task.path("status").asText())
         && task.path("attempted").isBoolean() && !task.path("attempted").booleanValue()
         && !task.hasNonNull("oId") && !task.path("busy").asBoolean() && task.path("attemptId").asText().isBlank()
         && task.path("leaseUntil").asLong() <= System.currentTimeMillis();
@@ -221,6 +370,10 @@ public class OrderRevisionService {
   }
 
   private ObjectNode document(String table, String id, boolean lock) {
+    return document(db, table, id, lock);
+  }
+
+  private static ObjectNode document(CrmRepository db, String table, String id, boolean lock) {
     var rows = db.rows("SELECT payload FROM " + table + " WHERE order_id=?" + (lock ? " FOR UPDATE" : ""), id);
     return rows.isEmpty() ? null : (ObjectNode) db.parse(rows.getFirst().get("payload").toString());
   }
@@ -244,19 +397,23 @@ public class OrderRevisionService {
   }
 
   private static void requireRevisionOrder(CrmRepository db, JsonNode order) {
+    requireUnpaidCreditOrder(db, order);
+    require(Set.of("草稿", "审批中").contains(order.path("status").asText()), "修订中的订单只能保存草稿或重新提交飞书审批");
+  }
+
+  private static void requireUnpaidCreditOrder(CrmRepository db, JsonNode order) {
     require("销售订单".equals(order.path("type").asText()) && !BusinessService.isTaxDeclaration(order)
         && !order.hasNonNull("deletedAt") && !LegacyHistoryPolicy.imported(order)
         && !JushuitanDocumentService.isSettlement(order) && JushuitanCreditPushPolicy.optedIn(order),
         "仅普通国内账期销售订单可修订，不能修改订单类型或移除账期推送");
-    require(Set.of("草稿", "审批中").contains(order.path("status").asText()), "修订中的订单只能保存草稿或重新提交飞书审批");
-    try { require(new BigDecimal(order.path("paid").asText("0")).signum() == 0, "已有实际收款的订单不能重新编辑，请先核对资金"); }
+    try { require(new BigDecimal(order.path("paid").asText("0")).signum() == 0, "已有实际收款的订单不能执行此操作，请先核对资金"); }
     catch (NumberFormatException invalid) { throw new ApiException("订单实收金额无效"); }
     String id = order.path("id").asText();
     require(db.rows("SELECT id FROM receipts WHERE JSON_UNQUOTE(JSON_EXTRACT(payload,'$.order'))=? OR JSON_UNQUOTE(JSON_EXTRACT(payload,'$.orderId'))=? LIMIT 1", id, id).isEmpty(),
-        "已有收款或财务流水的订单不能重新编辑");
-    require(!BusinessService.hasActiveReceiptApproval(db, id), "有待处理收款审批的订单不能重新编辑");
+        "已有收款或财务流水的订单不能执行此操作");
+    require(!BusinessService.hasActiveReceiptApproval(db, id), "有待处理收款审批的订单不能执行此操作");
     require(db.rows("SELECT order_id FROM jst_document_sales WHERE order_id=? UNION ALL SELECT order_id FROM jst_document_purchases WHERE order_id=? LIMIT 1", id, id).isEmpty(),
-        "已关联聚水潭销售或采购单据的订单不能重新编辑");
+        "已关联聚水潭销售或采购单据的订单不能执行此操作");
   }
 
   private static List<ObjectNode> records(CrmRepository db, String id, boolean lock) {

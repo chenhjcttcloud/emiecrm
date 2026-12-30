@@ -51,7 +51,7 @@ class DashboardServiceTest {
     db = mock(CrmRepository.class);
     jdbc = mock(JdbcTemplate.class);
     when(db.jdbc()).thenReturn(jdbc);
-    when(db.state(false)).thenAnswer(call -> state.deepCopy());
+    when(db.reportState()).thenAnswer(call -> state.deepCopy());
     when(db.object()).thenAnswer(call -> mapper.createObjectNode());
     when(db.array()).thenAnswer(call -> mapper.createArrayNode());
     when(db.tree(any())).thenAnswer(call -> mapper.valueToTree(call.getArgument(0)));

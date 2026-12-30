@@ -114,49 +114,51 @@ record FeishuChangeVerification(CrmRepository db, FeishuApprovalClient client, O
         || ((value.isArray() || value.isObject()) && value.isEmpty());
   }
 
-  // The signer is stored as a display name or login on the approved order.
-  // A second enabled profile with the same alias makes it unsafe to submit,
-  // even if only one of the two has bound their Feishu account so far.
-  record Signer(String user, String openId) {
+  // Authorization follows the first-save account, independent of owner names and aliases.
+  record Binding(String user, String openId) {
     boolean matches(String name) { return !openId.isBlank() && user.equals(name); }
   }
 
-  // Order owners use display names. A creator is already identified by an exact account.
-  record Identities(Map<String, Signer> byAlias, Map<String, Signer> byAccount) {}
+  record Identities(Map<String, Binding> byAccount) {}
 
   static Identities identities(CrmRepository db, String appId) {
     var rows = db.rows("""
-        SELECT p.name AS user_name,p.display_name,i.open_id FROM user_profiles p
+        SELECT p.name AS user_name,i.open_id FROM user_profiles p
         LEFT JOIN feishu_identities i ON i.app_id=? AND i.user_name=p.name
         WHERE p.status='启用'
         """, appId);
-    var byAlias = new HashMap<String, Signer>();
-    var byAccount = new HashMap<String, Signer>();
-    var ambiguous = new Signer("", "");
+    var byAccount = new HashMap<String, Binding>();
+    var ambiguous = new Binding("", "");
     for (var row : rows) {
       if (!(row.get("user_name") instanceof String user) || user.isBlank()) continue;
-      var signer = new Signer(user, java.util.Objects.toString(row.get("open_id"), ""));
-      byAccount.merge(user, signer, (a, b) -> ambiguous);
-      byAlias.merge(user, signer, (a, b) -> ambiguous);
-      if (row.get("display_name") instanceof String label && !label.isBlank() && !label.strip().equals(user))
-        byAlias.merge(label.strip(), signer, (a, b) -> ambiguous);
+      var binding = new Binding(user, java.util.Objects.toString(row.get("open_id"), ""));
+      byAccount.merge(user, binding, (a, b) -> ambiguous);
     }
-    return new Identities(byAlias, byAccount);
+    return new Identities(byAccount);
   }
 
   static String signerName(JsonNode order) { return order.path("owner").asText("").strip(); }
 
-  String requireSigner(JsonNode order, Actor actor) {
+  static boolean administrator(Actor actor) { return "管理员".equals(actor.role()); }
+
+  record Confirmation(String openId, String confirmedAs) {}
+
+  // Only CRM edits can use administrator authority. A creator confirmation stays creator-only on replay.
+  Confirmation requireConfirmation(JsonNode order, Actor actor, boolean edit) {
     require(client.identityReady(), "飞书审批应用尚未配置完成");
-    var signer = identities(db, client.appId()).byAlias().get(signerName(order));
-    if (signer == null || !signer.matches(actor.name()))
-      throw new ApiException(403, "仅订单签单人本人可确认并发起变更审批，请核对签单人及其飞书账号绑定");
-    return signer.openId();
+    String id = order.path("id").asText();
+    if (!edit) return new Confirmation(OrderSubmitter.requireOpenId(db, client.appId(), id, actor.name()), "ORDER_CREATOR");
+    var creator = OrderSubmitter.load(db, java.util.List.of(id)).get(id);
+    boolean own = creator != null && creator.account().equals(actor.name());
+    if (!own && !administrator(actor)) throw new ApiException(403, "仅原提交人或管理员可发起修改，请联系管理员核对建单记录");
+    return new Confirmation(OrderSubmitter.requireBinding(db, client.appId(), actor.name()), own ? "ORDER_CREATOR" : "ADMIN");
   }
 
-  boolean matchesSigner(JsonNode order, String userName, String openId) {
-    var signer = identities(db, client.appId()).byAlias().get(signerName(order));
-    return signer != null && signer.matches(userName) && signer.openId().equals(openId);
+  void verifyConfirmation(JsonNode order, Actor actor, JsonNode frozen, boolean edit) {
+    String authority = frozen.path("confirmedAs").asText("ORDER_CREATOR");
+    var current = requireConfirmation(order, actor, edit && "ADMIN".equals(authority));
+    require(authority.equals(current.confirmedAs()) && current.openId().equals(frozen.path("openId").asText()),
+        "变更发起人的权限或飞书账号已变化，请重新核对");
   }
 
   Actor requester(String name, AuthService auth, OrderScopeService scopes) {

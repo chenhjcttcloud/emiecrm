@@ -39,8 +39,15 @@ const review = {label: '变更待核对', tone: 'order-review'};
 
 // The original approval remains valid while a separate change is in progress.
 export function orderListApprovalStatus(order, record, shipment) {
-  if (!isCreditSalesOrder(order) || isCompletedLegacyOrder(order) || order.status === '已取消' || record?.cancelPending) return null;
+  if (isCompletedLegacyOrder(order) || order?.status === '已取消' || record?.cancelPending) return null;
+  if (isSettlementApprovalOrder(order)) {
+    return record?.status === 'APPROVED' && !pendingNativeModification(record) ? approved : null;
+  }
+  if (!isCreditSalesOrder(order)) return null;
   if (record ? record.status !== 'APPROVED' : order.status !== '已批准' || isLegacyOrder(order)) return null;
+  if (shipment?.creditFulfillment && shipment.status === 'CANCELLED' && shipment.nativeStatus === 'Cancelled' &&
+      order.status === '已批准' && moneyCents(order.paid) === 0 && !isLegacyOrder(order))
+    return {label:'待确认作废', tone:'order-review', title:'聚水潭已取消，CRM 仍计入业绩和待回款，待提交人确认是否作废'};
   if (pendingNativeModification(record)) return changing;
 
   const application = approvedNativeModification(record)?.applicationStatus;
@@ -119,6 +126,19 @@ export function approvalStatus(order, record, config, error = '') {
   return settings.enabled ? '待发起飞书审批' : order.status;
 }
 
+// Earlier shipment responses only grant the creator permission. An explicit denial always wins.
+export function canEditShipmentOrder(shipment) {
+  return shipment?.canEditOrder === undefined ? shipment?.canSubmitForOrder === true : shipment.canEditOrder === true;
+}
+
+export function canCancelApprovedOrder(order, record, shipment, user) {
+  return shipment?.canSubmitForOrder === true && user?.permissions?.includes('business.read') && user.permissions.includes('business.write') &&
+    isCreditSalesOrder(order) && !isLegacyOrder(order) && !order.deletedAt && order.status === '已批准' &&
+    order.approvalDraft?.creditFulfillment === true && moneyCents(order.paid) === 0 &&
+    record?.status === 'APPROVED' && shipment?.creditFulfillment === true &&
+    shipment.status === 'CANCELLED' && shipment.nativeStatus === 'Cancelled';
+}
+
 export function canCancelOrder(order, record, shipment) {
   if (isCompletedLegacyOrder(order) || !isApprovalOrder(order) || isSettlementApprovalOrder(order) || order.deletedAt || shipment || record?.creditPush || !['草稿', '审批中'].includes(order.status) || moneyCents(order.paid ?? 0) !== 0) return false;
   return record ? record.canCancel === true : true;
@@ -140,7 +160,7 @@ export function orderExecutionView(order, shipment) {
   const totalCents = moneyCents(total), paidCents = moneyCents(paid);
   return {total, paid, effective: Boolean(effective), executionItems: Array.isArray(effective?.items),
     items: Array.isArray(effective?.items) ? effective.items : Array.isArray(order.items) ? order.items : [],
-    unpaid: isTaxDeclarationOrder(order) || isRejectedLegacyOrder(order) || order.status === '已取消' && !creditExecuted ? 0 : totalCents === null || paidCents === null ? null : Math.max(0, totalCents - paidCents) / 100};
+    unpaid: isTaxDeclarationOrder(order) || isRejectedLegacyOrder(order) || order.status === '已取消' && (!creditExecuted || shipment?.status === 'CANCELLED') ? 0 : totalCents === null || paidCents === null ? null : Math.max(0, totalCents - paidCents) / 100};
 }
 
 export function approvalInstanceUrl(instanceCode) {
@@ -255,7 +275,7 @@ export function creditPushView(order, approval, shipment) {
     || ['ACCEPTED', 'PARTIAL', 'SHIPPED', 'EXCEPTION'].includes(push?.status)
     || Boolean(shipment?.oId || push?.oId);
   if ((order.deletedAt || order.status === '已取消') && !accepted && !shipment) return null;
-  const statuses = {QUEUED: ['待自动推送', 'info'], BLOCKED: ['自动推送需补充资料', 'warning'],
+  const statuses = {PRE_APPROVAL: ['审批预推核对中', 'info'], WAITING_APPROVAL: ['等待飞书审批通过', 'info'], QUEUED: ['待自动推送', 'info'], BLOCKED: ['自动推送需补充资料', 'warning'],
     SUBMITTING: ['正在推送聚水潭', 'info'], UNKNOWN: ['聚水潭推送结果待核对', 'warning'],
     FAILED: ['聚水潭推送失败', 'error'], ACCEPTED: ['聚水潭已接单', 'info'],
     PARTIAL: ['聚水潭部分发货', 'success'], SHIPPED: ['聚水潭已发货', 'success']};
@@ -264,12 +284,12 @@ export function creditPushView(order, approval, shipment) {
   statuses.PAUSED = ['推单已暂停，待修改', 'warning'];
   const status = ['ACCEPTED', 'PARTIAL', 'SHIPPED', 'EXCEPTION', 'CANCELLED'].includes(actual) ? actual : push?.status || actual;
   const draftOnly = !push && !shipment && order.status === '草稿';
-  const [label, tone] = statuses[status] || [draftOnly ? '草稿未推送' : '正式提交后推送', 'info'];
+  const [label, tone] = statuses[status] || [draftOnly ? '草稿未推送' : '飞书审批通过后推送', 'info'];
   const nativeMessage = {WaitPay: '聚水潭返回待付款状态，请核对账期挂账资料；CRM实收按实际入账记录。',
     WaitConfirm: '尚未进入待财务审核，需在聚水潭完成销售审核；账期挂账已付不代表审核通过。',
     WaitFConfirm: '聚水潭原单已客审，等待财务审核放行；后续发货进度以聚水潭回传为准。',
     Sent: '聚水潭已返回发货状态，仅表示已发货；不据此推定销售审核或财务审核履历。'}[nativeStatus];
-  const issue = accepted && !['CANCELLED'].includes(actual) && nativeStatus !== 'Cancelled'
+  const issue = status !== 'PRE_APPROVAL' && accepted && !['CANCELLED'].includes(actual) && nativeStatus !== 'Cancelled'
     && (['FAILED', 'REJECTED', 'CANCELED', 'DELETED', 'UNKNOWN'].includes(approval?.status) || order.status === '已取消' || order.deletedAt);
   const shippedWhilePending = accepted && (['PARTIAL', 'SHIPPED'].includes(actual) || nativeStatus === 'Sent')
     && (['PENDING', 'QUEUED', 'SUBMITTING'].includes(approval?.status) || (!approval?.status && order.status === '审批中'));
@@ -279,7 +299,7 @@ export function creditPushView(order, approval, shipment) {
   const paused = status === 'PAUSED' && !accepted && !nativeStatus;
   return {label: actualLabel, tone: nativeStatus === 'WaitPay' ? 'warning' : ['WaitConfirm', 'WaitFConfirm'].includes(nativeStatus) ? 'info' : tone,
     message: paused ? '飞书审批已结束，已暂停新的 ERP 推送。请从“修改并重新提交”核对原任务后开始修改。' : nativeMessage || shipment?.message || push?.message || (isCompletedLegacyOrder(order) ? '历史流程已完成（用户确认），保留已有聚水潭记录供查阅。' : draftOnly ? '保存草稿不会推送聚水潭。' : accepted && !nativeStatus
-      ? '聚水潭已接单，尚未回传审核状态，请在聚水潭核对进度。' : '正式提交即并行发起飞书审批并推送聚水潭，审核和发货进度以聚水潭回传为准。'),
+      ? '聚水潭已接单，尚未回传审核状态，请在聚水潭核对进度。' : '飞书审批通过后自动推送聚水潭，审核和发货进度以聚水潭回传为准。'),
     approvalWarning: issue ? approvalAttentionLabel + (isCompletedLegacyOrder(order) ? '，请核对聚水潭原单。' : '，请核对聚水潭原单。驳回或撤回不会自动取消聚水潭已接收的订单。如需修改并重新提交，请先核对聚水潭状态。')
       : shippedWhilePending ? '飞书审批并行处理中，聚水潭已发货或部分发货，请核对原单。' : '',
     approvalAttentionLabel,
@@ -301,7 +321,7 @@ export function orderReworkView(order, approval, shipment) {
     return {...info, label: '查看修改限制', stage: 'CHANGE', message: '请核对收款和出库记录，按实际情况办理订单变更、退款或退货。'};
   if (!erpBound) return {...info, label, stage: 'DIRECT', message: '飞书审批已结束，可修改订单后重新提交。'};
   const canSync = shipment?.creditFulfillment === true && Boolean(shipment.oId || shipment.upstreamAttempted || shipment.status === 'ACCEPTED');
-  if (['UNKNOWN','SUBMITTING'].includes(push?.status) || ['UNKNOWN','SUBMITTING'].includes(shipment?.status))
+  if (['PRE_APPROVAL','UNKNOWN','SUBMITTING'].includes(push?.status) || ['UNKNOWN','SUBMITTING'].includes(shipment?.status))
     return {...info, label: '核对聚水潭状态', canSync, stage: 'VERIFY', message: '聚水潭推送结果待核对，请勿重复推单。'};
   if (shipment?.status === 'CANCELLED' && shipment?.nativeStatus === 'Cancelled')
     return {...info, label, canSync, stage: 'REVISION', message: '系统将再次核对原单是否已取消、有无出库和收款。通过后归档原单，保留原 CRM 单号。'};
@@ -354,8 +374,8 @@ export function approvalDetails(config, order, fields) {
       if (fields?.get?.('creditShippingChoiceValid') === 'false')
         throw Error('所选聚水潭店铺或仓库当前不可用，请重新选择后提交；可先保存草稿。');
       const shopId = warehouseIdentifier(input.shopId);
-      if (!shopId) throw Error('请选择有效的聚水潭店铺，正式提交后将推送原单。');
-      if (!result.warehouseId) throw Error('请选择发货仓库，正式提交后将推送原单。');
+      if (!shopId) throw Error('请选择有效的聚水潭店铺，飞书审批通过后将推送原单。');
+      if (!result.warehouseId) throw Error('请选择发货仓库，飞书审批通过后将推送原单。');
       const shopName = String(input.shopName ?? '').trim();
       if (shopName.length > 191 || /[\u0000-\u001f\u007f-\u009f]/.test(shopName)) throw Error('聚水潭店铺名称无效，最多191字');
       result.creditFulfillment = true;

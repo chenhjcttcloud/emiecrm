@@ -20,6 +20,10 @@ public class JushuitanController {
   @GetMapping("/products/catalog") public Object catalog(HttpServletRequest req) { auth.actor(req).require("business.read"); return catalog.status(); }
   @PostMapping("/products/catalog/start") public Object startCatalog(@RequestBody JsonNode body,HttpServletRequest req) { return catalog.start(body,auth.actor(req)); }
   @PostMapping("/products/catalog/control") public Object controlCatalog(@RequestBody JsonNode body,HttpServletRequest req) { return catalog.control(body.path("action").asText(),auth.actor(req)); }
+  @PostMapping("/orders/{id}/cancel-sale")
+  public Object cancelSale(@PathVariable String id, @RequestBody JsonNode input, HttpServletRequest request) {
+    return service.cancelSale(id, input, auth.actor(request));
+  }
   @GetMapping("/config") public Object config(HttpServletRequest req) { auth.actor(req).require("business.read"); return service.config(); }
   @GetMapping("/shipments") public Object list(HttpServletRequest req) { return service.list(auth.actor(req)); }
   @GetMapping("/shops") public Object shops(HttpServletRequest req) {

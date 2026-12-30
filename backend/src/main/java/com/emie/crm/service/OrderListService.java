@@ -30,6 +30,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class OrderListService {
   private static final Set<String> TYPES = Set.of("销售订单", "海外提货单", "预收款订单", "all");
   private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
+  private static final Pattern AMOUNT = Pattern.compile("-?[0-9]+(?:\\.[0-9]+)?");
   private static final Pattern OFFSET = Pattern.compile("(?:[zZ]|[+-][0-9]{2}:?[0-9]{2})$");
   private static final Pattern INDEX_KEY = Pattern.compile("0|[1-9][0-9]{0,9}");
   private static final List<String> ROW_FIELDS = List.of("id", "orderNumber", "type", "source", "status", "customer",
@@ -61,7 +62,17 @@ public class OrderListService {
 
   private static final String FINANCE_REVIEW = "超收待财务核对";
 
-  private record ListState(JsonNode state, long revision, Map<String, String> searchText) {}
+  private record ListState(JsonNode state, long revision, Map<String, String> searchText,
+                           Map<Boolean, List<JsonNode>> sortedOrders) {
+    List<JsonNode> sorted(boolean descending) {
+      return sortedOrders.computeIfAbsent(descending, direction -> {
+        var dated = new ArrayList<DatedOrder>();
+        for (var order : state.path("orders")) if (!deleted(order)) dated.add(DatedOrder.of(order));
+        dated.sort(DatedOrder.byCreation(direction));
+        return dated.stream().map(DatedOrder::order).toList();
+      });
+    }
+  }
   private record Snapshot(JsonNode state, List<JsonNode> orders, Map<String, JsonNode> shipments,
                           Map<String, String> searchText) {}
 
@@ -69,7 +80,7 @@ public class OrderListService {
     actor.requireOrderRead();
     require(page >= 1 && pageSize >= 1 && pageSize <= 100, "订单分页或筛选参数无效");
     Filters filters = input.validated();
-    Snapshot snapshot = snapshot(actor);
+    Snapshot snapshot = snapshot(actor, filters.descending());
     List<JsonNode> matching = matching(snapshot, filters);
     int current = (int)Math.min(page, Math.max(1L, (matching.size() + (long)pageSize - 1) / pageSize));
     int start = (current - 1) * pageSize;
@@ -79,13 +90,25 @@ public class OrderListService {
     ObjectNode shipments = result.putObject("shipments");
     var visible = matching.subList(start, Math.min(start + pageSize, matching.size()));
     var submitters = OrderSubmitter.load(db, visible.stream().map(order -> order.path("id").asText()).toList());
+    FeishuChangeVerification.Identities identities = null;
     for (JsonNode order : visible) {
       String id = order.path("id").asText();
       var row = projectOrder(order);
       OrderSubmitter.annotate(row, submitters.get(id));
       rows.add(row);
       JsonNode shipment = snapshot.shipments().get(id);
-      if (shipment != null) shipments.set(id, projectShipment(shipment, order));
+      if (shipment != null) {
+        var summary = projectShipment(shipment, order);
+        if ("CANCELLED".equals(shipment.path("status").asText()) && shipment.path("creditFulfillment").asBoolean()
+            && "已批准".equals(order.path("status").asText()) && actor.permissions().containsAll(Set.of("business.read", "business.write"))) {
+          if (identities == null) identities = jushuitan.submitterIdentities();
+          var creator = submitters.get(id);
+          var identity = identities.byAccount().get(actor.name());
+          summary.put("canSubmitForOrder", creator != null && creator.account().equals(actor.name())
+              && identity != null && identity.matches(actor.name()));
+        }
+        shipments.set(id, summary);
+      }
     }
     annotateNotes(rows);
     result.set("summary", summary(snapshot, filters.type()));
@@ -160,7 +183,7 @@ public class OrderListService {
     actor.requireOrderRead();
     if (details && !actor.permissions().contains("business.read")) actor.require("order.items.read");
     var filters = input.validated();
-    var snapshot = snapshot(actor);
+    var snapshot = snapshot(actor, filters.descending());
     var orders = matching(snapshot, filters);
     var products = new HashMap<String, JsonNode>();
     if (details) for (var product : snapshot.state().path("products"))
@@ -173,7 +196,7 @@ public class OrderListService {
   public String export(Filters input, Actor actor) {
     actor.requireOrderRead();
     Filters filters = input.validated();
-    Snapshot snapshot = snapshot(actor);
+    Snapshot snapshot = snapshot(actor, filters.descending());
     StringBuilder csv = new StringBuilder("\uFEFF\"id\",\"owner\",\"type\",\"status\",\"customer\",\"total\",\"paid\",\"note\"");
     for (JsonNode order : matching(snapshot, filters)) {
       JsonNode shipment = snapshot.shipments().getOrDefault(order.path("id").asText(), db.object());
@@ -217,11 +240,16 @@ public class OrderListService {
     }
   }
 
-  private Snapshot snapshot(Actor actor) {
+  private Snapshot snapshot(Actor actor, boolean descending) {
     var source = currentListState();
     JsonNode state = TaxOrderAccess.visibleState(source.state(), actor);
-    var orders = new ArrayList<JsonNode>();
-    for (JsonNode order : state.path("orders")) if (!deleted(order)) orders.add(order);
+    var orders = source.sorted(descending);
+    if (state != source.state()) {
+      // visibleState keeps the original order nodes, including read-only tax orders.
+      Set<JsonNode> visible = Collections.newSetFromMap(new IdentityHashMap<>());
+      state.path("orders").forEach(visible::add);
+      orders = orders.stream().filter(visible::contains).toList();
+    }
     var shipments = new HashMap<String, JsonNode>();
     for (JsonNode shipment : jushuitan.orderListRecords())
       if (actor.permissions().contains("business.read") || JushuitanOrderAccess.shipmentAllowed(shipment, actor)) shipments.put(shipment.path("orderId").asText(), shipment);
@@ -234,7 +262,7 @@ public class OrderListService {
     var previous = listState.get();
     var state = previous == null ? business.state() : business.state(previous.revision());
     if (previous != null && state.path("unchanged").asBoolean()) return previous;
-    var current = new ListState(state, state.path("revision").asLong(-1), new ConcurrentHashMap<>());
+    var current = new ListState(state, state.path("revision").asLong(-1), new ConcurrentHashMap<>(), new ConcurrentHashMap<>());
     if (current.revision() >= 0) listState.compareAndSet(previous, current);
     return current;
   }
@@ -260,7 +288,7 @@ public class OrderListService {
   }
 
   private List<JsonNode> matching(Snapshot snapshot, Filters filters) {
-    var result = new ArrayList<DatedOrder>();
+    var result = new ArrayList<JsonNode>();
     var encodedKeys = new HashMap<String, String>();
     for (JsonNode order : snapshot.orders()) {
       if (!typeMatches(order, filters.type()) || !exact(order, "customer", filters.customer())
@@ -277,10 +305,9 @@ public class OrderListService {
       if (!filters.q().isEmpty() && !snapshot.searchText()
           .computeIfAbsent(order.path("id").asText(), id -> searchJson(order, encodedKeys))
           .contains(filters.q())) continue;
-      result.add(DatedOrder.of(order));
+      result.add(order);
     }
-    result.sort(DatedOrder.byCreation(filters.descending()));
-    return result.stream().map(DatedOrder::order).toList();
+    return result;
   }
 
   private ObjectNode projectOrder(JsonNode order) {
@@ -348,7 +375,7 @@ public class OrderListService {
       JsonNode amount = shipment != null && shipment.path("effectiveOrder").hasNonNull("total")
           ? shipment.path("effectiveOrder").path("total") : order.path("total");
       try {
-        require(amount.asText().matches("-?[0-9]+(?:\\.[0-9]+)?"), "invalid summary amount");
+        require(AMOUNT.matcher(amount.asText()).matches(), "invalid summary amount");
         total = total.add(new BigDecimal(amount.asText()).setScale(2, RoundingMode.HALF_UP));
       } catch (RuntimeException invalid) { validTotal = false; }
     }

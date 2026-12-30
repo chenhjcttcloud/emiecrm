@@ -219,8 +219,7 @@ final class JushuitanCreditPushPolicy {
       var rows = push.putArray("missingFields"); missing.forEach(rows::add);
       block(push, "账期订单待补齐：" + String.join("、", missing));
     } else {
-      push.put("status", "QUEUED").put("message", isParallelJob(push)
-          ? "订单已提交，等待推送聚水潭供财务审核；飞书审批独立进行" : "审批已通过，等待自动推送聚水潭账期订单");
+      push.put("status", "QUEUED").put("message", "审批已通过，等待自动推送聚水潭账期订单");
     }
   }
 

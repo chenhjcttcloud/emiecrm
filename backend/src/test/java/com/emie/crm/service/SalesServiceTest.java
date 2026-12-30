@@ -48,6 +48,7 @@ class SalesServiceTest {
     db = mock(CrmRepository.class); jdbc = mock(JdbcTemplate.class);
     when(db.jdbc()).thenReturn(jdbc);
     when(db.state(false)).thenAnswer(call -> state.deepCopy());
+    when(db.reportState()).thenAnswer(call -> state.deepCopy());
     when(db.object()).thenAnswer(call -> mapper.createObjectNode());
     when(db.array()).thenAnswer(call -> mapper.createArrayNode());
     when(db.tree(any())).thenAnswer(call -> mapper.valueToTree(call.getArgument(0)));
@@ -406,7 +407,7 @@ class SalesServiceTest {
       assertTrue(empty.at("/options/owners").isEmpty());
       assertTrue(empty.at("/scope/departmentIds").isEmpty());
     }
-    verify(db, never()).state(false);
+    verify(db, never()).reportState();
     verify(db, never()).rows(contains("FROM sales_targets "), any(Object[].class));
   }
 
@@ -746,7 +747,7 @@ class SalesServiceTest {
     order("tax-hidden", "900", "0").put("taxDeclaration", true).put("owner", "仅退税订单负责人");
     var original = state.deepCopy();
     var first = targets();
-    verify(db, times(1)).state(false);
+    verify(db, times(1)).reportState();
     assertEquals(1, first.path("rows").size());
     money("100", first.at("/rows/0/orderAmount"));
     money("20", first.at("/rows/0/settledAmount"));
@@ -756,7 +757,7 @@ class SalesServiceTest {
     order("second", "50", "10");
     clearInvocations(db);
     var second = targets();
-    verify(db, times(1)).state(false);
+    verify(db, times(1)).reportState();
     money("150", second.at("/rows/0/orderAmount"));
     money("30", second.at("/rows/0/settledAmount"));
     assertFalse(second.toString().contains("仅退税订单负责人"));
@@ -764,7 +765,7 @@ class SalesServiceTest {
     clearInvocations(db);
     var overseas = new Actor("overseas", "目标管理员", targetAdmin.permissions(), true);
     assertTrue(service.targets("2026-11", overseas).toString().contains("仅退税订单负责人"));
-    verify(db, times(1)).state(false);
+    verify(db, times(1)).reportState();
   }
 
   @Test void personnelAchievementReusesSettlementPeriodAndErpDeduplication() {

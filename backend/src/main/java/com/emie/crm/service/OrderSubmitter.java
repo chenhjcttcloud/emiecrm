@@ -37,10 +37,14 @@ record OrderSubmitter(String account, String label) {
   static String requireOpenId(CrmRepository db, String appId, String orderId, String user) {
     var creator = load(db, List.of(orderId)).get(orderId);
     if (creator == null) throw new ApiException(403, "未找到可核实的建单记录，请联系管理员核对提交人");
-    if (!creator.account().equals(user)) throw new ApiException(403, "仅订单提交人（建单人）本人可确认聚水潭变更");
+    if (!creator.account().equals(user)) throw new ApiException(403, "仅原提交人（建单人）可确认聚水潭变更、取消或作废订单");
+    return requireBinding(db, appId, user);
+  }
+
+  static String requireBinding(CrmRepository db, String appId, String user) {
     var identity = FeishuChangeVerification.identities(db, appId).byAccount().get(user);
     if (identity == null || !identity.matches(user))
-      throw new ApiException(403, "请核对订单提交人的启用状态和飞书账号绑定");
+      throw new ApiException(403, "请核对当前账号的启用状态和飞书账号绑定");
     return identity.openId();
   }
 }

@@ -35,6 +35,41 @@ public class JushuitanClient {
 
   public JsonNode upload(JsonNode orders) { return request("/v1/orders", orders); }
 
+  boolean preapprovalEnabled() { return featureSettings().path("preapproval_enabled").booleanValue(); }
+
+  java.util.List<Long> preapprovalShops(JsonNode visible) {
+    var settings = featureSettings();
+    var result = new java.util.ArrayList<Long>();
+    for (var shop : visible) {
+      var id = shop.path("id").asLong();
+      if (preapprovalShopAllowed(settings, id)) result.add(id);
+    }
+    return result;
+  }
+
+  boolean preapprovalEnabledForShop(long shopId) {
+    return shopId > 0 && preapprovalShopAllowed(featureSettings(), shopId);
+  }
+
+  // A new hold requires both gates in the same readiness response. An absent or malformed
+  // scope from an older gateway must never be interpreted as permission for every shop.
+  static boolean preapprovalShopAllowed(JsonNode settings, long shopId) {
+    if (shopId <= 0 || !settings.path("preapproval_enabled").booleanValue()) return false;
+    var shops = settings.path("preapproval_shop_ids");
+    if (!shops.isArray()) return false;
+    boolean included = false;
+    for (var id : shops) {
+      if (!id.isIntegralNumber() || !id.canConvertToLong() || id.longValue() <= 0) return false;
+      if (id.longValue() == shopId) included = true;
+    }
+    return included;
+  }
+
+  JsonNode stagedUpload(String stage, JsonNode order, long oid) {
+    return request("/v1/orders", Map.of("stage", stage, "order", order, "oId", oid));
+  }
+
+  public boolean cancellationEnabled() { return featureEnabled("order_cancel_enabled"); }
   public boolean changesEnabled() { return featureEnabled("order_change_enabled"); }
   public boolean uploadsEnabled() { return featureEnabled("order_upload_enabled"); }
 
@@ -59,18 +94,22 @@ public class JushuitanClient {
   }
 
   private boolean featureEnabled(String flag) {
-    if (!configured() || readOnly) return false;
+    return featureSettings().path(flag).asBoolean();
+  }
+
+  private JsonNode featureSettings() {
+    if (!configured() || readOnly) return mapper.missingNode();
     try {
       URI uri = URI.create(url + "/ready");
-      if (!"https".equals(uri.getScheme()) || uri.getUserInfo() != null) return false;
+      if (!"https".equals(uri.getScheme()) || uri.getUserInfo() != null) return mapper.missingNode();
       var req = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(8))
           .header("Authorization", "Bearer " + token).GET().build();
       var response = http.send(req, HttpResponse.BodyHandlers.ofString());
       var info = mapper.readTree(response.body());
-      return response.statusCode() == 200 && info.path("environment").asText().equals(environment)
-          && info.path(flag).asBoolean();
-    } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
-    catch (Exception e) { return false; }
+      if (response.statusCode() == 200 && info.path("environment").asText().equals(environment)) return info;
+    } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    catch (Exception ignored) { /* An unavailable gateway disables writes. */ }
+    return mapper.missingNode();
   }
 
   public JsonNode mutate(String id, String path, JsonNode biz) {

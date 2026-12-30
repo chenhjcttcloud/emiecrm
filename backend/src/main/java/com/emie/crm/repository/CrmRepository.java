@@ -58,6 +58,23 @@ public class CrmRepository implements ApplicationEventPublisherAware {
     return readSnapshot("SELECT payload FROM state WHERE id=1" + (lock ? " FOR UPDATE" : ""), NullNode.instance);
   }
 
+  private volatile JsonNode reportSnapshot;
+
+  /** Keep one raw revision for reports. Callers still apply current permissions and live ERP data. */
+  public JsonNode reportState() {
+    var cached = reportSnapshot;
+    if (cached != null) {
+      var revisions = rows("SELECT revision_value AS revision FROM state WHERE id=1");
+      if (!revisions.isEmpty() && cached.path("revision").asText().equals(revisions.getFirst().get("revision")))
+        return cached.deepCopy();
+    }
+    var current = state(false);
+    var revision = current.path("revision");
+    if (revision.isIntegralNumber() && revision.canConvertToLong() && revision.longValue() >= 0)
+      reportSnapshot = current.deepCopy();
+    return current;
+  }
+
   /** Warehouse selection only needs the catalog, never the full order and customer history. */
   public JsonNode products() {
     return readSnapshot("SELECT JSON_EXTRACT(payload, '$.products') FROM state WHERE id=1", mapper.createArrayNode());

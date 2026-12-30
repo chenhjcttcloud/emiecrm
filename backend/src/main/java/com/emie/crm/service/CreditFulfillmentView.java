@@ -23,6 +23,11 @@ final class CreditFulfillmentView {
 
   static boolean exception(JsonNode order, JsonNode shipment, JsonNode approval) {
     if (order == null || !operational(shipment)) return false;
+    if ("已取消".equals(order.path("status").asText()) && order.hasNonNull("approvedCancellationAt")
+        && shipment.path("externalReadVerified").asBoolean() && !shipment.hasNonNull("syncError")
+        && "CANCELLED".equals(shipment.path("status").asText())
+        && "Cancelled".equals(shipment.path("nativeStatus").asText()) && shipment.path("shipments").isEmpty()
+        && shipment.at("/lastExternalObservation/outbounds").isEmpty()) return false;
     if (order.hasNonNull("deletedAt") || Set.of("REJECTED", "CANCELED", "CANCELLED", "FAILED", "DELETED", "UNKNOWN").contains(approvalStatus(order, approval))) return true;
     String status = order.path("status").asText();
     if ("已批准".equals(status)) return false;

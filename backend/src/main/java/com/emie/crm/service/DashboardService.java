@@ -267,7 +267,7 @@ public class DashboardService {
     if ("待授权".equals(actor.role())) throw new ApiException(403, "请先联系管理员授权");
     var period = month(selectedMonth);
     var teams = divisionTeams(scopes.snapshot());
-    var state = db.state(false);
+    var state = db.reportState();
     var targets = db.rows(PERSONNEL_TARGET_SELECT, selectedMonth);
     var archive = LegacyTargetPerformance.load(db, state, period);
     Map<String, BigDecimal> goods = !teams.isEmpty() && archive.cutoff() == null ? companyGoods(state, orderSources(), period) : Map.of();
@@ -325,7 +325,7 @@ public class DashboardService {
     String requestedCustomer = selectedCustomer == null ? "" : selectedCustomer;
     require(owner.length() <= 191 && requestedCustomer.length() <= 191, "筛选条件过长");
     var warnings = new LinkedHashSet<String>();
-    JsonNode state = db.state(false);
+    JsonNode state = db.reportState();
     var hiddenIds = TaxOrderAccess.hiddenIds(state, actor);
     var customers = new LinkedHashMap<String, JsonNode>();
     var filteredCustomerIds = new HashSet<String>();

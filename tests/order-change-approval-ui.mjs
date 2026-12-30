@@ -18,12 +18,12 @@ const shipment={orderId:'shipped-order',soId:'simulated',oId:123,status:'SHIPPED
   approvalMode:'REVIEW_ONLY',canSubmitForOrder:true,signerName:'销售甲',submitterName:'建单乙',difference:100,
   detectedAt:'2026-12-16T01:00:00Z',before:{pay_amount:100},after:{pay_amount:200}}};
 const ready={orderId:'ready-order',soId:'simulated-ready',oId:124,status:'ACCEPTED',creditFulfillment:true,editVersion:'v2',
- canSubmitForOrder:true,signerName:'销售甲',request:{receiver_name:'客户甲',receiver_mobile:'13800000000',
+ canSubmitForOrder:true,signerName:'销售甲',submitterName:'建单乙',request:{receiver_name:'客户甲',receiver_mobile:'13800000000',
  receiver_state:'浙江省',receiver_city:'杭州市',receiver_district:'西湖区',receiver_address:'测试路1号',shop_id:1,wms_co_id:2,remark:'原发货备注',items:[{sku_id:'sku-1'}]}};
 const actionPath='jst/orders/ready-order/external/approval';
 const recheckPath='jst/orders/ready-order/sync',recheckResults=[];
 const confirmationPath='jst/orders/ready-order/external/confirm',confirmationResults=[];
-const draftSummary={status:'NONE',canSubmit:true,signerName:'销售甲'};
+const draftSummary={status:'NONE',canSubmit:true,signerName:'销售甲',submitterName:'建单乙'};
 let notes=draftSummary;
 let flowReads=0;
 const notesPath='orders/notes-order/notes-approval',changePath='jst/orders/shipped-order/external/approval';
@@ -90,7 +90,7 @@ try{
     ]});
    }
    if(path==='orders/other-order/notes-approval')return send({...draftSummary,canSubmit:false,
-    signerName:'销售乙',message:'仅签单人本人可提交备注和附件变更审批'});
+    signerName:'销售乙',submitterName:'建单丙',message:'请联系订单提交人或管理员'});
    if(path.endsWith('/notes-approval'))return send(draftSummary);
    if(path.endsWith('/flow'))return send({nodes:[],timeline:[]});
    if(path.endsWith('/revisions'))return send({rows:[],canReopen:false});
@@ -99,6 +99,10 @@ try{
   }
   const body=req.postDataJSON();
   writes.push({path,body});
+  if(path==='jst/orders/ready-order/cancel-sale'){
+   state.orders[3].status='已取消';
+   return send({...ready,status:'CANCELLED',nativeStatus:'Cancelled',change:{crmResult:'CANCELLED'}});
+  }
   if(req.method()==='POST'&&path===confirmationPath&&confirmationResults.length){
    const next=confirmationResults.shift();
    if(next.error)return route.fulfill({status:409,json:next});
@@ -226,7 +230,7 @@ try{
  await details.waitFor({state:'detached'});
  await openAction('notes-order','修改备注和附件');
  await checkAttachment(form);
- await form.getByText(/签单人（销售甲）/).waitFor();
+ await form.getByText(/提交人（建单乙）/).waitFor();
  const submit=button(form,'预览变更审批');
  await form.getByLabel(/变更原因/).fill('未改内容');
  await submit.click();
@@ -287,7 +291,7 @@ try{
  await button(details,'关闭订单详情').click();
  await details.waitFor({state:'detached'});
  await openAction('other-order','修改备注和附件');
- await form.getByText(/签单人.*销售乙/).waitFor();
+ await form.getByText(/提交人.*建单丙/).waitFor();
  assert(await form.getByLabel('修改后备注',{exact:true}).isDisabled());
  assert(await submit.isDisabled());
  await button(form,'取消').click();
@@ -316,6 +320,16 @@ try{
  await details.waitFor({state:'detached'});
  await openAction('ready-order','发货详情');
  const shipping=page.getByRole('dialog',{name:'提交发货与物流进度'});
+ await button(shipping,'取消销售订单并同步聚水潭').click();
+ await shipping.getByLabel(/变更原因/).fill('用户取消订单');
+ const cancelPreview=page.getByRole('dialog',{name:'确认取消销售订单'});
+ await button(shipping,'核对取消信息').click();
+ await cancelPreview.waitFor();
+ assert.match(await cancelPreview.textContent(),/无需审批/);
+ assert.equal(await button(cancelPreview,'确认提交飞书审批').count(),0);
+ await button(cancelPreview,'返回修改').click();
+ assert.equal(writes.length,5);
+ await button(shipping,'放弃变更').click();
  await button(shipping,'变更发货备注').click();
  await shipping.getByLabel(/新的发货备注/).fill('贴防碎标签');
  const request=button(shipping,'预览变更审批');
@@ -343,8 +357,8 @@ try{
   {path:actionPath+'/sync',body:{}},{path:actionPath+'/execute',body:{approvalId:'action1'}}]);
  const noSubmit=async()=>{
   await openAction('ready-order','发货详情');
-  await shipping.getByText(/请联系签单人（销售甲）/).waitFor();
-  for(const name of ['变更收件信息','取消发货订单','变更发货备注','变更商品与金额','预览变更审批'])
+  await shipping.getByText(/请联系提交人（建单乙）/).waitFor();
+  for(const name of ['取消销售订单并同步聚水潭','变更收件信息','取消发货订单','变更发货备注','变更商品与金额','预览变更审批'])
    assert.equal(await button(shipping,name).count(),0);
   await button(shipping,'关闭').last().click();
   await shipping.waitFor({state:'detached'});
@@ -355,7 +369,7 @@ try{
   await button(details,'关闭订单详情').click();
   await details.waitFor({state:'detached'});
  };
- // The signer controls CRM actions, the creator controls incoming ERP changes, even for administrators.
+ // The server can deny changes even when the displayed role is administrator.
  responses.me={...responses.me,name:'manager',role:'管理员',displayName:'管理员乙'};
  ready.canSubmitForOrder=shipment.externalDifference.canSubmitForOrder=false;
  ready.externalApproval={...ready.externalApproval,status:'CANCELED',applicationStatus:'NOT_APPLICABLE'};
@@ -364,7 +378,26 @@ try{
  await page.reload();
  await noSubmit();
  assert.equal(writes.length,before);
- // A signer with business read/write can submit, but cannot execute the approved action.
+ // An administrator can propose edits without inheriting cancellation or inbound ERP confirmation.
+ ready.canEditOrder=true;
+ await page.reload();
+ await openAction('ready-order','发货详情');
+ for(const name of ['取消发货订单','取消销售订单并同步聚水潭'])assert.equal(await button(shipping,name).count(),0);
+ await button(shipping,'变更收件信息').waitFor();
+ await button(shipping,'变更发货备注').click();
+ await shipping.getByLabel(/新的发货备注/).fill('由管理员修改备注');
+ await shipping.getByLabel(/变更原因/).fill('客户要求');
+ await checkPreview(request,['本次申请人','管理员乙','提交人','建单乙','由管理员修改备注']);
+ await button(shipping,'关闭').last().click();
+ await shipping.waitFor({state:'detached'});
+ await openAction('shipped-order','变更审批');
+ await panel.getByText(/请联系订单提交人（建单乙）/).waitFor();
+ assert.equal(await panel.getByRole('button',{name:/预览/}).count(),0);
+ await button(details,'关闭订单详情').click();
+ await details.waitFor({state:'detached'});
+ assert.equal(writes.length,before);
+ delete ready.canEditOrder;
+ // A creator with business read/write can submit, but cannot execute the approved action.
  responses.me={name:'sales',role:'销售',displayName:'销售甲',permissions:['business.read','business.write']};
  ready.canSubmitForOrder=shipment.externalDifference.canSubmitForOrder=true;
  responses['jst/config'].uploadsEnabled=true;
@@ -421,6 +454,7 @@ try{
  await panel.getByText('审批中',{exact:true}).waitFor();
  assert.deepEqual(writes.at(-1).body,{...writes.at(-2).body,retryOriginal:true});
  assert.equal(writes.length,before+4,'只有明确提交和同步允许发出写请求');
+ responses.me={...responses.me,name:'manager',role:'管理员',displayName:'管理员乙'};
  notes={...draftSummary,id:'canceled-note',status:'CANCELED',reason:'上次原因',proposedNote:'撤回内容'};
  await page.reload();
  await openAction('notes-order','修改备注和附件');
@@ -428,7 +462,7 @@ try{
  assert.equal(await form.getByLabel(/变更原因/).inputValue(),'');
  await form.getByLabel('修改后备注',{exact:true}).fill('本次新备注');
  await form.getByLabel(/变更原因/).fill('客户再次确认');
- await checkPreview(submit,['客户指定新备注','本次新备注','客户再次确认']);
+ await checkPreview(submit,['客户指定新备注','本次新备注','客户再次确认','本次申请人','管理员乙','提交人','建单乙']);
  await submit.click();await confirm.click();
  await form.waitFor({state:'detached'});
  assert.equal(writes.at(-1).path,notesPath);
@@ -450,7 +484,11 @@ try{
  const edit=page.getByRole('dialog',{name:'修改订单',exact:true});
  for(const credit of [false,true]){
   ready.creditFulfillment=credit;
-  ready.canSubmitForOrder=true;
+  if(credit){
+   responses.me={...responses.me,name:'manager',role:'管理员',displayName:'管理员乙'};
+   ready.canEditOrder=true;
+  }
+  ready.canSubmitForOrder=!credit;
   delete ready.externalApproval;
   await page.reload();
   await openAction('ready-order','修改订单');
@@ -459,7 +497,7 @@ try{
   if(credit)await edit.getByLabel('运费',{exact:true}).fill('15');
   await edit.getByLabel('变更原因',{exact:true}).fill('增加数量');
   const requestEdit=button(edit,'预览变更审批');
-  await checkPreview(requestEdit,['增加数量','合成商品',credit?'215.00':'212.35']);
+  await checkPreview(requestEdit,['增加数量','合成商品',credit?'215.00':'212.35','本次申请人',responses.me.displayName,'提交人','建单乙']);
   await requestEdit.click();await confirm.click();
   await edit.waitFor({state:'detached'});
   const request=writes.at(-1);
@@ -472,6 +510,9 @@ try{
    assert.equal(request.body.kind,'AMEND');assert.deepEqual(request.body.mappings,[{skuId:'sku-1'}]);
   }
  }
+ delete ready.canEditOrder;
+ ready.canSubmitForOrder=true;
+ responses.me={name:'sales',role:'销售',displayName:'销售甲',permissions:['business.read','business.write']};
  await openAction('ready-order','变更审批');
  await panel.getByText('增加数量',{exact:false}).waitFor();
  await button(panel,'同步变更审批').click();
@@ -672,8 +713,24 @@ try{
  assert.equal(await panel.count(),0);
  assert.deepEqual(writes.slice(beforePrice+1),[recheck],'非本人或超收场景只能核对，不发送审批或确认请求');
 
+ const previousWrites=writes.length;
+ responses.me={name:'sales',role:'销售',displayName:'销售甲',permissions:['business.read','business.write']};
+ Object.assign(responses['jst/config'],{changesEnabled:false,cancellationEnabled:true});
+ Object.assign(ready,{creditFulfillment:true,canSubmitForOrder:true,status:'ACCEPTED',editVersion:'cancel-v1',signerName:'销售甲'});
+ delete ready.externalDifference;
+ delete ready.externalApproval;
+ delete ready.shipments;
+ Object.assign(state.orders[3],order('ready-order'));
+ await page.reload();
+ await openAction('ready-order','发货详情');
+ await button(shipping,'取消销售订单并同步聚水潭').click();
+ await shipping.getByLabel(/变更原因/).fill('客户取消');
+ await button(shipping,'核对取消信息').click();
+ await button(cancelPreview,'确认取消并同步聚水潭').click();
+ await shipping.waitFor({state:'detached'});
+ assert.deepEqual(writes.slice(previousWrites),[{path:'jst/orders/ready-order/cancel-sale',body:{version:'cancel-v1',reason:'客户取消',confirmed:true}}]);
  assert.deepEqual(errors,[]);
- console.log('订单附件、历史审批、签单人权限、红标定位、仓库核对、同价换品和改量改价一次确认、非本人和超收限制通过');
+ console.log('订单附件、历史审批、提交人和管理员权限、红标定位、仓库核对、同价换品和改量改价一次确认、非本人和超收限制通过');
 }finally{
  await browser?.close();
  await server.close();

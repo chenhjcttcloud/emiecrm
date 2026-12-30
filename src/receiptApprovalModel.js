@@ -12,14 +12,33 @@ export const receiptApprovalActive = record => ['QUEUED','SUBMITTING','PENDING',
   || (record?.status === 'APPROVED' && record.booked !== true);
 export const receiptApprovalCompleted = record => ['APPROVED','REJECTED','CANCELED','DELETED'].includes(record?.status);
 export const receiptApprovalCompletionKey = record => `${record.id}:${record.status}:${record.booked === true}`;
-export function filterReceiptApprovals(rows, customer, amount) {
+export function receiptApprovalStatus(record) {
+  if (record.cancelPending) return '撤回待确认';
+  if (record.status === 'APPROVED' && record.booked !== true) return '审批通过，入账待处理';
+  return receiptApprovalLabels[record.status] || '状态待核对';
+}
+
+export function allocationNumber(row, numbers) {
+  return row.orderNumber || numbers.get(row.orderId) || row.orderId || '';
+}
+
+export function filterReceiptApprovals(rows, customer, amount, filters = {}, numbers = new Map()) {
+  const number = (filters.number || '').trim().toLowerCase();
+  const operator = (filters.operator || '').trim().toLowerCase();
   const name = customer.trim().toLowerCase();
   const value = amount.trim().replace(/^[¥￥]\s*/, '').replace(/[,，]/g, '');
   const cents = moneyCents(value);
   if (amount.trim() && cents === null) return [];
   return rows.filter(row =>
     (!name || String(row.customer ?? '').toLowerCase().includes(name)) &&
-    (cents === null || moneyCents(row.amount) === cents));
+    (cents === null || moneyCents(row.amount) === cents) &&
+    (!filters.status || receiptApprovalStatus(row) === filters.status) &&
+    (!filters.from || row.receiptDate >= filters.from) &&
+    (!filters.to || (row.receiptDate && row.receiptDate <= filters.to)) &&
+    (!operator || String(row.operator ?? '').toLowerCase().includes(operator)) &&
+    (!number || (row.allocations || []).some(item =>
+      String(allocationNumber(item, numbers)).toLowerCase().includes(number))));
+
 }
 
 export function receiptApprovalList(value) {

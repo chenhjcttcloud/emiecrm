@@ -395,3 +395,15 @@ test('超收待财务核对在列表可点击，保留订单原有审批状态',
  assert.match(status,/class="order-review-trigger"/);
  assert.equal(listStatus(originalApproval,undefined),approved);
 });
+
+test('日结和月结补录在列表简写已批准，保留其他审批状态和完整审批结果',()=>{
+ for(const cycle of ['day','month']){
+  const sale={...order,source:'jushuitan-settlement',settlement:{cycle}};
+  const record={status:'APPROVED'};
+  assert.equal(listStatus(record,null,sale),listStatus(record,null,order));
+  assert.match(listStatus(record,null,sale),/>已批准</);
+  assert.match(listStatus({...record,status:'PENDING'},null,sale),/>飞书审批中</);
+  assert.match(listStatus(record,null,{...sale,status:'已取消'}),/>已取消</);
+  assert.equal(approvalResultMessage(record),'飞书审批已通过');
+ }
+});

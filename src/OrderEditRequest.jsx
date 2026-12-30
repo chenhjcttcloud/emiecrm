@@ -1,11 +1,11 @@
 import React, {useEffect, useRef, useState} from 'react';
 import ApprovedOrderEdit from './ApprovedOrderEdit';
-import {orderExecutionView} from './feishuApprovalModel';
+import {canEditShipmentOrder, orderExecutionView} from './feishuApprovalModel';
 import {externalApprovalNeedsPolling} from './externalApprovalModel';
 import {recordId} from './recordId';
 
 function shipmentBlock(shipment, order, config) {
-  if (!shipment.canSubmitForOrder) return '仅签单人本人可提交，请核对店铺权限和飞书账号绑定。';
+  if (!canEditShipmentOrder(shipment)) return '订单提交人或管理员可申请修改，请核对店铺权限和飞书账号绑定。';
   const approval = shipment.externalApproval;
   if (externalApprovalNeedsPolling(approval) || ['AUTHORIZED', 'APPLY_BLOCKED'].includes(approval?.applicationStatus))
     return approval.applicationMessage || '已有变更审批正在处理，请先在订单详情核对审批进度。';
@@ -24,8 +24,8 @@ function shipmentBlock(shipment, order, config) {
   return '';
 }
 
-// Keep the editor bound to the exact order and ERP version that the signer opened.
-export default function OrderEditRequest({context, api, DialogLayer, onClose, onSubmitted}) {
+// Keep the editor bound to the exact order and ERP version that the requester opened.
+export default function OrderEditRequest({context, requesterName, api, DialogLayer, onClose, onSubmitted}) {
   const {order, products, shipment} = context;
   const id = encodeURIComponent(order.id);
   const endpoint = 'orders/' + id + '/edit-approval';
@@ -45,10 +45,10 @@ export default function OrderEditRequest({context, api, DialogLayer, onClose, on
     <div className="drawer"><div className="modal-title"><h2>修改订单</h2><button onClick={onClose} aria-label="关闭">×</button></div>
       <div className="modal-body" role="status">正在核对订单和审批状态…</div></div>
   </DialogLayer>;
-  const execution = {...order,...shipment?.effectiveOrder,...orderExecutionView(order,shipment)};
+  const execution = {...order,submitterName:shipment?.submitterName||context.submitterName||order.submitterName,...shipment?.effectiveOrder,...orderExecutionView(order,shipment)};
   const approval = shipment ? shipment.externalApproval : check;
   const blockedReason = check.error || (shipment ? shipmentBlock(shipment,execution,check) :
-    check.canSubmit === true ? '' : check.blockedReason || '请核对签单人和原订单审批状态。');
+    check.canSubmit === true ? '' : check.blockedReason || '请核对修改权限和原订单审批状态。');
 
   async function submit(body) {
     let updated, result;
@@ -71,7 +71,7 @@ export default function OrderEditRequest({context, api, DialogLayer, onClose, on
       throw Error(result.message || result.applicationMessage || '申请尚未生效，请关闭后重新核对。');
     onSubmitted(updated, result);
   }
-  return <ApprovedOrderEdit order={execution} products={products} api={api} environment={check.environment}
+  return <ApprovedOrderEdit order={execution} requesterName={requesterName} products={products} api={api} environment={check.environment}
     shipment={shipment} approval={approval} canSubmit={!blockedReason} blockedReason={blockedReason}
     onClose={onClose} onSubmit={submit} DialogLayer={DialogLayer}/>;
 }

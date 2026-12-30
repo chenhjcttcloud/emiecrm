@@ -5,6 +5,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
+import java.util.HashMap;
+import java.util.List;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -48,6 +51,25 @@ class CrmRepositoryTest {
     }
     verify(rows, times(4)).getBinaryStream(1);
     verify(rows, never()).getString(anyInt());
+  }
+
+  @Test void reportReadsReuseOnlyMatchingRevisionsAndIsolateCallerChanges() throws Exception {
+    var db = reader();
+    when(rows.next()).thenReturn(true);
+    when(rows.getBinaryStream(1)).thenReturn(utf8("{\"revision\":1,\"orders\":[{}]}"),
+        utf8("{\"revision\":2,\"orders\":[]}"));
+    var revision = new HashMap<String, Object>();
+    revision.put("revision", "1");
+    when(jdbc.queryForList(eq("SELECT revision_value AS revision FROM state WHERE id=1"), any(Object[].class)))
+        .thenReturn(List.of(revision));
+    ((ArrayNode) db.reportState().path("orders")).removeAll();
+    var second = db.reportState();
+    assertEquals(1, second.path("orders").size());
+    ((ArrayNode) second.path("orders")).removeAll();
+    assertEquals(1, db.reportState().path("orders").size());
+    revision.put("revision", "2");
+    assertEquals(2, db.reportState().path("revision").asInt());
+    verify(rows, times(2)).getBinaryStream(1);
   }
 
   @Test void distinguishesAbsentRowsFromSqlNullAndJsonNull() throws Exception {

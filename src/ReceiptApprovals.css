@@ -5,7 +5,15 @@
 .receipt-approval-panel-heading p { margin: 9px 0 0; color: #8190a8; font-size: 12px; line-height: 1.6; }
 .receipt-approval-filters { padding: 0 22px 18px; }
 .receipt-approval-filters [role="status"] { color: #64748b; font-size: 12px; }
+.receipt-approval-filters .sales-toolbar-controls > label { flex: 1 1 192px; width: auto; }
+.receipt-date-range { display: flex; align-items: center; gap: 8px; color: #64748b; font-size: 12px; }
+.receipt-date-range .sales-inline-control:first-child { width: 206px; }
+.receipt-date-range .sales-inline-control:last-child { width: 148px; }
+.receipt-approval-filters [role="alert"] { color: #b42318; font-size: 12px; }
 @media (max-width: 760px) {
+  .receipt-approval-filters .receipt-date-range { width: 100%; flex-wrap: wrap; }
+  .receipt-approval-filters .receipt-date-range label { flex: 1 1 125px; }
+  .receipt-approval-filters .receipt-date-range label:first-child { flex-basis: 185px; }
   .receipt-approval-filters { padding: 0 12px 12px; }
   .receipt-approval-filters .sales-toolbar-controls { display: flex; flex-wrap: wrap; }
   .receipt-approval-filters .sales-toolbar-controls label { width: 100%; }

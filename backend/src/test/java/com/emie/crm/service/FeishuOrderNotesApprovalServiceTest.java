@@ -14,6 +14,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,9 +41,13 @@ class FeishuOrderNotesApprovalServiceTest {
   private ObjectNode shipment;
   private ObjectNode current;
   private String savedRequest;
+  private String creator = "sales";
+  private String adminRole = "管理员";
   private String salesDisplayName = "销售员";
   private OrderEditorService editor;
   private FeishuOrderNotesApprovalService service;
+  private record Audit(String user, String action, JsonNode details) {}
+  private final List<Audit> audits = new ArrayList<>();
   private final CrmRepository db = new CrmRepository(new JdbcTemplate() {
     @Override public int update(String sql, Object... args) {
       try {
@@ -58,13 +63,16 @@ class FeishuOrderNotesApprovalServiceTest {
   }, mapper) {
     @Override public JsonNode state(boolean lock) { return state.deepCopy(); }
     @Override public void state(JsonNode value) { state = value.deepCopy(); }
-    @Override public void audit(String user, String action, JsonNode details) {}
+    @Override public void audit(String user, String action, JsonNode details) {
+      audits.add(new Audit(user, action, details.deepCopy()));
+    }
     @Override public List<Map<String, Object>> rows(String sql, Object... args) {
+      if (sql.contains("order_number_reservations")) return List.of(Map.of("actor_name", creator, "order_id", "o1"));
       if (sql.contains("p.name AS user_name")) return List.of(
           Map.of("user_name", "sales", "display_name", salesDisplayName, "open_id", "ou_sales"),
           Map.of("user_name", "admin", "display_name", "管理员甲", "open_id", "ou_admin"),
           Map.of("user_name", "other", "display_name", "原发起人", "open_id", "ou_other"));
-      if (sql.contains("FROM users u")) return List.of(Map.of("role", "admin".equals(args[0]) ? "管理员" : "销售"));
+      if (sql.contains("FROM users u")) return List.of(Map.of("role", "admin".equals(args[0]) ? adminRole : "销售"));
       if (sql.contains("SELECT DISTINCT i.open_id")) return List.of(Map.of("open_id", "ou_" + args[1]));
       if (sql.contains(" AS applicant")) return List.of(Map.of("applicant", switch (args[1].toString()) {
         case "ou_admin" -> "管理员甲";
@@ -112,6 +120,17 @@ class FeishuOrderNotesApprovalServiceTest {
 
   private ObjectNode order() { return (ObjectNode) state.at("/orders/0"); }
 
+  private JsonNode auditAt(String stage) {
+    var matching = audits.stream().filter(a -> stage.equals(a.details().path("stage").asText())).toList();
+    assertEquals(1, matching.size(), "Expected one " + stage + " audit");
+    return matching.getFirst().details();
+  }
+
+  private JsonNode change(JsonNode detail, String field) {
+    for (var value : detail.path("changes")) if (field.equals(value.path("field").asText())) return value;
+    return fail("No audit change for " + field);
+  }
+
   private ObjectNode request() {
     var input = mapper.createObjectNode().put("confirmed", true).put("reason", "客户要求补充说明").put("note", "新的备注")
         .put("requestId", "approval-request-0001").put("baseOrderEtag", editor.notesContext(order(), false).etag());
@@ -129,7 +148,6 @@ class FeishuOrderNotesApprovalServiceTest {
   void onlyVerifiedApprovalUpdatesNotesExactlyOnceWithOrWithoutShipment(boolean shipped) {
     if (shipped) {
       shipment = mapper.createObjectNode().put("status", "SHIPPED").put("orderId", "o1");
-      order().put("owner", "管理员甲");
     }
     var baseline = state.deepCopy();
     var approval = original.deepCopy();
@@ -145,6 +163,7 @@ class FeishuOrderNotesApprovalServiceTest {
     assertThrows(ApiException.class, () -> service.submit("o1", request().put("requestId", "approval-request-0002"), submitter));
     assertEquals(baseline, state);
     assertTrue(current.path("confirmed").booleanValue());
+    assertEquals(shipped ? "ADMIN" : "ORDER_CREATOR", current.path("confirmedAs").asText());
     assertEquals(order().path("owner"), current.path("signerName"));
     assertTrue(current.path("form").toString().contains("客户要求补充说明"));
     assertTrue(current.path("form").toString().contains("订单备注"));
@@ -157,7 +176,7 @@ class FeishuOrderNotesApprovalServiceTest {
     var summary = service.sync("o1", sales);
     assertEquals("PENDING", summary.path("status").asText());
     assertEquals("原发起人", summary.path("originalApplicantName").asText());
-    assertEquals(order().path("owner"), summary.path("requestedBy"));
+    assertEquals(shipped ? "管理员甲" : "销售员", summary.path("requestedBy").asText());
     assertEquals(order().path("owner"), summary.path("signerName"));
     assertFalse(summary.path("canSubmit").asBoolean());
     assertFalse(summary.has("openId"));
@@ -217,6 +236,40 @@ class FeishuOrderNotesApprovalServiceTest {
     assertEquals("申请.png", order().at("/attachments/0/name").asText());
   }
 
+  @Test void notesAuditDistinguishesProposedAndAppliedChangesWithoutAttachmentLinks() {
+    var input = request();
+    service.submit("o1", input, admin);
+    service.submit("o1", input, admin);
+    var requested = auditAt("REQUESTED");
+    assertEquals("订单备注", order().path("note").asText());
+    service.sendQueued("o1");
+    when(client.instance("amendment")).thenReturn(instance("APPROVED"));
+    service.sync("o1", reader);
+    var count = audits.size();
+    service.sync("o1", reader);
+    assertEquals(count, audits.size());
+    var approved = auditAt("DECISION");
+    assertEquals("APPLIED", approved.path("applicationStatus").asText());
+    for (var detail : List.of(requested, approved)) {
+      assertEquals("ORDER_NOTES_APPROVAL", detail.path("type").asText());
+      assertEquals("ADMIN", detail.path("confirmedAs").asText());
+      assertEquals("客户要求补充说明", detail.path("reason").asText());
+      var note = change(detail, "note");
+      assertEquals("订单备注", note.path("before").asText());
+      assertEquals("新的备注", note.path("after").asText());
+      var file = change(detail, "attachments").at("/after/0");
+      assertEquals("申请.png", file.path("name").asText());
+      assertEquals(12, file.path("reference").asText().length());
+      assertEquals(2, file.size());
+    }
+    for (var entry : audits) {
+      assertFalse(entry.details().has("form"));
+      assertFalse(entry.details().toString().contains("/api/assets/"));
+      assertFalse(entry.details().toString().contains(asset));
+      assertTrue(entry.details().findValues("url").isEmpty());
+    }
+  }
+
   @Test void rejectionAndChangesSinceSubmissionNeverOverwriteTheOrder() {
     service.submit("o1", request(), sales);
     service.sendQueued("o1");
@@ -246,7 +299,7 @@ class FeishuOrderNotesApprovalServiceTest {
     var hidden = new Actor("sales", "销售", sales.permissions(), false, new ShopScope("sandbox", Set.of()));
     assertEquals(404, assertThrows(ApiException.class, () -> service.get("o1", hidden)).status());
     assertEquals(404, assertThrows(ApiException.class, () -> service.submit("o1", request(), hidden)).status());
-    for (var actor : List.of(previous, admin, reader)) {
+    for (var actor : List.of(previous, new Actor("admin","管理员",Set.of("business.read")), reader)) {
       assertFalse(service.get("o1", actor).path("canSubmit").asBoolean());
       assertEquals(403, assertThrows(ApiException.class, () -> service.submit("o1", request(), actor)).status());
     }
@@ -300,16 +353,16 @@ class FeishuOrderNotesApprovalServiceTest {
   @Test void identityChangesBeforeDispatchBlockBothReplaysAndTheWorker() {
     var input = request();
     service.submit("o1", input, sales);
-    salesDisplayName = "已改名";
+    creator = "other";
     assertEquals(403, assertThrows(ApiException.class, () -> service.submit("o1", input, sales)).status());
     assertEquals("STALE", service.sync("o1", reader).path("status").asText());
     assertEquals("订单备注", order().path("note").asText());
     verify(client, never()).create(anyString(), anyString(), anyString(), any(ArrayNode.class));
   }
 
-  @Test void signerIsCheckedAgainUnderTheOrderLock() throws Exception {
+  @Test void creatorIsCheckedAgainUnderTheOrderLock() throws Exception {
     when(client.definition("tpl")).thenAnswer(call -> {
-      order().put("owner", "管理员甲");
+      creator = "admin";
       return FeishuApprovalFixtures.definition();
     });
     assertEquals(403, assertThrows(ApiException.class, () -> service.submit("o1", request(), sales)).status());
@@ -317,14 +370,18 @@ class FeishuOrderNotesApprovalServiceTest {
     verify(client, never()).create(anyString(), anyString(), anyString(), any(ArrayNode.class));
   }
 
-  @Test void anAmbiguousSignerNameCannotBeClaimedByEitherAccount() {
-    salesDisplayName = "管理员甲";
-    order().put("owner", "管理员甲");
-    for (var actor : List.of(sales, admin)) {
-      assertFalse(service.get("o1", actor).path("canSubmit").asBoolean());
-      assertEquals(403, assertThrows(ApiException.class, () -> service.submit("o1", request(), actor)).status());
-    }
+  @Test void submitterCanOperateEvenWhenSignerHasAnotherAccount() {
+    order().put("owner", "原发起人");
+    assertTrue(service.get("o1", sales).path("canSubmit").asBoolean());
+    assertFalse(service.get("o1", previous).path("canSubmit").asBoolean());
+    assertEquals(403, assertThrows(ApiException.class, () -> service.submit("o1", request(), previous)).status());
     assertNull(current);
+  }
+
+  @Test void duplicateDisplayNamesDoNotGrantOtherAccountsAccess() {
+    salesDisplayName = "原发起人";
+    assertTrue(service.get("o1", sales).path("canSubmit").asBoolean());
+    assertFalse(service.get("o1", previous).path("canSubmit").asBoolean());
   }
 
   private void oldPendingSubmission() {
@@ -334,17 +391,16 @@ class FeishuOrderNotesApprovalServiceTest {
         .put("openId", "ou_other").put("instanceCode", "historical");
   }
 
-  @Test void oldApplicantAndAdminCannotResendAfterWithdrawalButSignerCanMakeANewApplication() {
+  @Test void oldApplicantCannotResendAfterWithdrawalButCreatorAndAdminCanMakeANewApplication() {
     oldPendingSubmission();
     var oldId = current.path("id");
     when(client.instance("historical")).thenReturn(instance("CANCELED").put("instance_code", "historical"));
     assertEquals("CANCELED", service.sync("o1", admin).path("status").asText());
-    for (var actor : List.of(previous, admin)) {
-      assertFalse(service.get("o1", actor).path("canSubmit").asBoolean());
-      assertEquals(403, assertThrows(ApiException.class, () -> service.submit("o1", request(), actor)).status());
-      assertEquals(403, assertThrows(ApiException.class,
-          () -> service.submit("o1", request().put("requestId", "approval-request-0002"), actor)).status());
-    }
+    assertFalse(service.get("o1", previous).path("canSubmit").asBoolean());
+    assertEquals(403, assertThrows(ApiException.class, () -> service.submit("o1", request(), previous)).status());
+    assertEquals(403, assertThrows(ApiException.class,
+        () -> service.submit("o1", request().put("requestId", "approval-request-0002"), previous)).status());
+    assertTrue(service.get("o1", admin).path("canSubmit").asBoolean());
     assertTrue(service.get("o1", sales).path("canSubmit").asBoolean());
     assertEquals("QUEUED", service.submit("o1", request().put("requestId", "approval-request-0002"), sales).path("status").asText());
     assertNotEquals(oldId, current.path("id"));
@@ -376,13 +432,124 @@ class FeishuOrderNotesApprovalServiceTest {
     return request;
   }
 
+  @Test void adminEditsUsingOwnFeishuIdentityAndPreservesCreatorAndOwner() {
+    order().put("orderNumber", "N2612290013");
+    var before = original.deepCopy();
+    var owner = order().path("owner");
+    var request = editRequest();
+    assertEquals("sales",service.getEdit("o1",admin).path("submitterName").asText());
+    service.submitEdit("o1",request,admin);
+    assertEquals("admin",current.path("requestedBy").asText());
+    assertEquals("ADMIN",current.path("confirmedAs").asText());
+    assertEquals("ou_admin",current.path("openId").asText());
+    assertEquals("ou_other",current.path("originalOpenId").asText());
+    assertEquals(24,order().path("total").asInt());
+    service.sendQueued("o1");
+    verify(client).create(eq("tpl"),eq("ou_admin"),anyString(),any(ArrayNode.class));
+    when(client.instance("amendment")).thenReturn(instance("APPROVED"));
+    var applied = service.syncEdit("o1",reader);
+    assertEquals("APPLIED",applied.path("applicationStatus").asText());
+    assertEquals("sales",applied.path("submitterName").asText());
+    assertEquals(owner,order().path("owner"));
+    assertEquals(34,order().path("total").asInt());
+    assertEquals(before,original);
+    var count = audits.size();
+    service.syncEdit("o1",reader);
+    service.submitEdit("o1",request,admin);
+    assertEquals(count, audits.size());
+    var requested = auditAt("REQUESTED");
+    var decision = auditAt("DECISION");
+    assertEquals("admin", audits.getFirst().user());
+    assertEquals(34, requested.at("/proposed/total").asInt());
+    assertFalse(requested.has("after"));
+    assertEquals(34, decision.at("/after/total").asInt());
+    assertFalse(decision.has("proposed"));
+    assertEquals("APPROVED", decision.path("status").asText());
+    assertEquals("APPLIED", decision.path("applicationStatus").asText());
+    for (var detail : List.of(requested, decision)) {
+      assertEquals("ORDER_EDIT_APPROVAL", detail.path("type").asText());
+      assertEquals("ADMIN", detail.path("confirmedAs").asText());
+      assertEquals("admin", detail.path("requestedBy").asText());
+      assertEquals("管理员", detail.path("requestRole").asText());
+      assertEquals("sales", detail.path("submitterAccount").asText());
+      assertEquals("客户追加商品", detail.path("reason").asText());
+      assertEquals("o1", detail.path("orderId").asText());
+      assertEquals("N2612290013", detail.path("orderNumber").asText());
+      assertFalse(detail.toString().contains("ou_admin"));
+      var items = change(detail, "items");
+      assertEquals(2, items.at("/before/0/qty").asInt());
+      assertEquals(3, items.at("/after/0/qty").asInt());
+      var amount = change(detail, "total");
+      assertEquals(24, amount.path("before").asInt());
+      assertEquals(34, amount.path("after").asInt());
+    }
+  }
+
+  @Test void rejectedAdminEditIsLoggedWithoutClaimingToHaveAppliedIt() {
+    service.submitEdit("o1", editRequest(), admin);
+    service.sendQueued("o1");
+    when(client.instance("amendment")).thenReturn(instance("REJECTED"));
+    service.syncEdit("o1", reader);
+    service.syncEdit("o1", reader);
+    var decision = auditAt("DECISION");
+    assertEquals("REJECTED", decision.path("status").asText());
+    assertEquals("NOT_APPLICABLE", decision.path("applicationStatus").asText());
+    assertFalse(decision.has("after"));
+    assertEquals(34, decision.at("/proposed/total").asInt());
+    assertEquals(24, order().path("total").asInt());
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"FAILED", "STALE"})
+  void dispatchFailureIsAuditedOnceEvenWhenAnotherReaderSyncs(String status) {
+    service.submitEdit("o1", editRequest(), admin);
+    if ("FAILED".equals(status)) {
+      when(client.create(eq("tpl"), eq("ou_admin"), anyString(), any(ArrayNode.class)))
+          .thenThrow(mock(FeishuApprovalClient.Rejected.class));
+    } else adminRole = "销售";
+    service.sendQueued("o1");
+    service.sendQueued("o1");
+    service.syncEdit("o1", reader);
+    var failed = auditAt(status);
+    assertEquals(status, failed.path("status").asText());
+    assertFalse(failed.has("after"));
+    assertEquals("admin", failed.path("requestedBy").asText());
+    assertEquals("管理员", failed.path("requestRole").asText());
+    assertEquals("o1", failed.path("orderId").asText());
+    assertNotEquals("APPLIED", failed.path("applicationStatus").asText());
+    assertEquals(24, order().path("total").asInt());
+  }
+
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void lossOfAdminRoleStopsQueueOrApplication(boolean beforeDispatch) {
+    service.submitEdit("o1",editRequest(),admin);
+    if (!beforeDispatch) {
+      service.sendQueued("o1");
+      when(client.instance("amendment")).thenReturn(instance("APPROVED"));
+    }
+    adminRole="销售";
+    var result=service.syncEdit("o1",reader);
+    assertEquals("STALE",result.path(beforeDispatch?"status":"applicationStatus").asText());
+    if (beforeDispatch) verify(client,never()).create(anyString(),anyString(),anyString(),any(ArrayNode.class));
+    assertEquals(24,order().path("total").asInt());
+  }
+
+  @Test void adminStillNeedsBindingAndShopVisibility() {
+    var hidden = new Actor("admin","管理员",sales.permissions(),false,new ShopScope("sandbox",Set.of()));
+    assertEquals(404,assertThrows(ApiException.class,()->service.getEdit("o1",hidden)).status());
+    var unbound = new Actor("unbound","管理员",sales.permissions());
+    assertFalse(service.getEdit("o1",unbound).path("canSubmit").asBoolean());
+    assertEquals(403,assertThrows(ApiException.class,()->service.submitEdit("o1",editRequest(),unbound)).status());
+    assertNull(current);
+  }
+
   @Test void verifiedEditIsAppliedOnceWithoutReplacingOriginalOrBookingCash() {
     var request = editRequest();
     var before = state.deepCopy();
     var baseline = original.deepCopy();
     assertTrue(service.getEdit("o1", sales).path("canSubmit").asBoolean());
-    assertFalse(service.getEdit("o1", admin).path("canSubmit").asBoolean());
-    assertThrows(ApiException.class, () -> service.submitEdit("o1", request, admin));
+    assertTrue(service.getEdit("o1", admin).path("canSubmit").asBoolean());
+    assertFalse(service.getEdit("o1", previous).path("canSubmit").asBoolean());
+    assertThrows(ApiException.class, () -> service.submitEdit("o1", request, previous));
     assertThrows(ApiException.class, () -> service.submitEdit("o1", request.deepCopy().put("paid", 0), sales));
     assertThrows(ApiException.class, () -> service.submitEdit("o1", request.deepCopy().put("confirmed", false), sales));
     var queued = service.submitEdit("o1", request, sales);
@@ -433,7 +600,7 @@ class FeishuOrderNotesApprovalServiceTest {
       case "paid" -> order().put("paid", 20);
       case "sku" -> ((ObjectNode) state.at("/products/0")).put("jstSku", "another");
       case "form" -> approved.put("form", "[]");
-      case "account" -> salesDisplayName = "新签单人";
+      case "account" -> creator = "other";
     }
     var before = state.deepCopy();
     when(client.instance("amendment")).thenReturn(approved);

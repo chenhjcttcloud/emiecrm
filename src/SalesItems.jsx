@@ -12,18 +12,20 @@ export default function SalesItems({api,Icon,DialogLayer,onOpenOrder,embedded=fa
  const[state,setState]=useState({key:'',loading:true,data:null,error:''}),[options,setOptions]=useState({owners:[],customers:[]});
  const request=useRef(0);
  useEffect(()=>{const timer=setTimeout(()=>setDebouncedQuery(query.trim()),240);return()=>clearTimeout(timer)},[query]);
+ const pendingQuery=query.trim()!==debouncedQuery;
  const requestKey=JSON.stringify({filters,q:debouncedQuery,page,pageSize,reload,revision});
  useEffect(()=>{
+  if(pendingQuery)return;
+  const controller=new AbortController();
   let active=true;const id=++request.current;setState({key:requestKey,loading:true,data:null,error:''});setSelected(null);
   const params=new URLSearchParams({...filters,q:debouncedQuery,page,pageSize});
-  api('sales/items?'+params).then(data=>{
+  api('sales/items?'+params,undefined,{signal:controller.signal}).then(data=>{
    if(!active||id!==request.current)return;
    if(!Array.isArray(data?.rows)||!data.summary||!Number.isSafeInteger(data.total)||!Number.isSafeInteger(data.page)||!Array.isArray(data.options?.owners)||!Array.isArray(data.options?.customers))throw Error('产品明细数据格式无效，请重试');
    setOptions(data.options);setState({key:requestKey,loading:false,data,error:''});
   }).catch(error=>{if(active&&id===request.current)setState({key:requestKey,loading:false,data:null,error:error.message||'产品明细加载失败，请重试'})});
-  return()=>{active=false};
- },[api,requestKey]);
- const pendingQuery=query.trim()!==debouncedQuery;
+  return()=>{active=false;controller.abort()};
+ },[api,requestKey,pendingQuery]);
  const loading=state.key!==requestKey||state.loading||pendingQuery;
  const data=!loading?state.data:null;
  const error=!loading&&state.key===requestKey?state.error:'';

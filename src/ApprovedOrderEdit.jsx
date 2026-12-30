@@ -28,7 +28,7 @@ export function OrderEditComparison({before, after, products = []}) {
   return <ChangeRows rows={rows}/>;
 }
 
-export default function ApprovedOrderEdit({order, products, shipment, approval, canSubmit, blockedReason,
+export default function ApprovedOrderEdit({order, requesterName, products, shipment, approval, canSubmit, blockedReason,
   onClose, onSubmit, DialogLayer, api, environment = shipment?.environment}) {
   const [items, setItems] = useState(() => order.items.map(({product,qty,price}, key) => ({key,product,qty,price})));
   const nextKey = useRef(order.items.length);
@@ -52,7 +52,7 @@ export default function ApprovedOrderEdit({order, products, shipment, approval, 
   const change = approvedOrderChange(order, items, freight, replacement);
   const problem = catalog.problem || (unavailable ? '部分商品已不可选，请移除或更换。' : change.problem);
   const preview = useChangeApprovalPreview(JSON.stringify([order.id, order.updated, order.items, order.total, order.paid,
-    order.freight, order.freeAmount, shipment?.editVersion, approval?.id, approval?.status, canSubmit, problem, items, freight, reason]));
+    order.freight, order.freeAmount, requesterName, shipment?.editVersion, approval?.id, approval?.status, canSubmit, problem, items, freight, reason]));
   const link = approvalInstanceUrl(approval?.instanceCode);
   const dismiss = () => {if (!busy) onClose()};
   function patch(index, values) {
@@ -65,7 +65,7 @@ export default function ApprovedOrderEdit({order, products, shipment, approval, 
     setError('');
     const body = {items:items.map(({product,qty,price}) => ({product,qty:Number(qty),price})),
       freight:change.freight, reason:reason.trim(), confirmed:true};
-    if (!await preview.preview({title:'确认订单修改', order, signerName:approval?.signerName, reason:body.reason, impact,
+    if (!await preview.preview({title:'确认订单修改', order, requesterName, signerName:approval?.signerName, submitterName:approval?.submitterName||order.submitterName, reason:body.reason, impact,
       children:<OrderEditComparison before={order} after={{...change, items:body.items}} products={products}/>})) return;
     setBusy(true);
     try {await onSubmit(body)}
@@ -79,7 +79,7 @@ export default function ApprovedOrderEdit({order, products, shipment, approval, 
       </div>
       <div className="modal-body">
         <div className="approved-edit-heading">
-          <strong>{orderNumber(order)} · {order.customer}</strong><span>签单人　{order.owner}</span>
+          <strong>{orderNumber(order)} · {order.customer}</strong><span>提交人　{approval?.submitterName||order.submitterName||'暂无建单记录'}</span>
         </div>
         {!canSubmit ? <>
           <p className="system-error" role="alert">{blockedReason || approval?.message || '当前订单暂时不能发起修改。'}</p>

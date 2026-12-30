@@ -43,13 +43,13 @@ class UploadTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                def post(order, headers=None):
+                def post(order, headers=None, mutation=False):
                     request_headers = {'Authorization': 'Bearer fixture-bearer', 'X-CRM-JST-Environment': 'sandbox',
                                        'Content-Type': 'application/json'}
                     if headers:
                         request_headers.update(headers)
-                    request = urllib.request.Request('http://127.0.0.1:' + str(server.server_port) + '/v1/orders',
-                                                     headers=request_headers, data=json.dumps([order]).encode())
+                    request = urllib.request.Request('http://127.0.0.1:' + str(server.server_port) + ('/v1/mutations' if mutation else '/v1/orders'),
+                                                     headers=request_headers, data=json.dumps(order if mutation or 'stage' in order else [order]).encode())
                     try:
                         response = urllib.request.urlopen(request, timeout=3)
                     except urllib.error.HTTPError as failure:
@@ -61,6 +61,32 @@ class UploadTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join()
+
+    def test_two_phase_gate_and_identity(self):
+        order = self.numbered_order()
+        order.update(shop_status='WAIT_BUYER_PAY', pay_amount=10)
+        hold = dict(stage='hold', order=order)
+        lookup = dict(stage='lookup', order=order)
+        paid = dict(order, shop_status='WAIT_SELLER_SEND_GOODS', pay=dict(amount=10, payment='账期挂账（非实收）'))
+        release = dict(stage='release', order=paid, oId=123)
+        with self.order_endpoint() as post, patch.object(gateway, 'upstream', side_effect=self.accepted_number) as upstream:
+            self.assertEqual(post(hold)[0], 403)
+            with patch.dict(os.environ, JST_ALLOW_PREAPPROVAL='1', JST_ALLOW_ORDER_CANCEL='1', JST_PREAPPROVAL_SHOPS=''):
+                self.assertEqual(post(hold)[0], 403)
+            with patch.dict(os.environ, JST_ALLOW_PREAPPROVAL='1', JST_ALLOW_ORDER_CANCEL='1', JST_PREAPPROVAL_SHOPS='1'):
+                self.assertEqual(post(dict(hold, order=dict(order, shop_id=2)))[0], 403)
+                self.assertEqual(post(lookup)[0], 409)
+                self.assertEqual(post(release)[0], 409)
+                self.assertEqual(post(dict(hold, order=dict(order, pay={})))[0], 400)
+                self.assertEqual(post(hold)[0], 200)
+                self.assertEqual(post(lookup)[0], 200)
+                self.assertEqual(post(hold)[0], 200)
+                self.assertEqual(post(paid)[0], 409)
+                self.assertEqual(post(dict(release, oId=999))[0], 409)
+                self.assertEqual(post(dict(release, order=dict(paid, receiver_name='changed')))[0], 409)
+                self.assertEqual(post(release)[0], 200)
+                self.assertEqual(post(release)[0], 200)
+                self.assertEqual(upstream.call_count, 2)
 
     def numbered_order(self, number='N2611260001', shop=1):
         return {**self.order, 'shop_id': shop, 'so_id': number, 'shop_status': 'WAIT_SELLER_SEND_GOODS'}
@@ -186,6 +212,18 @@ class UploadTests(unittest.TestCase):
     def mutation(self):
         return {'id': 'change-1', 'path': '/open/jushuitan/orderaddress/update',
                 'biz': {'shop_id': 1, 'o_id': 123, 'receiver_address': '测试地址'}}
+
+    def test_cancellation_only_does_not_enable_other_mutations(self):
+        body = {'id': 'cancel-1', 'path': '/open/jushuitan/orderbyoid/cancel',
+                'biz': {'o_ids': [123], 'cancel_type': '不需要了', 'remark': '客户取消'}}
+        with self.order_endpoint() as post, patch.dict(os.environ, {'JST_ALLOW_ORDER_CHANGE':'0','JST_ALLOW_ORDER_CANCEL':'0'}), patch.object(gateway, 'upstream', return_value={'code':0}) as upstream:
+            self.assertEqual(403, post(body, mutation=True)[0])
+            os.environ['JST_ALLOW_ORDER_CANCEL']='1'
+            self.assertEqual(403, post(self.mutation(), mutation=True)[0])
+            self.assertEqual(409, post(body, {'X-CRM-JST-Environment':'production'}, mutation=True)[0])
+            self.assertEqual(200, post(body, mutation=True)[0])
+            self.assertEqual(200, post(body, mutation=True)[0])
+            self.assertEqual(1,upstream.call_count)
 
     def test_mutation_replay_does_not_repeat_external_write(self):
         body = self.mutation()

@@ -3,6 +3,7 @@ services:
     extra_hosts:
       - "crm.emie.cn=${CRM_JST_BRIDGE_GATEWAY:?Set CRM_JST_BRIDGE_GATEWAY to the CRM Docker bridge gateway}"
     environment:
+      CRM_JST_PREAPPROVAL: ${CRM_JST_PREAPPROVAL:-false}
       CRM_JST_CREDIT_ACCOUNTING_MODE: ${CRM_JST_CREDIT_ACCOUNTING_MODE:-UNCONFIGURED}
       CRM_JST_GATEWAY_URL: https://crm.emie.cn:9002/_internal/jst
       CRM_JST_ENV: production
@@ -15,5 +16,8 @@ services:
     environment:
       JST_ENV: production
       JST_AUTO_REFRESH: ${JST_AUTO_REFRESH:-0}
+      JST_PREAPPROVAL_SHOPS: ${JST_PREAPPROVAL_SHOPS:-}
+      JST_ALLOW_PREAPPROVAL: ${JST_ALLOW_PREAPPROVAL:-0}
       JST_ALLOW_ORDER_UPLOAD: ${JST_ALLOW_ORDER_UPLOAD:-0}
+      JST_ALLOW_ORDER_CANCEL: ${JST_ALLOW_ORDER_CANCEL:-0}
       JST_ALLOW_ORDER_CHANGE: ${JST_ALLOW_ORDER_CHANGE:-0}

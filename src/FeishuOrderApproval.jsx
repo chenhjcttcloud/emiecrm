@@ -118,6 +118,7 @@ export function OrderListApprovalStatus({shipment, onReview, disabled, ...props}
   const status = orderListApprovalStatus(order, record, shipment);
   if (!status) return <ApprovalStatus {...props}/>;
   const badge = <Badge tone={status.tone}>{status.label}</Badge>;
+  if (status.title) return <span title={status.title}>{badge}</span>;
   if (!['变更待核对', '超收待财务核对'].includes(status.label) || !onReview) return badge;
   // Keep focus on the trigger while loading so the drawer can restore it on close.
   return <button type="button" className="order-review-trigger" aria-disabled={disabled} onClick={disabled ? undefined : onReview}

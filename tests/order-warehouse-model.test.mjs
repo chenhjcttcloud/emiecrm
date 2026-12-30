@@ -144,6 +144,10 @@ test('only ordinary domestic sales use credit routing and owner matches remain e
 test('credit push states show unknown and native waiting-payment honestly without booking money',()=>{
  const sale={...order,status:'已批准',total:12200,paid:0,approvalDraft:{...order.approvalDraft,creditFulfillment:true}};
  const original=structuredClone(sale);
+ const pending=creditPushView(sale,{status:'REJECTED',creditPush:{status:'PRE_APPROVAL',oId:20,message:'等待原单回查'}});
+ assert.match(pending.label,/审批预推/);
+ assert.equal(pending.approvalWarning,'');
+ assert.equal(pending.message,'等待原单回查');
  assert.match(creditPushView(sale,{creditPush:{status:'QUEUED'}}).label,/待自动推送/);
  assert.match(creditPushView(sale,{creditPush:{status:'BLOCKED',message:'请补店铺'}}).message,/请补店铺/);
  assert.match(creditPushView(sale,{creditPush:{status:'UNKNOWN'}}).label,/结果待核对/);
@@ -162,12 +166,12 @@ test('credit push states show unknown and native waiting-payment honestly withou
  assert.deepEqual(sale,original);
 });
 
-test('formal submission tracks ERP independently of Feishu outcome and retains the original ERP identity',()=>{
+test('new submissions wait for Feishu approval and historical ERP orders retain their identity',()=>{
  const sale={...order,status:'审批中',total:12200,paid:0,approvalDraft:{creditFulfillment:true}};
  const shipment={creditFulfillment:true,status:'ACCEPTED',nativeStatus:'WaitConfirm',soId:'CRM-original',oId:25};
- const queued=creditPushView(sale,{status:'SUBMITTING',creditPush:{status:'QUEUED',trigger:'ORDER_SUBMISSION',orderSubmissionId:'submit-1'}});
- assert.equal(queued.label,'待自动推送');assert.equal(queued.trigger,'ORDER_SUBMISSION');assert.equal(queued.orderSubmissionId,'submit-1');
- assert.doesNotMatch(queued.message,/审批通过后/);
+ const queued=creditPushView(sale,{status:'SUBMITTING',creditPush:{status:'WAITING_APPROVAL',trigger:'ORDER_SUBMISSION',orderSubmissionId:'submit-1'}});
+ assert.equal(queued.label,'等待飞书审批通过');assert.equal(queued.trigger,'ORDER_SUBMISSION');assert.equal(queued.orderSubmissionId,'submit-1');
+ assert.match(queued.message,/审批通过后/);
  const waiting=creditPushView(sale,{status:'PENDING'},shipment);assert.equal(waiting.label,'聚水潭待销售审核');assert.match(waiting.message,/尚未进入待财务审核/);assert.match(waiting.message,/需在聚水潭完成销售审核/);assert.match(waiting.message,/账期挂账已付不代表审核通过/);assert.equal(waiting.approvalWarning,'');
  const waitingFinance=creditPushView(sale,{status:'PENDING'},{...shipment,nativeStatus:'WaitFConfirm'});
  assert.equal(waitingFinance.label,'聚水潭待财务审核');assert.match(waitingFinance.message,/已客审，等待财务审核放行/);

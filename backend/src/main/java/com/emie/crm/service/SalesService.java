@@ -82,7 +82,7 @@ public class SalesService {
   }
 
   private Snapshot snapshot(Actor actor) {
-    var state = db.state(false);
+    var state = db.reportState();
     var hiddenIds = TaxOrderAccess.hiddenIds(state, actor);
     if (actor.canViewOverseasTax() && !actor.canDeclareOverseasTax())
       for (var order : state.path("orders"))
@@ -568,7 +568,7 @@ public class SalesService {
       result.put("scope", scope.metadata());
     }
     var stored = db.rows(TARGETS, key);
-    var state = db.state(false);
+    var state = db.reportState();
     if (!departmentOnly) owners.addAll(managedOwners(actor, stored, state));
     var configured = new HashMap<String, Map<String, Object>>();
     stored.forEach(row -> configured.put(row.get("owner").toString(), row));
