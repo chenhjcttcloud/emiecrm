@@ -1,3 +1,4 @@
+import DashboardRanks from './DashboardRanks';
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import Pagination from './Pagination';
 import {apiCacheScope} from './authApi';
@@ -147,6 +148,7 @@ export default function SalesDashboard({divisionsOnly=false,api,Icon,DialogLayer
      </div>
      {maxAmount===0&&<div className="dashboard-chart-empty">所选月份暂无销售订单金额，点击日期可查看明细。</div>}
     </section>
+    <DashboardRanks key={key} data={data} DialogLayer={DialogLayer} Icon={Icon}/>
    </div>
    <div className="dashboard-footnotes"><div><Icon name="cash" size={17}/><span>当前预收款余额 <strong>{dashboardMoney(data.summary.advanceBalance)}</strong><small>{data.shopRestricted?'客户余额跨店铺共享，不在此处显示':data.summary.advanceBalance===null?'签单人筛选下不分摊客户余额':'按当前客户余额统计，不随月份回溯'}</small></span></div><p>普通订单按创建日期归属；订单回款为截至当前的累计结算，后续补收会更新历史月份。</p></div>
    {data.warnings?.length>0&&<details className="dashboard-warnings"><summary>统计口径与数据提示（{data.warnings.length}）</summary><ul>{data.warnings.map((warning,index)=><li key={index}>{warning}</li>)}</ul></details>}

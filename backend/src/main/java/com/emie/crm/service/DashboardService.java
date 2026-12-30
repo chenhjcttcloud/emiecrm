@@ -338,6 +338,9 @@ public class DashboardService {
       if (uniqueNames.put(name, id) != null) ambiguous.add(name);
     }
     ambiguous.forEach(uniqueNames::remove);
+    boolean showItems = actor.permissions().contains("business.read") || actor.permissions().contains("order.items.read");
+    var products = new HashMap<String, JsonNode>();
+    if (showItems) for (var product : state.path("products")) products.put(product.path("id").asText(), product);
     var ordersById = new LinkedHashMap<String, JsonNode>();
     var filteredOrderIds = new HashSet<String>();
     var ownerOptions = new TreeSet<String>();
@@ -451,6 +454,13 @@ public class DashboardService {
       if (freight.signum() > 0) row.put("freight", decimalText(freight));
       row.put("outstanding", decimalText(outstanding)); row.put("settled", settled); row.put("source", order.path("source").asText());
       row.putAll(CreditFulfillmentView.fields(order, shipment, approvals.get(id)));
+      if (actor.canReadOrders()) row.put("note", order.path("note").asText(""));
+      if (showItems) {
+        var effective = shipment == null ? order : shipment.path("effectiveOrder");
+        var lines = SalesService.productRows(order, shipment, effective, null, products, false, new LinkedHashSet<>());
+        if (lines.isEmpty()) warnings.add("部分订单无有效商品金额明细，未计入产品销售额排行。");
+        row.put("items", lines);
+      }
       orderRows.add(row);
     }
     orderRows.sort(Comparator.<Map<String, Object>, String>comparing(r -> r.get("date").toString()).reversed()
@@ -550,6 +560,16 @@ public class DashboardService {
     result.put("options", Map.of("owners", ownerOptions, "customers", customers.values().stream()
         .map(c -> Map.of("id", c.path("id").asText(), "name", c.path("name").asText())).toList()));
     result.put("daily", dailyAmounts.entrySet().stream().map(e -> Map.of("date", e.getKey(), "amount", decimalText(e.getValue()), "count", dailyCounts.getOrDefault(e.getKey(), 0))).toList());
+    result.put("canRankProducts", showItems);
+    if (!actor.shopRestricted() && actor.permissions().contains("dashboard.targets.manage")) {
+      var amounts = new TreeMap<String, String>();
+      for (var target : targets) {
+        var name = Objects.toString(target.get("owner"), "");
+        if (target.get("amount") != null && scope.includes(name))
+          amounts.put(name, decimalText(new BigDecimal(target.get("amount").toString())));
+      }
+      result.put("rankingTargets", amounts);
+    }
     result.put("orders", orderRows); result.put("advanceReceipts", advanceRows); result.put("warnings", new ArrayList<>(warnings));
     result.put("fulfillmentExceptions", Map.of("count", fulfillmentExceptions.size(), "rows", fulfillmentExceptions));
     return result;
