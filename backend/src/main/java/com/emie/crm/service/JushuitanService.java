@@ -21,6 +21,7 @@ public class JushuitanService {
   private final TransactionTemplate tx;
   private final boolean sandbox;
   @Value("${CRM_FEISHU_APP_ID:}") private String feishuAppId = "";
+  @Value("${CRM_JST_CREDIT_ACCOUNTING_MODE:}") private String creditMode = "";
   private final WarehouseProductCatalog warehouseCatalog;
 
   public JushuitanService(CrmRepository db, JushuitanClient client, ObjectMapper mapper,
@@ -117,6 +118,10 @@ public class JushuitanService {
       boolean canConfirm = bound && isCreator;
       view.put("signerName", name).put("canSubmitForOrder", canConfirm)
           .put("canEditOrder", bound && (isCreator || FeishuChangeVerification.administrator(actor)));
+      view.put("canEditSalesItems",eligible && creator!=null && (isCreator || FeishuChangeVerification.administrator(actor)));
+      boolean settlement = "AWAITING_FUNDS".equals(record.at("/amendment/status").asText());
+      view.put("canContinueAmendment",eligible && record.at("/amendment/submitterConfirmed").booleanValue()
+          && (settlement ? actor.permissions().containsAll(Set.of("payment.write","order.approve")) : isCreator));
       OrderSubmitter.annotate(view, creator);
       if (view.path("externalDifference") instanceof ObjectNode diff) {
         boolean direct = JushuitanConfirmation.CONFIRM.equals(diff.path("approvalMode").asText());
@@ -875,7 +880,7 @@ public class JushuitanService {
     OrderSubmitter.requireOpenId(db, feishuAppId, orderId, actor.name());
   }
 
-  private enum ChangeSource { APPROVAL, AMENDMENT, ORDER_CREATOR }
+  private enum ChangeSource { APPROVAL, AMENDMENT, ORDER_CREATOR, CONFIRMED_EDIT }
 
   synchronized JsonNode change(String orderId, JsonNode input, Actor actor) {
     return change(orderId, input, actor, ChangeSource.APPROVAL);
@@ -884,9 +889,11 @@ public class JushuitanService {
   private JsonNode change(String orderId, JsonNode input, Actor actor, ChangeSource source) {
     boolean cancelCrm = source == ChangeSource.ORDER_CREATOR;
     actor.require("business.write");
-    if (!cancelCrm) actor.require("order.approve");
+    boolean directEdit = source == ChangeSource.CONFIRMED_EDIT;
+    if (directEdit) requireCreator(orderId,actor);
+    else if (!cancelCrm) actor.require("order.approve");
     require(client.configured(), "尚未配置聚水潭云端服务");
-    require(client.changesEnabled() || (cancelCrm && client.cancellationEnabled()), "订单变更服务尚未启用，请先开通接口权限并更新云端网关");
+    require(client.changesEnabled() || ((cancelCrm || directEdit) && client.cancellationEnabled()), "订单变更服务尚未启用，请先开通接口权限并更新云端网关");
     String kind = input.path("kind").asText();
     require(Set.of("ADDRESS", "REMARK", "CANCEL").contains(kind), "请选择收件信息、发货备注或取消订单；商品金额变更尚未开放");
     String reason = input.path("reason").asText().trim();
@@ -925,8 +932,11 @@ public class JushuitanService {
         : Set.of("WaitPay", "Question", "WaitConfirm", "WaitFConfirm");
     require(allowed.contains(upstreamStatus), "聚水潭当前状态不允许该变更，请先处理仓库流程");
     require(pages("/open/orders/out/simple/query", params.deepCopy(), "datas").isEmpty(), "订单已生成出库记录，请先核对仓库，不能直接变更");
-    if (cancelCrm) {
+    if (cancelCrm || directEdit) {
       var actual = orders.get(0);
+      if (directEdit)
+        require(actual.path("send_date").asText("").isBlank() && Set.of("WaitConfirm","WaitFConfirm","Question").contains(upstreamStatus)
+            && actual.path("wms_co_id").asLong()==record.at("/request/wms_co_id").asLong(), "原单已进入仓库流程或仓库已变化，不能换单");
       require(actual.path("so_id").equals(record.path("soId"))
           && actual.path("shop_id").asLong() == record.at("/request/shop_id").asLong()
           && pages("/open/orders/out/simple/query", params.deepCopy().put("archive", true), "datas").isEmpty(),
@@ -952,7 +962,14 @@ public class JushuitanService {
       var current = load(orderId, true);
       require(current != null && current.path("updatedAt").equals(record.path("updatedAt")) && !current.path("busy").asBoolean(), "订单已变化，请重新核对");
       JushuitanOrderAccess.requireShipment(current, actor);
-      if (source == ChangeSource.AMENDMENT) {
+      if (source == ChangeSource.AMENDMENT || directEdit) {
+        if (directEdit) {
+          require(current.at("/amendment/submitterConfirmed").booleanValue()
+              && current.at("/amendment/id").equals(record.at("/amendment/id")), "改单身份已变化");
+          verifyConfirmedEdit(db.state(true),current,current.path("amendment"),actor);
+          change.put("submitterConfirmed",true).put("operatorRole",actor.role())
+              .put("confirmationId",current.at("/amendment/confirmationId").asText());
+        }
         require("CANCEL".equals(kind) && "DRAFT".equals(current.at("/amendment/status").asText()),
             "已批准的关联换单已变化");
         if (current.at("/amendment/approval").isObject()) change.set("approval", current.at("/amendment/approval").deepCopy());
@@ -1117,30 +1134,151 @@ public class JushuitanService {
     return manualCancellation ? publicRecord(record) : cancelForAmendment(orderId, actor);
   }
 
+  /** Prepare the exact replacement without holding DB locks across network calls. */
+  ObjectNode prepareConfirmedEdit(JsonNode state, ObjectNode record, JsonNode before, ObjectNode effective,
+      JsonNode original, Actor actor, String reason) {
+    require(client.configured() && client.uploadsEnabled(), "请先启用聚水潭上传服务");
+    boolean manual = "CANCELLED".equals(record.path("status").asText());
+    require(manual || client.cancellationEnabled() || client.changesEnabled(), "聚水潭取消接口尚未启用，原单保持不变");
+    ObjectNode intent;
+    if (record.path("creditFulfillment").asBoolean()) {
+      requireAccounting();
+      intent = CreditReplacement.draft(mapper, state, record, before, effective, original, actor.name(), reason, sandbox);
+    } else {
+      var prior = record.path("request");
+      var input = JushuitanCreditPushPolicy.input(effective, state.path("products"));
+      input.put("shopId", prior.path("shop_id").asLong()).put("warehouseId", prior.path("wms_co_id").asLong());
+      var recipient = input.putObject("recipient");
+      RECIPIENT_FIELDS.forEach((k,v) -> recipient.set(k, prior.path(v)));
+      var old = record.path("soId").asText();
+      int revision = JushuitanOrderIdentity.isRevision(old) ? Integer.parseInt(old.substring(old.indexOf("-R")+2)) : 0;
+      String next = JushuitanOrderIdentity.createRevision(effective, revision+1);
+      var settled = effective.deepCopy().put("paid", effective.path("total").decimalValue());
+      var request = JushuitanOrderMapper.build(mapper, settled, state.path("products"), input, next, sandbox);
+      request.put("remark", prior.path("remark").asText(""));
+      for (String field : List.of("shop_buyer_id","lc_id","logistics_company"))
+        require(prior.path(field).equals(request.path(field)), "原单买家或物流资料不一致，不能直接修改");
+      var total = new java.math.BigDecimal(before.path("total").asText());
+      require(total.compareTo(prior.path("pay_amount").decimalValue())==0, "原单金额与发货快照不符");
+      intent = db.object().put("id","BG-"+UUID.randomUUID()).put("status","DRAFT").put("reason",reason)
+          .put("operator",actor.name()).put("createdAt",CrmRepository.now()).put("manualCancellation",manual)
+          .put("oldSoId",old).put("oldOId",record.path("oId").asLong()).put("newSoId",next)
+          .put("transferred",total).put("difference",settled.path("total").decimalValue().subtract(total));
+      intent.set("before",before.deepCopy()); intent.set("effectiveOrder",settled); intent.set("request",request);
+    }
+    intent.put("submitterConfirmed",true).put("operatorRole",actor.role()).put("originalUuid",original.path("uuid").asText());
+    intent.put("contractVersion", OrderEditorService.token(ExternalCreditChange.order(state,record.path("orderId").asText())));
+    validateSkus((ObjectNode)intent.path("request"));
+    CreditReplacement.requireUnused(client, mapper, intent);
+    if (manual) {
+      requireCancelledForReplacement(record,intent);
+      markOldOrderCancelled(intent);
+    }
+    return intent;
+  }
+
+  private void requireAccounting() {
+    require(JushuitanCreditPushPolicy.ACCOUNTING_MODE.equals(creditMode), "聚水潭账期挂账推送未启用，原单保持不变");
+  }
+
+  // Called only in the confirmation transaction after rechecking the actor, version, goods and current receipts.
+  void saveConfirmedEdit(ObjectNode record, ObjectNode intent, String confirmationId, Actor actor) {
+    String id=record.path("orderId").asText();
+    requireCreator(id,actor);
+    require(db.rows("SELECT order_id FROM jst_document_sales WHERE order_id=?",id).isEmpty()
+        && db.rows("SELECT order_id FROM jst_document_purchases WHERE order_id=?",id).isEmpty(),"已关联聚水潭单据，不能另行推送");
+    if (CreditReplacement.isCredit(intent)) CreditReplacement.requireTask(db,record);
+    require(intent.path("oldSoId").equals(record.path("soId")) && intent.path("oldOId").asLong()==record.path("oId").asLong(),
+        "原发货记录已变化，请重新核对");
+    if (record.path("externalApproval").isObject()) record.withArray("externalApprovalHistory").add(record.remove("externalApproval"));
+    intent.put("confirmationId",confirmationId);
+    record.set("amendment",intent);
+    event(record,"原提交人已确认商品修改，换单执行号 "+intent.path("newSoId").asText());
+    store(record);
+  }
+
+  private void verifyConfirmedEdit(JsonNode state, ObjectNode record, JsonNode amendment, Actor actor) {
+    String id=record.path("orderId").asText();
+    var order=ExternalCreditChange.order(state,id);
+    TaxOrderAccess.requireVisible(order,actor);
+    JushuitanOrderAccess.requireShipment(record,actor);
+    require("已批准".equals(order.path("status").asText()) && OrderEditorService.token(order).equals(amendment.path("contractVersion").asText())
+        && amendment.path("oldSoId").equals(record.path("soId")) && amendment.path("oldOId").asLong()==record.path("oId").asLong()
+        && !record.hasNonNull("externalApproval") && !record.hasNonNull("externalDifference"),"原单或收款已变化，不能继续换单");
+    var creator=OrderSubmitter.load(db,List.of(id)).get(id);
+    require(creator!=null && creator.account().equals(amendment.path("operator").asText()),"原提交人已变化，不能继续换单");
+    var confirmations=db.rows("SELECT payload FROM order_edit_confirmations WHERE id=? AND order_id=? AND actor_name=? AND status='CONFIRMED' FOR UPDATE",
+        amendment.path("confirmationId").asText(),id,creator.account());
+    require(confirmations.size()==1 && db.parse(confirmations.getFirst().get("payload").toString()).path("amendmentId").equals(amendment.path("id")),
+        "未找到原提交人的换单确认记录");
+    var approvals=db.rows("SELECT payload FROM feishu_order_approvals WHERE order_id=? AND status='APPROVED' FOR UPDATE",id);
+    require(approvals.size()==1,"原销售审批状态已变化");
+    var original=db.parse(approvals.getFirst().get("payload").toString());
+    require(original.path("uuid").equals(amendment.path("originalUuid")) && !original.hasNonNull("nativeModificationPending")
+        && !original.hasNonNull("cancelRequestedBy"),"原审批绑定或进度已变化");
+    FeishuOrderNotesApprovalService.requireNoPending(db,id);
+    requireNoPendingReceipt(id);
+    require(db.rows("SELECT order_id FROM jst_document_sales WHERE order_id=?",id).isEmpty()
+        && db.rows("SELECT order_id FROM jst_document_purchases WHERE order_id=?",id).isEmpty(),"已关联聚水潭单据，不能另行推送");
+    if (CreditReplacement.isCredit(amendment)) {
+      requireAccounting();
+      CreditReplacement.requireTask(db,record);
+    }
+  }
+
+  synchronized JsonNode dispatchConfirmedEdit(String id,String operation,Actor actor) {
+    var record=shipmentForActor(id,actor);
+    require(record!=null && operation.equals(record.at("/amendment/id").asText()) && record.at("/amendment/submitterConfirmed").booleanValue(),
+        "本次换单已变化，请重新核对");
+    if ("AWAITING_FUNDS".equals(record.at("/amendment/status").asText())) return publicRecord(record);
+    return continueAmendment(id,db.object().put("amendmentId",operation),actor);
+  }
+
   private JsonNode cancelForAmendment(String orderId, Actor actor) {
     var record = load(orderId, false);
     var amendment = (ObjectNode) record.path("amendment");
     var input = db.object().put("kind", "CANCEL").put("version", record.path("editVersion").asText(record.path("updatedAt").asText()))
         .put("reason", "关联变更单 " + amendment.path("id").asText());
-    var result = change(orderId, input, actor, ChangeSource.AMENDMENT);
+    boolean direct = amendment.path("submitterConfirmed").booleanValue();
+    var result = change(orderId, input, actor, direct ? ChangeSource.CONFIRMED_EDIT : ChangeSource.AMENDMENT);
     record = load(orderId, false); amendment = (ObjectNode) record.path("amendment");
+    if (!"DRAFT".equals(amendment.path("status").asText())) return publicRecord(record);
     if (result.path("change").path("status").asText().equals("CONFIRMED"))
       markOldOrderCancelled(amendment);
     else if (!result.path("change").path("status").asText().equals("REJECTED")) amendment.put("status", "WAIT_CANCEL");
-    var saved = record; tx.executeWithoutResult(s -> store(saved));
+    var saved = record; tx.executeWithoutResult(s -> {
+      db.lockState();
+      var current=load(orderId,true);
+      require(current.path("editVersion").equals(saved.path("editVersion")), "取消进度已变化，请重新核对");
+      store(saved);
+    });
     return publicRecord(record);
   }
 
+  public JsonNode continueAmendmentForActor(String id, JsonNode input, Actor actor) {
+    actor.require("business.read");
+    return shipmentResponse(continueAmendment(id, input, actor), actor);
+  }
+
   public synchronized JsonNode continueAmendment(String orderId, JsonNode input, Actor actor) {
-    actor.require("business.write"); actor.require("order.approve");
+    actor.require("business.write");
     var record = shipmentForActor(orderId, actor);
+    boolean direct = record!=null && record.at("/amendment/submitterConfirmed").booleanValue();
+    boolean credit = direct && CreditReplacement.isCredit(record.path("amendment"));
+    if (direct) {
+      actor.require("business.read");
+      require(record.at("/amendment/id").equals(input.path("amendmentId")), "请刷新后核对本次换单");
+      if ("AWAITING_FUNDS".equals(record.at("/amendment/status").asText())) {
+        actor.require("order.approve"); actor.require("payment.write");
+      } else requireCreator(orderId,actor);
+    } else actor.require("order.approve");
     requireNoExternalDifference(record);
-    require(record == null || !record.path("creditFulfillment").asBoolean(), "账期订单不能使用全款换单流程");
+    require(record == null || record.path("creditFulfillment").asBoolean()==credit, "账期订单不能使用全款换单流程");
     require(record != null && record.path("amendment").isObject(), "没有关联变更单");
     require(record.path("environment").asText().equals(sandbox ? "sandbox" : "production"), "订单环境不一致");
     require(!record.path("busy").asBoolean(), "正在处理，请先同步核对");
     var amendment = (ObjectNode) record.path("amendment");
-    if (!amendment.path("manualCancellation").asBoolean())
+    if (!amendment.path("manualCancellation").asBoolean() && !direct)
       require(client.changesEnabled(), "请先开通订单变更服务");
     reconcileCancelledAmendment(record);
     String stage = amendment.path("status").asText();
@@ -1148,16 +1286,34 @@ public class JushuitanService {
     if (input.path("abandon").asBoolean()) {
       require(stage.equals("DRAFT") && !Set.of("PENDING", "UNKNOWN").contains(record.path("change").path("status").asText()), "已取消或结果待核对的变更单不能放弃");
       amendment.put("status", "ABANDONED").put("executedBy", actor.name()); var abandoned = record;
-      tx.executeWithoutResult(s -> store(abandoned));
+      tx.executeWithoutResult(s -> {
+        db.lockState();
+        var current=load(orderId,true);
+        require(current!=null && !current.path("busy").asBoolean() && current.path("editVersion").equals(abandoned.path("editVersion"))
+            && current.path("updatedAt").equals(abandoned.path("updatedAt")), "变更进度已更新，无法放弃");
+        store(abandoned);
+      });
       return publicRecord(record);
     }
     if (stage.equals("DRAFT")) {
       require(client.uploadsEnabled(), "订单推送尚未启用");
-      return cancelForAmendment(orderId, actor);
+      if (!direct) return cancelForAmendment(orderId,actor);
+      if (credit) requireAccounting();
+      validateFrozenReplacement(amendment);
+      cancelForAmendment(orderId,actor);
+      record=shipmentForActor(orderId,actor);
+      amendment=(ObjectNode)record.path("amendment");
+      stage=amendment.path("status").asText();
+      if (!stage.equals("READY")) return publicRecord(record);
     }
-    if (stage.equals("WAIT_CANCEL")) return sync(orderId);
+    if (stage.equals("WAIT_CANCEL")) {
+      var synced=sync(orderId);
+      if (!direct || !"READY".equals(synced.at("/amendment/status").asText())) return synced;
+      return continueAmendment(orderId,input,actor);
+    }
     // Reconcile a previous upload before any retry. Identity and payload never change.
     if (Set.of("UNKNOWN", "SUBMITTING").contains(stage)) {
+      if (direct) return sync(orderId);
       sync(orderId);
       record = load(orderId, false);
       if (record.path("amendment").path("status").asText().equals("COMPLETE")) return publicRecord(record);
@@ -1166,7 +1322,8 @@ public class JushuitanService {
       require(Instant.now().toEpochMilli() - amendment.path("startedAt").asLong() > 300000, "推送结果待核对，至少五分钟后再核对并重试原单号");
     }
     require(client.uploadsEnabled(), "订单推送尚未启用");
-    if (amendment.path("difference").decimalValue().signum() != 0 && !amendment.has("settlement")) {
+    if (direct) require(Set.of("READY","AWAITING_FUNDS","FAILED").contains(stage),"换单状态无法继续，请先核对");
+    if (!credit && amendment.path("difference").decimalValue().signum() != 0 && !amendment.has("settlement")) {
       actor.require("payment.write");
       java.math.BigDecimal amount;
       try { amount = new java.math.BigDecimal(input.path("amount").asText()); }
@@ -1179,13 +1336,19 @@ public class JushuitanService {
           .put("amount", amendment.path("difference").decimalValue()).put("method", method).put("reference", reference)
           .put("operator", actor.name()).put("time", CrmRepository.now()));
     }
-    validateSkus(amendment.path("request").deepCopy());
+    if (direct) validateFrozenReplacement(amendment);
+    else validateSkus(amendment.path("request").deepCopy());
     requireCancelledForReplacement(record, amendment);
     var saved = record; var intent = amendment;
     tx.executeWithoutResult(s -> {
       JushuitanOrderAccess.requireOrder(db.state(true), orderId, actor);
       var current = load(orderId, true);
       require(current != null && current.path("updatedAt").equals(saved.path("updatedAt")) && !current.path("busy").asBoolean(), "变更单已由其他操作更新");
+      if (direct) {
+        require(current.path("editVersion").equals(saved.path("editVersion"))
+            && current.at("/amendment/id").equals(intent.path("id")), "换单进度已变化，请重新核对");
+        verifyConfirmedEdit(db.state(true),current,intent,actor);
+      }
       if (intent.has("settlement")) {
         var receipt = (ObjectNode) intent.path("settlement").deepCopy();
         receipt.put("order", orderId).put("customerId", intent.path("effectiveOrder").path("customerId").asText())
@@ -1196,7 +1359,8 @@ public class JushuitanService {
       intent.put("status", "SUBMITTING").put("executedBy", actor.name()).put("startedAt", Instant.now().toEpochMilli());
       saved.put("busy", true).put("startedAt", Instant.now().toEpochMilli()); store(saved);
     });
-    try {
+    if (credit) CreditReplacement.upload(client, mapper, amendment);
+    else try {
       var response = client.upload(mapper.createArrayNode().add(amendment.path("request")));
       JsonNode match = null;
       var rows = response.path("data").path("datas").isArray() ? response.path("data").path("datas") : response.path("datas");
@@ -1207,7 +1371,11 @@ public class JushuitanService {
         amendment.put("status", "FAILED").put("message", "新单被拒绝，请修复接口权限或商品状态后继续；已登记的差额不会重复记账");
       else amendment.put("status", "UNKNOWN").put("message", "新单结果待核对，禁止另建重复变更单");
     } catch (Exception e) { amendment.put("status", "UNKNOWN").put("message", "新单结果待核对，禁止另建重复变更单"); }
-    record.put("busy", false); tx.executeWithoutResult(s -> store(saved));
+    record.put("busy", false); tx.executeWithoutResult(s -> {
+      db.lockState();
+      var current=load(orderId,true);
+      if (current.path("editVersion").equals(saved.path("editVersion"))) store(saved);
+    });
     return sync(orderId);
   }
 
@@ -1236,12 +1404,24 @@ public class JushuitanService {
     require(oldOrders.size() == 1 && old.path("o_id").asLong() == oldOrderId
         && old.path("so_id").asText().equals(oldSoId) && (!old.hasNonNull("shop_id") || old.path("shop_id").asLong() == shopId)
         && old.path("status").asText().equals("Cancelled"), "旧订单尚未确认取消或不唯一，禁止推送新单");
+    if (amendment.path("submitterConfirmed").booleanValue())
+      require(old.path("send_date").asText("").isBlank() && old.path("shop_id").asLong()==shopId && old.path("wms_co_id").asLong()==record.at("/request/wms_co_id").asLong()
+          && JushuitanOrderDifference.detectWithCatalog(mapper,record,oldOrders,db::products,sandbox?"sandbox":"production")==null,
+          "已取消的原单店铺、仓库、商品或收货资料发生变化，请先核对");
     for (boolean archive : List.of(false, true))
       require(pages("/open/orders/out/simple/query", params.deepCopy().put("archive", archive), "datas").isEmpty(),
           "旧单有出库记录，需人工核对");
   }
 
+  private void validateFrozenReplacement(ObjectNode amendment) {
+    ObjectNode check=amendment.path("request").deepCopy();
+    validateSkus(check);
+    require(FeishuChangeVerification.sameFields(check,amendment.path("request")), "商品或物流资料变化，不能推送旧请求");
+    CreditReplacement.requireUnused(client,mapper,amendment);
+  }
+
   private void markOldOrderCancelled(ObjectNode amendment) {
+    if (CreditReplacement.isCredit(amendment)) { CreditReplacement.ready(amendment); return; }
     amendment.put("status", amendment.path("difference").decimalValue().signum() == 0 ? "READY" : "AWAITING_FUNDS");
   }
 
@@ -1267,6 +1447,10 @@ public class JushuitanService {
     var params = db.object().put("shop_id", amendment.path("request").path("shop_id").asLong());
     params.putArray("so_ids").add(amendment.path("newSoId").asText());
     var orders = pages("/open/orders/single/query", params, "orders");
+    if (CreditReplacement.isCredit(amendment)) {
+      if (CreditReplacement.reconcile(mapper,record,orders)) event(record,"账期换单已回查生效，实收不变");
+      return;
+    }
     if (orders.isEmpty()) return;
     if (orders.size() != 1) {
       amendment.put("conflict", true).put("message", "新单查询结果不唯一，请人工核对"); return;
@@ -1274,6 +1458,18 @@ public class JushuitanService {
     var actual = orders.get(0);
     if (!actual.path("so_id").asText().equals(amendment.path("newSoId").asText()) || actual.path("o_id").asLong() <= 0
         || !Set.of("WaitPay", "WaitConfirm", "WaitFConfirm", "Question", "Delivering", "Sent", "WaitOuterSent").contains(actual.path("status").asText())) return;
+    if (amendment.path("submitterConfirmed").booleanValue()) {
+      if (actual.path("o_id").asLong()==amendment.path("oldOId").asLong()
+          || (amendment.has("newOId") && actual.path("o_id").asLong()!=amendment.path("newOId").asLong())
+          || actual.path("shop_id").asLong()!=amendment.at("/request/shop_id").asLong()
+          || actual.path("wms_co_id").asLong()!=amendment.at("/request/wms_co_id").asLong()
+          || "WaitPay".equals(actual.path("status").asText())
+          || !JushuitanOrderDifference.canonical(mapper,actual,amendment.path("request"),true)
+             .equals(JushuitanOrderDifference.canonical(mapper,amendment.path("request"),amendment.path("request"),false))) {
+        amendment.put("conflict",true).put("message","新单身份、仓库或内容不符，请人工核对"); return;
+      }
+      amendment.set("oldRequest",record.path("request").deepCopy());
+    }
     if (!sameOrderContents(actual, amendment.path("request"))) {
       amendment.put("conflict", true).put("message", "新单商品或金额与变更单不一致，请人工核对"); return;
     }
@@ -1650,6 +1846,11 @@ public class JushuitanService {
       var current = load(orderId, true);
       if (current == null || !current.path("updatedAt").asText().equals(originalUpdatedAt)
           || !current.path("editVersion").asText().equals(originalEditVersion)) return current;
+      if (CreditReplacement.isCredit(record.path("amendment"))
+          && "COMPLETE".equals(record.at("/amendment/status").asText())
+          && !"COMPLETE".equals(current.at("/amendment/status").asText())) {
+        CreditReplacement.commitTask(db,(ObjectNode)db.state(true),record);
+      }
       OrderRevisionService.finishLinkedCancellation(db, record);
       store(record); return record;
     });

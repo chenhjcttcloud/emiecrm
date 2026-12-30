@@ -74,7 +74,18 @@ class UnsentOrderEditTest {
     record.set("proposedOrder", OrderEditorService.project(proposed, terms));
   }
 
-  @Test void keepsOriginalPushIdentityAndTheApprovedProductMappingsCanBeUsedByTheWorker() {
+  private void confirmAsCreator() {
+    record.put("source", "SUBMITTER_CONFIRMATION").put("status", "CONFIRMED")
+        .put("confirmedAs", "ORDER_CREATOR").put("requestedBy", "author").remove("instanceCode");
+    record.putObject("auditContext").put("submitterAccount", "author");
+  }
+
+  @ParameterizedTest @ValueSource(booleans = {true,false})
+  void keepsOriginalPushIdentityAndTheConfirmedProductMappingsCanBeUsedByTheWorker(boolean direct) {
+    if (direct) {
+      confirmAsCreator();
+      task.put("status", "FAILED").put("nextAttemptAt", Long.MAX_VALUE);
+    }
     var prior = task.deepCopy();
     var approval = original.deepCopy();
     UnsentOrderEdit.requireEditable(db, order, original, task, true);
@@ -82,8 +93,10 @@ class UnsentOrderEditTest {
     assertEquals(1, writes);
     assertEquals(approval, original);
     assertTrue(FeishuChangeVerification.sameFields(prior, record.path("previousCreditPush")));
-    for (String key : List.of("status", "nextAttemptAt", "soId", "approvalUuid", "submissionId", "attempted", "attempts"))
+    for (String key : List.of("soId", "approvalUuid", "submissionId", "attempted", "attempts"))
       assertEquals(prior.path(key), task.path(key));
+    assertEquals(direct ? "QUEUED" : "BLOCKED", task.path("status").asText());
+    assertEquals(0, task.path("nextAttemptAt").asLong());
     assertEquals("原仓库备注", task.at("/orderSnapshot/note").asText());
     assertEquals("OTHER", task.at("/input/items/0/skuId").asText());
     assertEquals("SKU-1", task.at("/input/items/1/skuId").asText());
@@ -110,7 +123,9 @@ class UnsentOrderEditTest {
     assertEquals("ACCEPTED", task.path("status").asText());
   }
 
-  @Test void laterEditRequiresThePreviousVerifiedApplication() {
+  @ParameterizedTest @ValueSource(booleans = {true,false})
+  void laterEditRequiresThePreviousVerifiedApplication(boolean direct) {
+    if (direct) confirmAsCreator();
     UnsentOrderEdit.apply(db, proposed, products, record);
     proposed = (ObjectNode) db.parse(proposed.toString());
     assertThrows(ApiException.class, () -> UnsentOrderEdit.requireEditable(db, proposed, original, task, true));
@@ -119,6 +134,14 @@ class UnsentOrderEditTest {
     UnsentOrderEdit.requireEditable(db, proposed, original, task, true);
     record.withObject("proposedOrder").put("total", 100);
     assertThrows(ApiException.class, () -> UnsentOrderEdit.requireEditable(db, proposed, original, task, true));
+  }
+
+  @Test void onlyTheVerifiedCreatorCanAuthorizeADirectQueueChange() {
+    confirmAsCreator();
+    for (var invalid : List.of(record.deepCopy().put("confirmed", false), record.deepCopy().put("confirmedAs", "ADMIN"),
+        record.deepCopy().put("requestedBy", "another"), record.deepCopy().put("instanceCode", "fake")))
+      assertThrows(ApiException.class, () -> UnsentOrderEdit.apply(db, proposed, products, invalid));
+    assertEquals(0, writes);
   }
 
   @ParameterizedTest @ValueSource(strings = {"SUBMITTING", "UNKNOWN", "ACCEPTED", "SHIPPED", "CANCELLED", "PAUSED"})
@@ -131,6 +154,7 @@ class UnsentOrderEditTest {
 
   @Test void blocksAttemptEvidenceWrongIdentityAndDocumentAssociations() {
     for (var unsafe : List.of(task.deepCopy().put("attempted", true), task.deepCopy().put("attempted", "false"),
+        task.deepCopy().put("preStage", "NEW"), task.deepCopy().put("preRequest", "frozen"),
         task.deepCopy().put("oId", 100), task.deepCopy().put("attemptId", "claim"),
         task.deepCopy().put("leaseUntil", Long.MAX_VALUE), task.deepCopy().put("policyVersion", 1),
         task.deepCopy().put("approvalUuid", "another"), task.deepCopy().put("environment", "production")))

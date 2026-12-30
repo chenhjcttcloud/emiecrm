@@ -30,8 +30,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Standalone CRM amendments share one serialized approval queue per order. Existing rows
- * without a kind are notes. Shipment-bound product edits use the ERP approval workflow. */
+/** Notes, historical Feishu edits and submitter-confirmed edits share a serialized journal.
+ * Rows without a kind are notes. Shipment-bound product edits use the ERP workflow. */
 @Service
 public class FeishuOrderNotesApprovalService {
   private static final Logger LOG = LoggerFactory.getLogger(FeishuOrderNotesApprovalService.class);
@@ -109,6 +109,7 @@ public class FeishuOrderNotesApprovalService {
 
   private ObjectNode editSummary(JsonNode record) {
     var result = OrderEditorService.project(record, PUBLIC);
+    if (record.hasNonNull("source")) result.put("source", record.path("source").asText());
     result.put("requestedBy", record.path("requesterDisplayName").asText(record.path("requestedBy").asText()));
     for (String key : List.of("beforeOrder", "proposedOrder", "productNames"))
       result.set(key, record.path(key).deepCopy());
@@ -124,14 +125,17 @@ public class FeishuOrderNotesApprovalService {
     ObjectNode result = history.isEmpty() ? db.object().put("status", "NONE") : (ObjectNode) history.remove(0);
     result.set("history", history);
     result.put("environment", environment);
-    OrderSubmitter.annotate(result, OrderSubmitter.load(db, List.of(id)).get(id));
-    result.put("canSubmit", false).put("signerName", FeishuChangeVerification.signerName(order));
+    var creator = OrderSubmitter.load(db, List.of(id)).get(id);
+    OrderSubmitter.annotate(result, creator);
+    result.put("canSubmit", false).put("canConfirm", false).put("signerName", FeishuChangeVerification.signerName(order));
     try {
       var context = editor.changeContext(order, false, true);
-      requireAccess(order, context.original(), actor);
-      verification.requireConfirmation(order, actor, true);
+      requireOrderAccess(order, context.original(), actor);
+      require(creator != null, "未找到可核实的建单记录，请联系管理员核对提交人");
+      boolean own = creator.account().equals(actor.name());
+      require(own || FeishuChangeVerification.administrator(actor), "仅原提交人或管理员可修改订单");
       require(!pending(read(LATEST, id)), "已有变更审批正在处理，请先在订单详情同步结果");
-      result.put("canSubmit", true);
+      result.put("canSubmit", true).put("canConfirm", own).put("baseOrderEtag", context.etag());
     } catch (ApiException blocked) {
       result.put("blockedReason", blocked.getMessage());
     }
@@ -175,11 +179,15 @@ public class FeishuOrderNotesApprovalService {
         : record.path("submittedBy").asText(record.path("requestedBy").asText());
   }
 
-  private void requireAccess(JsonNode order, JsonNode original, Actor actor) {
+  private static void requireOrderAccess(JsonNode order, JsonNode original, Actor actor) {
     actor.require("business.read");
     actor.require("business.write");
     TaxOrderAccess.requireVisible(order, actor);
     if (original.path("orderSnapshot").isObject()) TaxOrderAccess.requireVisible(original.path("orderSnapshot"), actor);
+  }
+
+  private void requireAccess(JsonNode order, JsonNode original, Actor actor) {
+    requireOrderAccess(order, original, actor);
     require(client.ready(order.path("type").asText()), "该订单类型的飞书审批尚未配置完成");
   }
 
@@ -200,9 +208,7 @@ public class FeishuOrderNotesApprovalService {
     return submit(id, input, actor, true);
   }
 
-  private JsonNode submit(String id, JsonNode input, Actor actor, boolean edit) {
-    actor.require("business.read");
-    actor.require("business.write");
+  private static void validateRequest(String id, JsonNode input, boolean edit) {
     require(BooleanNode.TRUE.equals(input.get("confirmed")), "请核对变更内容并由本人确认后提交");
     var fields = edit ? EDIT_FIELDS : FIELDS;
     require(input.isObject() && input.size() == fields.size(), "请提交完整的变更内容");
@@ -217,6 +223,73 @@ public class FeishuOrderNotesApprovalService {
       require(input.path("note").asText().length() <= 5000 && input.path("attachments").size() <= 10,
           "备注不能超过5000字，附件不能超过10张");
     }
+  }
+
+  /** The confirmation endpoint owns the preview. Recheck the creator, version and credit task
+   * under the state lock and commit terms, dispatch intent and audit in the same transaction. */
+  public ObjectNode confirmEdit(String id, JsonNode input, Actor actor) {
+    actor.require("business.read");
+    actor.require("business.write");
+    validateRequest(id, input, true);
+    String request = input.path("requestId").asText();
+    String hash = OrderEditorService.token(db.object().put("orderId", id).set("request", input));
+    return tx.execute(s -> {
+      var state = db.state(true);
+      var order = (ObjectNode) editor.requiredOrder(state, id, actor);
+      var creator = OrderSubmitter.load(db, List.of(id)).get(id);
+      if (creator == null || !creator.account().equals(actor.name()))
+        throw new ApiException(403, "仅原提交人可确认修改并推送订单");
+      var prior = read("SELECT payload FROM feishu_order_notes_approvals WHERE actor_name=? AND request_id=? FOR UPDATE",
+          actor.name(), request);
+      if (prior != null) {
+        if (!edit(prior) || !"CONFIRMED".equals(prior.path("status").asText())
+            || !hash.equals(prior.path("requestHash").asText()) || !"APPLIED".equals(prior.path("applicationStatus").asText()))
+          throw new ApiException(409, "该请求编号已用于其他变更，请刷新后重试");
+        return editSummary(prior);
+      }
+      requireNoPending(db, id);
+      var context = editor.changeContext(order, true, true);
+      requireOrderAccess(order, context.original(), actor);
+      requireVersion(context, input);
+      var record = db.object().put("id", "OEC-" + UUID.randomUUID()).put("orderId", id)
+          .put("requestHash", hash).put("baseOrderEtag", context.etag()).put("reason", input.path("reason").asText().strip())
+          .put("source", "SUBMITTER_CONFIRMATION").put("confirmed", true).put("confirmedAs", "ORDER_CREATOR")
+          .put("requestedBy", actor.name()).put("requesterDisplayName", creator.label())
+          .put("signerName", FeishuChangeVerification.signerName(order))
+          .put("originalInstanceCode", context.original().path("instanceCode").asText())
+          .put("status", "CONFIRMED").put("createdAt", CrmRepository.now());
+      prepareEdit(record, order, state.path("products"), input, context.original());
+      OrderChangeAudit.capture(db, actor, order, record, null, state.path("products"));
+      applyTerms(order, state.path("products"), record);
+      saveApplication(state, order, record);
+      record.put("message", JushuitanCreditPushPolicy.optedIn(order)
+          ? "订单修改已生效，已加入聚水潭推送队列" : "订单明细和应收已更新");
+      require(db.jdbc().update("""
+          INSERT INTO feishu_order_notes_approvals(id,order_id,actor_name,request_id,status,payload)
+          VALUES(?,?,?,?,'CONFIRMED',?)
+          """, record.path("id").asText(), id, actor.name(), request, db.encode(record)) == 1, "订单修改记录保存失败");
+      db.audit(actor.name(), "提交人确认修改订单：" + OrderNumbers.display(order), OrderChangeAudit.details(record, "CONFIRMED"));
+      return editSummary(record);
+    });
+  }
+
+  private ObjectNode prepareEdit(ObjectNode record, JsonNode order, JsonNode products, JsonNode input, JsonNode original) {
+    require(!JushuitanCreditPushPolicy.optedIn(order)
+        || environment.equals(original.path("creditPushEnvironment").asText()), "原审批与当前聚水潭环境不一致");
+    var candidate = ApprovedOrderEdit.propose(mapper, order, products, input, environment);
+    record.put("kind", "ORDER_EDIT").put("environment", environment);
+    record.set("beforeOrder", OrderEditorService.project(order, TERMS));
+    record.set("proposedOrder", OrderEditorService.project(candidate, TERMS));
+    record.set("productNames", productNames(products, order, candidate));
+    return candidate;
+  }
+
+  private JsonNode submit(String id, JsonNode input, Actor actor, boolean edit) {
+    actor.require("business.read");
+    actor.require("business.write");
+    validateRequest(id, input, edit);
+    String request = input.path("requestId").asText();
+    String reason = input.path("reason").asText().strip();
     String hash = OrderEditorService.token(db.object().put("orderId", id).set("request", input));
     var before = db.state(false);
     var order = editor.requiredOrder(before, id, actor);
@@ -248,13 +321,7 @@ public class FeishuOrderNotesApprovalService {
       record.put("requesterDisplayName", applicantName(record));
       if (edit) {
         var products = state.path("products");
-        require(!JushuitanCreditPushPolicy.optedIn(locked)
-            || environment.equals(original.path("creditPushEnvironment").asText()), "原审批与当前聚水潭环境不一致");
-        var candidate = ApprovedOrderEdit.propose(mapper, locked, products, input, environment);
-        record.put("kind", "ORDER_EDIT").put("environment", environment);
-        record.set("beforeOrder", OrderEditorService.project(locked, TERMS));
-        record.set("proposedOrder", OrderEditorService.project(candidate, TERMS));
-        record.set("productNames", productNames(products, locked, candidate));
+        var candidate = prepareEdit(record, locked, products, input, original);
         record.set("form", FeishuSalesApprovalForm.buildOrderEdit(mapper, definition, locked, candidate, products,
             reason, verification.ownerOpenId(locked, definition), false));
       } else {
@@ -524,15 +591,8 @@ public class FeishuOrderNotesApprovalService {
       return;
     }
     if (edit(record)) {
-      var proposed = record.path("proposedOrder");
-      for (String key : List.of("items", "freight", "total")) order.set(key, proposed.path(key).deepCopy());
-      // The original row discounts remain in the original approval snapshot. New lines use net unit prices.
-      if (order.at("/approvalDraft/discounts").isArray()) {
-        var discounts = order.withObject("approvalDraft").putArray("discounts");
-        order.path("items").forEach(ignored -> discounts.add(0));
-      }
       try {
-        UnsentOrderEdit.apply(db, order, state.path("products"), record);
+        applyTerms(order, state.path("products"), record);
       } catch (ApiException changed) {
         record.put("applicationStatus", "STALE").put("message", changed.getMessage() + "，原变更未应用，请重新核对");
         return;
@@ -543,6 +603,21 @@ public class FeishuOrderNotesApprovalService {
       if (!order.path("attachments").isEmpty() || !record.path("attachments").isEmpty())
         order.set("attachments", record.path("attachments").deepCopy());
     }
+    saveApplication(state, order, record);
+  }
+
+  private void applyTerms(ObjectNode order, JsonNode products, ObjectNode record) {
+    var proposed = record.path("proposedOrder");
+    for (String key : List.of("items", "freight", "total")) order.set(key, proposed.path(key).deepCopy());
+    // The original row discounts remain in the original approval snapshot. New lines use net unit prices.
+    if (order.at("/approvalDraft/discounts").isArray()) {
+      var discounts = order.withObject("approvalDraft").putArray("discounts");
+      order.path("items").forEach(ignored -> discounts.add(0));
+    }
+    UnsentOrderEdit.apply(db, order, products, record);
+  }
+
+  private void saveApplication(JsonNode state, ObjectNode order, ObjectNode record) {
     order.put("updated", LocalDateTime.now(ZoneId.of("Asia/Shanghai")).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
     ((ObjectNode) state).put("revision", state.path("revision").asLong() + 1);
     db.state(state);

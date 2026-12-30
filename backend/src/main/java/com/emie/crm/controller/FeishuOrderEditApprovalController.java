@@ -25,7 +25,8 @@ public class FeishuOrderEditApprovalController {
 
   @PostMapping
   public ResponseEntity<?> submit(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest request) {
-    return response(approvals.submitEdit(id, body, auth.actor(request)));
+    auth.actor(request).require("business.write");
+    throw new com.emie.crm.common.exception.ApiException(409, "商品改单已改为提交人二次确认，请刷新后重新打开修改订单");
   }
 
   @GetMapping("/flow")

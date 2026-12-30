@@ -60,7 +60,7 @@ final class ApprovedOrderEdit {
       items.addObject().put("product", id).put("qty", qty.intValueExact()).put("price", price);
       subtotal = subtotal.add(qty.multiply(price));
     }
-    require(changed, "商品、数量、单价和运费均未变化，无需重新审批");
+    require(changed, "商品、数量、单价和运费均未变化，无需提交修改");
     var total = subtotal.setScale(2, RoundingMode.HALF_UP).add(freight).subtract(discount);
     require(total.signum() > 0 && total.compareTo(MAX) <= 0, "修改后订单金额须大于零且不超过999999999999.99");
     require(total.compareTo(paid) >= 0, "修改后应付金额低于实际已收金额，请先核对退款");

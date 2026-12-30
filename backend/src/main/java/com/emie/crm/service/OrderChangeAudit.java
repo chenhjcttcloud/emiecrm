@@ -109,7 +109,19 @@ final class OrderChangeAudit {
       String orderId = record.path("orderId").asText();
       String operator = operation.path("executedBy").asText(operation.path("operator").asText());
       ObjectNode detail;
-      if (operation.path("cancelCrm").asBoolean() && "ORDER_CREATOR".equals(operation.path("confirmedBy").asText())) {
+      if (operation.path("submitterConfirmed").booleanValue()) {
+        var order = record.path("snapshot");
+        boolean completed = "COMPLETE".equals(status);
+        detail=db.object().put("orderNumber",OrderNumbers.display(order)).put("stage",stage)
+            .put("confirmedAs","ORDER_CREATOR").put("actionKind",amendment?"AMEND":"CANCEL")
+            .put("actionLabel",amendment?"提交人确认商品换单":"换单时取消旧发货单")
+            .put("requestedBy",operation.path("operator").asText()).put("submitterAccount",operation.path("operator").asText())
+            .put("requestRole",operation.path("operatorRole").asText()).put("reason",operation.path("reason").asText())
+            .put("confirmationId",operation.path("confirmationId").asText());
+        detail.set("before",scope(order));
+        if (amendment && completed) execution(detail,order,operation.path("before"),operation.path("effectiveOrder"));
+        if (amendment) detail.setAll(project(operation,List.of("oldOId","newOId")));
+      } else if (operation.path("cancelCrm").asBoolean() && "ORDER_CREATOR".equals(operation.path("confirmedBy").asText())) {
         var order = record.path("snapshot");
         detail = db.object().put("orderNumber",OrderNumbers.display(order)).put("stage",stage)
             .put("confirmedAs","ORDER_CREATOR").put("actionKind","CANCEL").put("requestedBy",operator)

@@ -21,6 +21,8 @@ const ready={orderId:'ready-order',soId:'simulated-ready',oId:124,status:'ACCEPT
  canSubmitForOrder:true,signerName:'销售甲',submitterName:'建单乙',request:{receiver_name:'客户甲',receiver_mobile:'13800000000',
  receiver_state:'浙江省',receiver_city:'杭州市',receiver_district:'西湖区',receiver_address:'测试路1号',shop_id:1,wms_co_id:2,remark:'原发货备注',items:[{sku_id:'sku-1'}]}};
 const actionPath='jst/orders/ready-order/external/approval';
+const editPath='orders/ready-order/edit-confirmation';
+let editPlan = null, editError = null;
 const recheckPath='jst/orders/ready-order/sync',recheckResults=[];
 const confirmationPath='jst/orders/ready-order/external/confirm',confirmationResults=[];
 const draftSummary={status:'NONE',canSubmit:true,signerName:'销售甲',submitterName:'建单乙'};
@@ -63,8 +65,13 @@ try{
     return route.fulfill({contentType:'image/png',body:original});
    }
    if(path==='jst/shops'&&!responses.me.permissions.includes('order.approve'))errors.push('普通业务账号请求审批人店铺');
-   if(path==='jst/warehouses')return send([{id:'2',name:'合成仓库'}]);
-   if(path==='jst/warehouse-products')return send({warehouseId:'2',items:[{skuId:'sku-1',qty:20}]});
+   if(path==='jst/warehouses')return send([{id:'2',name:'合成仓库'},{id:'3',name:'合成备用仓'}]);
+   if(path==='jst/warehouse-products')return send({warehouseId:url.searchParams.get('warehouseId'),items:[{skuId:'sku-1',qty:20},{skuId:'sku-2',qty:8}]});
+   if(path===editPath)return send({canSubmit:true,canConfirm:responses.me.name==='sales',submitterName:'建单乙',
+     environment:'sandbox',mode:ready.creditFulfillment?'CREDIT':'AMEND',cancelled:ready.status==='CANCELLED',willPush:true,
+     soId:ready.soId,warehouseId:ready.request.wms_co_id,baseOrderEtag:fixtureEditorContext(state,{orderId:ready.orderId}).orderEtag,
+     version:'edit-version',currentOrder:state.orders[3],...editPlan});
+   if(path==='orders/shipped-order/edit-confirmation')return send({canSubmit:false,blockedReason:'订单已有出库记录，请联系仓库核对'});
    if(path==='orders/editor-context'){
     const orderId=url.searchParams.get('orderId')||undefined;
     return send(fixtureEditorContext(state,{orderId,approval:approvals.find(a=>a.orderId===orderId),shipment:orderId===ready.orderId?ready:shipment}));
@@ -144,9 +151,19 @@ try{
    shipment.externalApproval={...shipment.externalApproval,status:'APPROVED',applicationStatus:'REVIEWED'};
    return send(shipment);
   }
-  if(path===actionPath+'/order'){
-   ready.externalApproval={id:'edit-ready',approvalMode:'ORDER_EDIT',instanceCode:'test-edit',status:'PENDING',applicationStatus:'PENDING',
-    reason:body.reason,beforeOrder:state.orders[3],proposedOrder:{items:body.items,freight:body.freight,total:215}};
+  if(path===editPath){
+   if(editError){const error=editError;editError=null;return route.fulfill({status:503,json:{error}})}
+   if(body.intent==='DRAFT'){
+    editPlan={proposalId:'proposal-1',requestedBy:'管理员乙',reason:body.reason,proposedOrder:{items:body.items,freight:body.freight,total:215}};
+    state.orders[3].editDraftBy='manager';
+    return send({status:'DRAFT'});
+   }
+   delete state.orders[3].editDraftBy;
+   editPlan=null;
+   return send({status:ready.creditFulfillment?'CONFIRMED':'AWAITING_FUNDS'});
+  }
+  if(path==='jst/orders/ready-order/amend/continue'){
+   ready.amendment.status='COMPLETE';
    return send(ready);
   }
   if(path===actionPath+'/shipment'){
@@ -171,6 +188,10 @@ try{
  });
  const button=(root,name)=>root.getByRole('button',{name,exact:true});
  const preview=page.getByRole('dialog',{name:'确认变更审批'});
+ const edit=page.getByRole('dialog',{name:'修改订单',exact:true});
+ const editPreview=page.getByRole('dialog',{name:'确认修改订单',exact:true});
+ const draftPreview=page.getByRole('dialog',{name:'确认保存修改方案',exact:true});
+ const checkEdit=button(edit,'核对修改内容');
  const confirm=button(preview,'确认提交飞书审批');
  async function checkPreview(trigger,expected,cancel='返回修改'){
   const before=writes.length;
@@ -402,17 +423,27 @@ try{
  ready.canSubmitForOrder=shipment.externalDifference.canSubmitForOrder=true;
  responses['jst/config'].uploadsEnabled=true;
  ready.creditFulfillment=false;
+ ready.canEditSalesItems=true;
  Object.assign(state.orders.find(row=>row.id===ready.orderId),{freight:12.35,total:112.35,paid:112.35});
  Object.assign(ready.request,{freight:12.35,pay_amount:112.35});
- Object.assign(state.products[0],{jstSku:'sku-1',enabled:true,source:'jushuitan'});
+ Object.assign(state.products[0],{jstSku:'sku-1',enabled:true,source:'jushuitan',jstEnvironment:'sandbox'});
  await page.reload();
  await openAction('ready-order','发货详情');
  await button(shipping,'变更商品与金额').click();
- await shipping.getByLabel(/变更原因/).fill('补发商品');
- await shipping.getByLabel(/数量/).fill('2');
- await shipping.getByText(/新单沿用运费 ¥ 12\.35/).waitFor();
- await checkPreview(request,['合成商品','2 件 × ¥100','¥ 112.35','¥ 212.35','差额 ¥ 100.00','合成仓库']);
- assert.equal(await shipping.getByLabel(/数量/).inputValue(),'2');
+ await edit.getByLabel('变更原因',{exact:true}).fill('补发商品');
+ await edit.getByLabel('数量',{exact:true}).fill('2');
+ await checkEdit.click();
+ assert.match(await editPreview.textContent(),/合成商品.*2 件.*112\.35.*212\.35.*补收.*100\.00/s);
+ await button(editPreview,'返回修改').click();
+ assert.equal(await edit.getByLabel('数量',{exact:true}).inputValue(),'2');
+ await button(edit,'取消').click();
+ assert.equal(writes.length,before,'从发货详情进入修改订单，撤回预览不写入');
+ await openAction('ready-order','发货详情');
+ await button(shipping,'申请更换发货仓库').click();
+ assert.equal(await shipping.getByLabel(/数量/).count(),0,'换仓审批不能修改商品');
+ await shipping.getByLabel(/变更原因/).fill('换仓发货');
+ await shipping.getByLabel(/新单发货仓库/).selectOption('3');
+ await checkPreview(request,['合成商品','1 件 × ¥100','¥ 112.35','合成备用仓']);
  await button(shipping,'放弃变更').click();
  await button(shipping,'取消发货订单').click();
  await shipping.getByLabel(/变更原因/).fill('已协商取消');
@@ -478,10 +509,13 @@ try{
  assert.equal(await panel.getByRole('button',{name:/预览/}).count(),0);
  assert.equal(await panel.locator('textarea').count(),0);
  assert.equal(writes.length,before+5,'只读账号仍能查看，刷新和查看不发起申请');
- // The unified editor routes shipment-bound orders to the right workflow, never to the draft API.
+ // The same preview opens for a creator and an administrator, but only the creator can dispatch.
  responses.me={name:'sales',role:'销售',displayName:'销售甲',permissions:['business.read','business.write']};
- state.products[0].jstEnvironment='sandbox';
- const edit=page.getByRole('dialog',{name:'修改订单',exact:true});
+ await page.reload();
+ await openAction('shipped-order','修改订单');
+ await edit.getByRole('alert').filter({hasText:'订单已有出库记录'}).waitFor();
+ assert.equal(await checkEdit.count(),0);
+ await button(edit,'关闭').click();
  for(const credit of [false,true]){
   ready.creditFulfillment=credit;
   if(credit){
@@ -496,23 +530,49 @@ try{
   assert.equal(await edit.getByLabel('运费',{exact:true}).isDisabled(),!credit);
   if(credit)await edit.getByLabel('运费',{exact:true}).fill('15');
   await edit.getByLabel('变更原因',{exact:true}).fill('增加数量');
-  const requestEdit=button(edit,'预览变更审批');
-  await checkPreview(requestEdit,['增加数量','合成商品',credit?'215.00':'212.35','本次申请人',responses.me.displayName,'提交人','建单乙']);
-  await requestEdit.click();await confirm.click();
+  const previewEdit=credit?draftPreview:editPreview;
+  await checkEdit.click();
+  const summary=await previewEdit.textContent();
+  for(const value of ['增加数量','合成商品',credit?'215.00':'212.35','本次操作人',responses.me.displayName,'提交人','建单乙'])
+   assert(summary.includes(value),value+' missing from '+summary);
+  assert.doesNotMatch(summary,/确认提交飞书审批/);
+  assert.equal(await button(previewEdit,'确认修改并推送').count(),0);
+  await button(previewEdit,credit?'保存并交原提交人确认':'确认换单，待处理差额').click();
   await edit.waitFor({state:'detached'});
   const request=writes.at(-1);
-  assert.equal(request.path,actionPath+(credit?'/order':'/shipment'));
-  assert.equal(request.body.version,'v2');
+  assert.equal(request.path,editPath);
+  assert.equal(request.body.version,'edit-version');
+  const prior={...state.orders[3]};delete prior.editDraftBy;
+  assert.equal(request.body.baseOrderEtag,fixtureEditorContext({...state,orders:[prior]},{orderId:ready.orderId}).orderEtag);
+  assert(request.body.requestId);
+  assert.equal(request.body.intent,credit?'DRAFT':'CONFIRM');
   assert.equal(request.body.confirmed,true);
   assert.equal(request.body.items[0].qty,2);
-  if(credit)assert.equal(request.body.freight,15);
-  else{
-   assert.equal(request.body.kind,'AMEND');assert.deepEqual(request.body.mappings,[{skuId:'sku-1'}]);
-  }
+  assert.equal(request.body.freight,credit?15:12.35);
  }
+ const managerPlan=editPlan;
+ assert.equal(state.orders[3].editDraftBy,'manager');
+ assert.equal(state.orders[3].total,112.35);
  delete ready.canEditOrder;
  ready.canSubmitForOrder=true;
  responses.me={name:'sales',role:'销售',displayName:'销售甲',permissions:['business.read','business.write']};
+ await page.reload();
+ await button(page,'改单待确认，查看订单 ready-order 的修改方案').click();
+ await edit.getByText(/管理员乙 保存了修改方案/).waitFor();
+ assert.equal(await edit.getByLabel('数量',{exact:true}).inputValue(),'2');
+ assert.equal(await edit.getByLabel('变更原因',{exact:true}).inputValue(),'增加数量');
+ await checkEdit.click();
+ await editPreview.getByText(/先取消聚水潭原单/).waitFor();
+ await button(editPreview,'返回修改').click();
+ await button(edit,'取消').click();
+ assert.equal(writes.length,before+7);
+
+ // The old Feishu approval can still be read and synchronized.
+ delete state.orders[3].editDraftBy;
+ editPlan=null;
+ ready.externalApproval={id:'edit-ready',approvalMode:'ORDER_EDIT',instanceCode:'test-edit',status:'PENDING',applicationStatus:'PENDING',
+  reason:managerPlan.reason,beforeOrder:state.orders[3],proposedOrder:managerPlan.proposedOrder};
+ await page.reload();
  await openAction('ready-order','变更审批');
  await panel.getByText('增加数量',{exact:false}).waitFor();
  await button(panel,'同步变更审批').click();
@@ -713,8 +773,72 @@ try{
  assert.equal(await panel.count(),0);
  assert.deepEqual(writes.slice(beforePrice+1),[recheck],'非本人或超收场景只能核对，不发送审批或确认请求');
 
- const previousWrites=writes.length;
  responses.me={name:'sales',role:'销售',displayName:'销售甲',permissions:['business.read','business.write']};
+ // Cancelled credit order: a stale Feishu proposal may prefill the editor, never dispatch automatically.
+ const beforeRepush=writes.length;
+ Object.assign(ready,{creditFulfillment:true,canSubmitForOrder:false,canEditSalesItems:true,status:'CANCELLED',
+  nativeStatus:'Cancelled',editVersion:'cancel-v1',signerName:'销售甲',submitterName:'建单乙',
+  externalApproval:{id:'old-edit',status:'APPROVED',approvalMode:'ORDER_EDIT',applicationStatus:'STALE'}});
+ delete ready.externalDifference;
+ delete ready.effectiveOrder;
+ delete ready.lastExternalObservation;
+ delete ready.shipments;
+ Object.assign(state.orders[3],order('ready-order'),{freight:0,paid:0});
+ Object.assign(state.products.find(p=>p.id==='p2'),{enabled:true,source:'jushuitan'});
+ editPlan={soId:'changed-after-editor-read'};
+ await page.reload();
+ await openAction('ready-order','修改订单');
+ await edit.getByRole('alert').filter({hasText:'发货仓库已变化'}).waitFor();
+ assert.equal(await checkEdit.count(),0);
+ await button(edit,'关闭').click();
+ editPlan={proposedOrder:{items:[{product:'p2',qty:1,price:100}],freight:0,total:100},reason:'同价更换商品'};
+ await openAction('ready-order','发货详情');
+ await button(shipping,'已在聚水潭取消，修改并重推').click();
+ await edit.getByText(/已带入上次未生效的修改/).waitFor();
+ await checkEdit.click();
+ assert.match(await editPreview.innerText(),/合成商品.*sku-1.*替换商品.*sku-2.*同价更换商品.*聚水潭原单已取消/s);
+ await page.keyboard.press('Escape');
+ await editPreview.waitFor({state:'detached'});
+ assert.equal(writes.length,beforeRepush);
+ await checkEdit.click();
+ editError='模拟回执超时';
+ await button(editPreview,'确认修改并推送').click();
+ await edit.getByText('模拟回执超时').waitFor();
+ assert.equal(writes.length,beforeRepush+1);
+ await checkEdit.click();
+ await button(editPreview,'确认修改并推送').click();
+ await edit.waitFor({state:'detached'});
+ assert.deepEqual(writes.at(-1),writes.at(-2),'同一确认重试使用相同请求号');
+ assert.equal(writes.at(-1).path,editPath);
+ assert.equal(writes.at(-1).body.items[0].product,'p2');
+ assert.equal(writes.at(-1).body.intent,'CONFIRM');
+ assert(!writes.at(-1).body.proposalId);
+
+ editPlan=managerPlan;
+ state.orders[3].editDraftBy='manager';
+ await page.reload();
+ await button(page,'改单待确认，查看订单 ready-order 的修改方案').click();
+ await checkEdit.click();
+ await button(editPreview,'确认修改并推送').click();
+ await edit.waitFor({state:'detached'});
+ assert.equal(writes.at(-1).body.proposalId,'proposal-1');
+ assert.equal(writes.at(-1).body.intent,'CONFIRM');
+ assert.equal(writes.at(-1).body.freight,15);
+ assert.equal(writes.length,beforeRepush+3);
+ ready.canContinueAmendment=true;
+ ready.amendment={id:'amend-1',status:'UNKNOWN',submitterConfirmed:true,before:{total:100},effectiveOrder:{total:215},difference:115};
+ await page.reload();
+ await openAction('ready-order','发货详情');
+ await button(shipping,'核对换单').click();
+ await shipping.getByText('关联变更单 · 已生效').waitFor();
+ assert.equal(writes.at(-1).path,'jst/orders/ready-order/amend/continue');
+ assert.equal(writes.at(-1).body.amendmentId,'amend-1');
+ assert.equal(writes.length,beforeRepush+4);
+ await button(shipping,'关闭').last().click();
+ await shipping.waitFor({state:'detached'});
+ delete ready.amendment;
+ delete ready.nativeStatus;
+ const previousWrites=writes.length;
  Object.assign(responses['jst/config'],{changesEnabled:false,cancellationEnabled:true});
  Object.assign(ready,{creditFulfillment:true,canSubmitForOrder:true,status:'ACCEPTED',editVersion:'cancel-v1',signerName:'销售甲'});
  delete ready.externalDifference;

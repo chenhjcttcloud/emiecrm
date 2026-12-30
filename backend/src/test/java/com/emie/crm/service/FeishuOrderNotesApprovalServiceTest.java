@@ -533,13 +533,71 @@ class FeishuOrderNotesApprovalServiceTest {
     assertEquals(24,order().path("total").asInt());
   }
 
-  @Test void adminStillNeedsBindingAndShopVisibility() {
+  @Test void adminCanDraftWithoutFeishuButCannotConfirmForOthersOrUseAnOutOfScopeShop() {
     var hidden = new Actor("admin","管理员",sales.permissions(),false,new ShopScope("sandbox",Set.of()));
     assertEquals(404,assertThrows(ApiException.class,()->service.getEdit("o1",hidden)).status());
     var unbound = new Actor("unbound","管理员",sales.permissions());
-    assertFalse(service.getEdit("o1",unbound).path("canSubmit").asBoolean());
+    assertTrue(service.getEdit("o1",unbound).path("canSubmit").asBoolean());
+    assertFalse(service.getEdit("o1",unbound).path("canConfirm").asBoolean());
+    assertEquals(403,assertThrows(ApiException.class,()->service.confirmEdit("o1",editRequest(),unbound)).status());
     assertEquals(403,assertThrows(ApiException.class,()->service.submitEdit("o1",editRequest(),unbound)).status());
     assertNull(current);
+  }
+
+  @Test void creatorConfirmationAppliesOnceAndAuditsWithoutFeishuOrCashMovement() {
+    var request = editRequest();
+    var baseline = original.deepCopy();
+    var info = service.getEdit("o1", sales);
+    assertTrue(info.path("canConfirm").asBoolean());
+    assertEquals(request.path("baseOrderEtag"), info.path("baseOrderEtag"));
+    var result = service.confirmEdit("o1", request, sales);
+    assertEquals("CONFIRMED", result.path("status").asText());
+    assertEquals("APPLIED", result.path("applicationStatus").asText());
+    assertEquals("SUBMITTER_CONFIRMATION", result.path("source").asText());
+    assertFalse(result.has("instanceCode"));
+    assertFalse(current.has("form"));
+    assertFalse(current.has("openId"));
+    service.sendQueued("o1");
+    service.syncEdit("o1", sales);
+    assertEquals(result.path("id"), service.confirmEdit("o1", request, sales).path("id"));
+    assertEquals(409, assertThrows(ApiException.class, () ->
+        service.confirmEdit("o1", request.deepCopy().put("freight", 3), sales)).status());
+    assertEquals(2, state.path("revision").asInt());
+    assertEquals(34, order().path("total").asInt());
+    assertEquals(7, order().path("paid").asInt());
+    assertEquals(baseline, original);
+    var detail = auditAt("CONFIRMED");
+    assertEquals("sales", detail.path("submitterAccount").asText());
+    assertEquals("ORDER_CREATOR", detail.path("confirmedAs").asText());
+    assertEquals(24, detail.at("/before/total").asInt());
+    assertEquals(34, detail.at("/after/total").asInt());
+    assertEquals(1, audits.size());
+    verifyNoInteractions(client);
+  }
+
+  @Test void directConfirmationRejectsStaleOrdersOtherActorsAndUnsafeRequests() {
+    var request = editRequest();
+    var before = state.deepCopy();
+    for (var actor : List.of(admin, previous, reader))
+      assertThrows(ApiException.class, () -> service.confirmEdit("o1", request, actor));
+    for (var invalid : List.of(request.deepCopy().put("confirmed", false), request.deepCopy().put("reason", ""),
+        request.deepCopy().put("paid", 0), request.deepCopy().put("baseOrderEtag", "old")))
+      assertThrows(ApiException.class, () -> service.confirmEdit("o1", invalid, sales));
+    shipment = mapper.createObjectNode().put("status", "ACCEPTED").put("orderId", "o1");
+    assertThrows(ApiException.class, () -> service.confirmEdit("o1", request, sales));
+    assertEquals(before, state);
+    assertNull(current);
+    assertTrue(audits.isEmpty());
+    verifyNoInteractions(client);
+  }
+
+  @Test void directConfirmationCannotOvertakeAnExistingNotesApproval() {
+    var edit = editRequest();
+    service.submit("o1", request(), sales);
+    assertFalse(service.getEdit("o1", sales).path("canConfirm").asBoolean());
+    assertThrows(ApiException.class, () -> service.confirmEdit("o1", edit, sales));
+    assertEquals("QUEUED", current.path("status").asText());
+    assertEquals(24, order().path("total").asInt());
   }
 
   @Test void verifiedEditIsAppliedOnceWithoutReplacingOriginalOrBookingCash() {

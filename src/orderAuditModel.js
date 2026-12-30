@@ -10,7 +10,7 @@ const outcomes = {
   APPLIED:'已生效', AUTHORIZED:'待执行', APPLY_BLOCKED:'待核对，未生效', STALE:'已失效',
   PENDING:'待生效', REVIEWED:'待仓库及财务跟进，未改订单'
 };
-const actions = {ADDRESS:'修改收货信息', REMARK:'修改发货备注', AMEND:'换单', CANCEL:'取消发货'};
+const actions = {ADDRESS:'修改收货信息', REMARK:'修改发货备注', AMEND:'换单', CANCEL:'取消发货', ORDER_EDIT:'修改订单'};
 const fields = {
   note:'备注', remark:'发货备注', status:'审批状态', items:'商品明细', freight:'运费',
   freightMode:'运费处理方式', total:'总金额', pay_amount:'应付金额', free_amount:'优惠金额', freeAmount:'优惠金额',
@@ -23,6 +23,8 @@ const lookup = (map,key) => Object.hasOwn(map,key) ? map[key] : '';
 export const auditField = field => lookup(fields,field) || field;
 
 export function auditStatus(detail) {
+  if (detail.confirmedAs === 'ADMIN_DRAFT' && detail.stage === 'REQUESTED') return '已代拟，待原提交人确认';
+  if (detail.actionKind === 'ORDER_EDIT' && detail.confirmedAs === 'ORDER_CREATOR' && detail.stage === 'EXECUTING') return '原提交人已确认，换单处理中';
   if (detail.stage === 'APPLICATION') return lookup(outcomes,detail.applicationStatus);
   if (detail.type === 'JST_SHIPMENT_CHANGE') {
     if (detail.crmResult === 'REVIEW') return '聚水潭已取消 · CRM 待确认作废';
@@ -46,7 +48,7 @@ function person(name,account) {
 }
 
 export function auditSummary(d) {
-  const identity = d.confirmedAs === 'ADMIN' ? '管理员' : d.confirmedAs === 'ORDER_CREATOR' ? '原提交人' : '';
+  const identity = d.confirmedAs === 'ADMIN_DRAFT' ? '管理员代拟' : d.confirmedAs === 'ADMIN' ? '管理员' : d.confirmedAs === 'ORDER_CREATOR' ? '原提交人' : '';
   const role = [...new Set([identity,d.requestRole || d.role].filter(Boolean))].join(' · ');
   const requester = person(d.requesterDisplayName,d.requestedBy);
   return [

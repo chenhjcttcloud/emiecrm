@@ -29,7 +29,8 @@ public class JushuitanExternalApprovalController {
 
   @PostMapping("/order")
   public Object submitOrderEdit(@PathVariable String id, @RequestBody JsonNode input, HttpServletRequest request) {
-    return approvals.submitOrderEdit(id, input, auth.actor(request));
+    auth.actor(request).require("business.write");
+    throw new com.emie.crm.common.exception.ApiException(409, "商品改单已改为提交人二次确认，请刷新后重新打开修改订单");
   }
 
   @PostMapping("/execute")

@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {activeBusinessOrders, approvalDetails, approvalDiscount, approvalDraftValues, approvalInstanceUrl, approvalLocksOrder, approvalSettings, approvalStatus, approvalTime,
-  canEditShipmentOrder, canCancelApprovedOrder, canCancelOrder, canDeleteOrder, canSubmitApproval, isApprovalOrder, isLegacyApprovedSettlement, isSalesApprovalOrder, isSettlementApprovalOrder, orderExecutionView, recipientAddressText, submissionProblem, visibleBusinessOrders} from '../src/feishuApprovalModel.js';
+  canEditShipmentOrder, canCancelApprovedOrder, canCancelOrder, canDeleteOrder, canSubmitApproval, isApprovalOrder, isLegacyApprovedSettlement, isSalesApprovalOrder, isSettlementApprovalOrder, orderExecutionView, orderListApprovalStatus, recipientAddressText, submissionProblem, visibleBusinessOrders} from '../src/feishuApprovalModel.js';
 
 const order = {id: '2026-11-00000001', type: '销售订单', status: '审批中'};
 const configured = {required: true, salesEnabled: true, salesCanSubmit: true};
@@ -311,6 +311,11 @@ test('only the submitter can cancel an approved unpaid credit order after ERP ca
  const approval={status:'APPROVED'},submitter={role:'销售',permissions:['business.read','business.write']};
  const shipment={status:'CANCELLED',nativeStatus:'Cancelled',creditFulfillment:true,oId:123,canSubmitForOrder:true};
  assert.equal(canCancelApprovedOrder(sale,approval,shipment,submitter),true);
+ const processing={...shipment,amendment:{submitterConfirmed:true,status:'UNKNOWN'}};
+ assert.equal(orderListApprovalStatus(sale,approval,processing).label,'换单待核对');
+ assert.equal(canCancelApprovedOrder(sale,approval,processing,submitter),false);
+ assert.equal(orderListApprovalStatus({...sale,editDraftBy:'manager'},approval,shipment).label,'原单已取消');
+ assert.equal(orderListApprovalStatus(sale,approval,shipment).label,'待确认作废');
  assert.equal(canCancelApprovedOrder(sale,approval,{...shipment,canEditOrder:true,canSubmitForOrder:false},{...submitter,role:'管理员'}),false);
  assert.equal(canCancelApprovedOrder({...sale,paid:1},approval,shipment,submitter),false);
  assert.equal(canCancelApprovedOrder(sale,approval,{...shipment,status:'SHIPPED'},submitter),false);

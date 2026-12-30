@@ -26,7 +26,7 @@
 
 普通国内销售单首次推送时，全款和账期流程都从已保存的订单读取 `freight`，缺省为 0 元。聚水潭的 `pay_amount` 和 `pay.amount` 均包含运费，`items[].amount` 只计商品金额。商品 1000 元、运费 20 元时，上传的运费为 20 元，应付为 1020 元，商品明细合计仍为 1000 元。账期挂账不产生 CRM 收款流水。
 
-运费随正式提交的快照冻结。已推送订单不会因升级被重推，重试仍使用原请求。全款换单沿用原运费，后续在聚水潭调整或免除运费需按原变更流程核对。
+运费随正式提交的快照冻结。已推送订单不会因升级被重推，重试仍使用原请求。原提交人确认[修改订单](ORDER-EDITOR.md#已批准销售订单的商品修改)后，系统核实原单取消及无出库，再用新执行号推送修改后的明细。全款换单沿用原运费，后续在聚水潭调整或免除运费需按原变更流程核对。
 
 ## CRM来源标签（2026-11-27）
 
@@ -192,7 +192,7 @@ CRM_JST_ENV=sandbox
 - POST /api/jst/orders/{CRM订单ID}/submit：shopId、recipient、按原明细排序的items[].skuId。
 - POST /api/jst/orders/{CRM订单ID}/sync：人工核对并检测聚水潭内容差异。
 - GET /api/jst/orders/{CRM订单ID}/external/history：需business.read，导出当前差异、原始订单、执行基线、历史及长期日志（含敏感业务信息）。
-- 在 `/api/jst/orders/{CRM订单ID}/external/approval` 下，`POST /submit` 处理单独的收件资料、备注等仍需审批的回传差异，`POST /shipment` 提交发货变更。两种提交均须在相应本人预览并确认后传入布尔值 `confirmed=true`。撤回后重新提交须传入上一笔变更审批 ID（`originalVersion`），保留原审批历史。`GET /flow` 查询飞书节点，`POST /sync` 同步审批状态。发货变更通过后，`POST /execute` 仅传 approvalId，按已核验的冻结内容执行。旧版直接变更及换单入口返回 409，提示刷新后送审。
+- 在 `/api/jst/orders/{CRM订单ID}/external/approval` 下，`POST /submit` 处理单独的收件资料、备注等仍需审批的回传差异，`POST /shipment` 提交发货变更。两种提交均须在相应本人预览并确认后传入布尔值 `confirmed=true`。撤回后重新提交须传入上一笔变更审批 ID（`originalVersion`），保留原审批历史。`GET /flow` 查询飞书节点，`POST /sync` 同步审批状态。发货变更通过后，`POST /execute` 仅传 approvalId，按已核验的冻结内容执行。旧版直接变更及换单入口返回 409。商品和金额修改使用订单的 edit-confirmation 接口，发货 AMEND 仅允许原商品换仓。
 - `POST /api/jst/orders/{CRM订单ID}/external/confirm` 在 `JST_CONFIRM` 模式只传 `id`、`fingerprint`、`version`，对应差异编号、指纹及当前发货记录的 editVersion。服务端回查聚水潭并按建单记录核对本人身份，只采纳最新匹配的版本。旧版全款审批已授权的记录仍传 reason，有实际差额时另传 amount（正数）、method 和 reference。两种路径均不调用 ERP 写入或付款接口。
 
 业务表jst_shipments与原state JSON分离，普通业务保存不会覆盖发货进度。

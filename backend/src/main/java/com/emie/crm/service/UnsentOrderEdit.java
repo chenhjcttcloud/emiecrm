@@ -42,24 +42,37 @@ final class UnsentOrderEdit {
 
     // A second edit must build on the last applied change. The original sales approval remains immutable.
     if (credit.hasNonNull("orderEditApprovalId")) {
-      var rows = db.rows("SELECT payload FROM feishu_order_notes_approvals WHERE id=? AND order_id=? AND status='APPROVED'"
+      var rows = db.rows("SELECT payload FROM feishu_order_notes_approvals WHERE id=? AND order_id=? AND status IN ('APPROVED','CONFIRMED')"
           + suffix, credit.path("orderEditApprovalId").asText(), id);
-      require(rows.size() == 1, "未找到上次生效的订单修改审批");
+      require(rows.size() == 1, "未找到上次生效的订单修改记录");
       var previous = db.parse(rows.getFirst().get("payload").toString());
-      require("ORDER_EDIT".equals(previous.path("kind").asText()) && "APPLIED".equals(previous.path("applicationStatus").asText())
+      require(authorized(previous) && "APPLIED".equals(previous.path("applicationStatus").asText())
+          && credit.path("orderEditApprovalId").equals(previous.path("id")) && id.equals(previous.path("orderId").asText())
           && originalApproval.path("instanceCode").equals(previous.path("originalInstanceCode"))
           && credit.path("submissionId").equals(previous.at("/previousCreditPush/submissionId"))
           && credit.path("soId").equals(previous.at("/previousCreditPush/soId"))
           && sameFields(previous.path("proposedOrder"), OrderEditorService.project(order, TERMS)),
-          "上次修改审批与当前待推单资料不一致，请先核对");
+          "上次修改记录与当前待推单资料不一致，请先核对");
     } else {
       require(JushuitanCreditPushPolicy.sameApprovedContents(originalApproval.path("orderSnapshot"), order),
           "待推单内容与原销售审批不一致，请先核对");
     }
   }
 
+  private static boolean authorized(JsonNode record) {
+    if (!"ORDER_EDIT".equals(record.path("kind").asText()) || !record.path("confirmed").booleanValue()
+        || record.path("id").asText().isBlank() || record.path("originalInstanceCode").asText().isBlank()) return false;
+    if ("CONFIRMED".equals(record.path("status").asText()))
+      return "SUBMITTER_CONFIRMATION".equals(record.path("source").asText()) && !record.hasNonNull("instanceCode")
+          && "ORDER_CREATOR".equals(record.path("confirmedAs").asText()) && !record.path("requestedBy").asText().isBlank()
+          && record.path("requestedBy").equals(record.at("/auditContext/submitterAccount"));
+    return "APPROVED".equals(record.path("status").asText()) && !record.path("instanceCode").asText().isBlank()
+        && !record.path("instanceCode").equals(record.path("originalInstanceCode"));
+  }
+
   private static void requireUnsent(JsonNode task, String id) {
     require(task != null && JushuitanCreditPushPolicy.isParallelJob(task)
+        && !task.has("preStage") && !task.hasNonNull("preRequest")
         && Set.of("WAITING_APPROVAL", "QUEUED", "BLOCKED", "FAILED").contains(task.path("status").asText())
         && task.path("attempted").isBoolean() && !task.path("attempted").booleanValue()
         && !task.path("upstreamAttempted").asBoolean() && !task.hasNonNull("oId") && !task.path("busy").asBoolean()
@@ -75,7 +88,7 @@ final class UnsentOrderEdit {
     require(sameFields(expected, task.path("input")), "推单资料与冻结订单不一致，请先核对店铺、仓库、收件信息和商品");
   }
 
-  /** Caller holds the state lock, verified the Feishu decision and rechecked requireEditable. */
+  /** Caller holds the state lock, verified the submitter or historical Feishu decision, and rechecked requireEditable. */
   static void apply(CrmRepository db, JsonNode order, JsonNode products, ObjectNode record) {
     if (!JushuitanCreditPushPolicy.optedIn(order)) return;
     String id = order.path("id").asText();
@@ -84,13 +97,11 @@ final class UnsentOrderEdit {
     var task = (ObjectNode) db.parse(rows.getFirst().get("payload").toString());
     requireUnsent(task, id);
     var snapshot = (ObjectNode) task.path("orderSnapshot");
-    require("ORDER_EDIT".equals(record.path("kind").asText()) && "APPROVED".equals(record.path("status").asText())
-        && record.path("confirmed").booleanValue() && !record.path("id").asText().isBlank()
+    require(authorized(record)
         && id.equals(record.path("orderId").asText()) && record.path("environment").equals(task.path("environment"))
-        && !record.path("instanceCode").asText().isBlank() && !record.path("instanceCode").equals(record.path("originalInstanceCode"))
         && sameFields(record.path("beforeOrder"), OrderEditorService.project(snapshot, TERMS))
         && sameFields(record.path("proposedOrder"), OrderEditorService.project(order, TERMS)),
-        "批准的修改与待推单内容不一致，请重新核对");
+        "确认的修改与待推单内容不一致，请重新核对");
     var previous = task.deepCopy();
     for (String key : List.of("items", "freight", "total")) snapshot.set(key, order.path(key).deepCopy());
     if (snapshot.at("/approvalDraft/discounts").isArray()) {
@@ -104,7 +115,11 @@ final class UnsentOrderEdit {
     var check = task.deepCopy();
     JushuitanCreditPushPolicy.validateIntent(check);
     require("QUEUED".equals(check.path("status").asText()), check.path("message").asText());
-    // Keep the original identity, retry schedule and frozen warehouse note, including a deliberate retry hold.
+    // Only a new explicit confirmation authorizes immediate dispatch. Historical approvals keep their retry schedule.
+    if ("CONFIRMED".equals(record.path("status").asText())) {
+      task.remove("missingFields");
+      task.put("status", "QUEUED").put("nextAttemptAt", 0).put("message", "提交人已确认修改，等待推送聚水潭");
+    }
     task.put("orderEditApprovalId", record.path("id").asText()).put("updatedAt", CrmRepository.now());
     require(db.jdbc().update("UPDATE jst_credit_pushes SET payload=?,updated_at=CURRENT_TIMESTAMP(3) WHERE order_id=?",
         db.encode(task), id) == 1, "原推单任务已变化，请重新核对");

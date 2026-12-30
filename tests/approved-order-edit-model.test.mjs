@@ -1,9 +1,21 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {approvedOrderChange, approvedOrderProducts} from '../src/approvedOrderEditModel.js';
+import {approvedOrderChange, approvedOrderProducts, editConfirmation, editContextProblem} from '../src/approvedOrderEditModel.js';
 
 const items = [{product:'p1', qty:1, price:'10.00'}];
 const order = {items, total:10, paid:0};
+
+test('编辑上下文与确认请求中的订单版本、取消状态、发货单和仓库必须一致',()=>{
+  const context = {orderEtag:'a',shipment:{creditFulfillment:true,status:'CANCELLED',soId:'old',request:{wms_co_id:12}}};
+  const check = {mode:'CREDIT',canSubmit:true,canConfirm:true,baseOrderEtag:'a',version:'v',currentOrder:order,
+    soId:'old',warehouseId:'12',cancelled:true};
+  assert.equal(editContextProblem(context, check),'');
+  for (const changed of [{baseOrderEtag:'b'},{warehouseId:34},{soId:'replaced'},{cancelled:false},{mode:'AMEND'}])
+    assert.match(editContextProblem(context,{...check,...changed}),/请刷新/);
+  assert.match(editContextProblem(context,{...check,canConfirm:undefined}),/无法确认/);
+  assert.match(editContextProblem({...context,referencesEtag:'catalog-1'},{...check,referencesEtag:'catalog-2'}),/资料已更新/);
+  assert.equal(editContextProblem(context,{canSubmit:false,blockedReason:'已出库'}),'已出库');
+});
 
 test('只提供当前环境启用且 SKU 唯一的商品', () => {
   const product = {id:'p1', source:'jushuitan', jstEnvironment:'sandbox', jstSku:'A', enabled:true};
@@ -22,7 +34,7 @@ test('编辑以当前执行金额为基准，商品汇总仅舍入一次，再�
   assert.equal(before.freeAmount, '0.10');
 });
 
-test('仅格式变化不能送审，替换等价商品、增删行、微调单价或清除运费可以送审', () => {
+test('仅格式变化不能确认，替换等价商品、增删行、微调单价或清除运费可确认', () => {
   const edit = lines => approvedOrderChange(order, lines, 0);
   assert.match(edit([{product:'p1',qty:'1',price:'010.000000'}]).problem, /请先修改/);
   assert.equal(edit([{...items[0],product:'p2'}]).problem, '');
@@ -31,6 +43,23 @@ test('仅格式变化不能送审，替换等价商品、增删行、微调单�
   assert.equal(approvedOrderChange({...order, items:[...items,...items], total:20},items,0).difference,-10);
   assert.deepEqual(approvedOrderChange({...order,freight:1,total:11},items,''),
     {goods:10,freight:0,freeAmount:0,total:10,difference:-1,changed:true,problem:''});
+});
+
+test('二次确认按原提交人身份和实际推送方式说明影响', () => {
+  const view = {mode:'CREDIT',willPush:true,canConfirm:true};
+  assert.match(editConfirmation(view,0).impact,/先取消聚水潭原单/);
+  assert.match(editConfirmation({...view,cancelled:true},0).impact,/原单已取消/);
+  for (const difference of [-10,0,10]) {
+    const credit = editConfirmation(view,difference);
+    assert.equal(credit.action,'确认修改并推送');
+    assert.doesNotMatch(credit.impact,/补收|退款/);
+    const full = editConfirmation({...view,mode:'AMEND'},difference);
+    assert.match(full.impact,difference > 0 ? /补收.*10\.00/ : difference < 0 ? /退款.*10\.00/ : /按修改后的明细推送/);
+    const draft = editConfirmation({...view,canConfirm:false},difference);
+    assert.match(draft.action,/交原提交人确认/);
+    assert.doesNotMatch(draft.impact,/先取消|补收|退款/);
+  }
+  assert.match(editConfirmation({...view,mode:'UNSENT',willPush:false},0).impact,/暂不推送/);
 });
 
 test('禁止空商品、分数数量、超额、超精度、无效优惠及非正总额', () => {

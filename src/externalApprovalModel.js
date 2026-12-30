@@ -48,7 +48,7 @@ export function externalApprovalLabel(approval){
  if(approval?.applicationStatus==='AUTHORIZED')return '已审批，待确认';
  if(approval?.applicationStatus==='APPLIED')return '已通过并同步到 CRM';
  if(approval?.applicationStatus==='APPLY_BLOCKED')return '已通过，应用待核对';
- if(approval?.applicationStatus==='STALE')return '审批内容已被后续修改替代';
+ if(approval?.applicationStatus==='STALE')return approval.approvalMode==='ORDER_EDIT'?'原修改未生效':'审批内容已被后续修改替代';
  return labels[approval?.status]||'待提交';
 }
 

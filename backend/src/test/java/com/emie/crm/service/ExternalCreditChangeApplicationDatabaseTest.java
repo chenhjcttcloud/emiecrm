@@ -939,4 +939,107 @@ class ExternalCreditChangeApplicationDatabaseTest {
     }
     verify(feishu,times(2)).create(anyString(),anyString(),anyString(),any());verifyNoInteractions(client);
   }
+
+  @ParameterizedTest @ValueSource(booleans = {false, true})
+  void creatorConfirmationCommitsTermsAndOriginalUnsentTaskExactlyOnce(boolean credit) throws Exception {
+    var state = FeishuApprovalFixtures.state();
+    ((ObjectNode) state.at("/products/0")).put("jstEnvironment", "sandbox");
+    var order = FeishuApprovalFixtures.order().put("status", "已批准").put("paid", 7);
+    if (credit) order.set("approvalDraft", new JushuitanCreditPushPolicyTest().order().path("approvalDraft"));
+    state.withArray("orders").add(order);
+    jdbc.update("DELETE FROM jst_shipments");
+    jdbc.update("UPDATE state SET payload=? WHERE id=1", db.encode(state));
+    registerCreator("author");
+    var originalApproval = (ObjectNode) approval.path("originalApprovalSnapshot");
+    originalApproval.set("orderSnapshot", order.deepCopy().put("status", "审批中"));
+    if (credit) {
+      JushuitanCreditPushPolicy.markSubmission(originalApproval, order, state.path("products"), "sandbox");
+      var task = JushuitanCreditPushPolicy.intentForSubmission(originalApproval, originalApproval.path("orderSnapshot"),
+          originalApproval.path("creditPushProducts"), "sandbox");
+      task.put("status", "BLOCKED").put("nextAttemptAt", Long.MAX_VALUE);
+      jdbc.update("INSERT INTO jst_credit_pushes(order_id,payload) VALUES('o1',?)", db.encode(task));
+    }
+    jdbc.update("UPDATE feishu_order_approvals SET payload=? WHERE order_id='o1'", db.encode(originalApproval));
+    var actor = new Actor("author", "销售", Set.of("business.read", "business.write"));
+    var feishu = mock(FeishuApprovalClient.class);
+    var business = new BusinessService(db, mock(AssetService.class));
+    var editor = new OrderEditorService(db, business, mock(FeishuSalesApprovalService.class), service, manager);
+    var notes = new FeishuOrderNotesApprovalService(db, editor, business, mock(AuthService.class),
+        mock(OrderScopeService.class), feishu, mapper, manager, mock(AsyncTaskExecutor.class));
+    var edits = new OrderEditConfirmationService(db, editor, notes, service, mapper, manager, "sandbox");
+    var admin = new Actor("admin", "管理员", actor.permissions());
+    var other = new Actor(order.path("owner").asText(), "销售", actor.permissions());
+    var initial = edits.get("o1", actor);
+    assertTrue(initial.path("canConfirm").asBoolean());
+    assertEquals(credit, initial.path("willPush").asBoolean());
+    var adminView = edits.get("o1", admin);
+    assertTrue(adminView.path("canSubmit").asBoolean());
+    assertFalse(adminView.path("canConfirm").asBoolean());
+    assertEquals("UNSENT", adminView.path("mode").asText());
+    assertEquals(403, assertThrows(ApiException.class, () -> edits.get("o1", other)).status());
+    var draft = OrderEditorService.project(adminView, List.of("baseOrderEtag", "version"))
+        .put("confirmed", true).put("requestId", "admin-draft-123456")
+        .put("intent", "DRAFT").put("reason", "客户变更数量").put("freight", 2);
+    draft.putArray("items").addObject().put("product", "p1").put("qty", 3).put("price", "12.555");
+    var direct = draft.deepCopy().put("intent", "CONFIRM").put("requestId", "creator-confirmation-12345");
+    assertEquals(403, assertThrows(ApiException.class, () -> edits.submit("o1", direct, admin)).status());
+    assertEquals(403, assertThrows(ApiException.class, () -> edits.submit("o1", direct, other)).status());
+    assertEquals("DRAFT", edits.submit("o1", draft, admin).path("status").asText());
+    assertEquals("DRAFT", edits.submit("o1", draft, admin).path("status").asText());
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM order_edit_confirmations WHERE status='DRAFT'", Integer.class));
+    assertEquals(state, db.state(false));
+    assertEquals(409, assertThrows(ApiException.class, () -> edits.submit("o1", direct, actor)).status());
+    var current = edits.get("o1", actor);
+    assertEquals("admin", current.path("requestedBy").asText());
+    assertFalse(current.path("proposalId").asText().isBlank());
+    assertEquals(39.67, current.at("/proposedOrder/total").asDouble());
+    ObjectNode request = direct.deepCopy().setAll(OrderEditorService.project(current, List.of("version", "proposalId")));
+    assertThrows(ApiException.class, () -> edits.submit("o1", request.deepCopy().put("confirmed", false), actor));
+    assertThrows(ApiException.class, () -> edits.submit("o1", request.deepCopy().put("paid", 0), actor));
+    new TransactionTemplate(manager).executeWithoutResult(s -> {
+      edits.submit("o1", request, actor);
+      s.setRollbackOnly();
+    });
+    assertEquals(state, db.state(false));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM audit", Integer.class));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM order_edit_confirmations WHERE status='DRAFT'", Integer.class));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_order_notes_approvals", Integer.class));
+    var gate = new CountDownLatch(1);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var jobs = List.of(edits, edits).stream().map(n -> pool.submit(() -> {
+        gate.await();
+        return n.submit("o1", request, actor);
+      })).toList();
+      gate.countDown();
+      for (var job : jobs) assertEquals("CONFIRMED", job.get(15, TimeUnit.SECONDS).path("status").asText());
+    }
+    assertEquals("CONFIRMED", edits.submit("o1", request, actor).path("status").asText());
+    assertEquals(409, assertThrows(ApiException.class, () -> edits.submit("o1", request.deepCopy().put("freight", 8), actor)).status());
+    assertFalse(edits.get("o1", actor).has("proposalId"));
+    notes.pollPending();
+    var result = notes.getEdit("o1", actor);
+    assertEquals("CONFIRMED", result.path("status").asText());
+    assertTrue(result.path("canConfirm").asBoolean(), result.toString());
+    assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM audit", Integer.class));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM order_edit_confirmations WHERE status='SUPERSEDED' AND actor_name='admin'", Integer.class));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM order_edit_confirmations WHERE status='CONFIRMED' AND actor_name='author'", Integer.class));
+    assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM feishu_order_notes_approvals WHERE status='CONFIRMED' AND instance_code IS NULL", Integer.class));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM receipts", Integer.class));
+    assertEquals(originalApproval, db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_approvals", String.class)));
+    assertEquals(2, db.state(false).path("revision").asInt());
+    assertEquals(39.67, db.state(false).at("/orders/0/total").asDouble());
+    assertEquals(7, db.state(false).at("/orders/0/paid").asInt());
+    if (credit) {
+      var task = db.parse(jdbc.queryForObject("SELECT payload FROM jst_credit_pushes WHERE order_id='o1'", String.class));
+      var previous = db.parse(jdbc.queryForObject("SELECT payload FROM feishu_order_notes_approvals", String.class))
+          .path("previousCreditPush");
+      assertEquals("BLOCKED", previous.path("status").asText());
+      assertEquals(previous.path("soId"), task.path("soId"));
+      assertEquals(previous.path("submissionId"), task.path("submissionId"));
+      assertEquals(39.67, task.at("/orderSnapshot/total").asDouble());
+      assertEquals("QUEUED", task.path("status").asText());
+      assertEquals(0, task.path("nextAttemptAt").asLong());
+    } else assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM jst_credit_pushes", Integer.class));
+    verifyNoInteractions(feishu, client);
+  }
 }

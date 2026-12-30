@@ -18,6 +18,25 @@
 .approved-edit-heading strong { color: #34466a; font-size: 14px; }
 .approved-order-edit .approval-lock-note,
 .approved-edit-hint { color: #49628c; font-size: 12px; }
+.approved-edit-proposal {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  color: #835314;
+  background: #fff7e6;
+  border-radius: 8px;
+  line-height: 1.6;
+}
+.sales-orders-table .order-edit-draft {
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 4px;
+  font: inherit;
+  font-size: 11px;
+  color: #89550f;
+  background: #fff3db;
+  cursor: pointer;
+}
+.sales-orders-table .order-edit-draft:hover { text-decoration: underline; }
 .approved-edit-item {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 100px 148px;

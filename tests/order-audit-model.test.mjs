@@ -30,6 +30,13 @@ test('聚水潭取消、CRM 作废与换单进度单独展示',()=>{
  assert.equal(auditStatus({stage:'APPLICATION',applicationStatus:'STALE'}),'已失效');
 });
 
+test('管理员代拟和原提交人确认分别记录，确认推送不代表已生效',()=>{
+ const detail={type:'ORDER_EXECUTION_CHANGE',actionKind:'ORDER_EDIT',confirmedAs:'ADMIN_DRAFT',stage:'REQUESTED'};
+ assert.equal(auditStatus(detail),'已代拟，待原提交人确认');
+ assert.equal(Object.fromEntries(auditSummary(detail))['操作角色'],'管理员代拟');
+ assert.equal(auditStatus({...detail,confirmedAs:'ORDER_CREATOR',stage:'EXECUTING'}),'原提交人已确认，换单处理中');
+});
+
 test('申请人、原提交人、执行人和审批同步账号分别检索',()=>{
  const entry={user:'飞书审批',action:'发货变更',details:{orderId:'order-abc',orderNumber:'N123',instanceCode:'X987',
    submitterName:'甲',submitterAccount:'account1',requesterDisplayName:'乙',requestedBy:'account2',

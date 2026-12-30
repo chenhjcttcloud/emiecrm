@@ -70,7 +70,7 @@ public class JushuitanController {
     throw new com.emie.crm.common.exception.ApiException(409, "请刷新发货详情，填写变更原因并提交飞书审批");
   }
   @PostMapping("/orders/{id}/amend/continue") public Object continueAmendment(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest req) {
-    return service.continueAmendment(id, body, auth.actor(req));
+    return service.continueAmendmentForActor(id, body, auth.actor(req));
   }
   @GetMapping("/orders/{id}/external/history") public Object externalHistory(@PathVariable String id,HttpServletRequest req) { return service.externalHistory(id,auth.actor(req)); }
   @PostMapping("/orders/{id}/external/confirm") public Object confirmExternal(@PathVariable String id, @RequestBody JsonNode body, HttpServletRequest req) {

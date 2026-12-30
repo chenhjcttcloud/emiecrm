@@ -5,7 +5,7 @@ import {useWarehouseProducts, WarehouseProductStatus} from './WarehouseProducts'
 import {approvalInstanceUrl, shippingWarehouseId} from './feishuApprovalModel';
 import {orderTotal, unitPriceMoney as money} from './orderMoney';
 import {orderNumber} from './orderNumber';
-import {approvedOrderChange, approvedOrderProducts} from './approvedOrderEditModel';
+import {approvedOrderChange, approvedOrderProducts, editConfirmation} from './approvedOrderEditModel';
 import './approvedOrderEdit.css';
 
 function itemText(item, products) {
@@ -28,20 +28,19 @@ export function OrderEditComparison({before, after, products = []}) {
   return <ChangeRows rows={rows}/>;
 }
 
-export default function ApprovedOrderEdit({order, requesterName, products, shipment, approval, canSubmit, blockedReason,
-  onClose, onSubmit, DialogLayer, api, environment = shipment?.environment}) {
-  const [items, setItems] = useState(() => order.items.map(({product,qty,price}, key) => ({key,product,qty,price})));
-  const nextKey = useRef(order.items.length);
-  const [freight, setFreight] = useState(order.freight ?? 0);
-  const [reason, setReason] = useState('');
+export default function ApprovedOrderEdit({order, requesterName, products, shipment, check, blockedReason,
+  onClose, onSubmit, DialogLayer, api}) {
+  const canSubmit = !blockedReason;
+  const proposal = check.proposedOrder?.items?.length ? check.proposedOrder : null;
+  const [items, setItems] = useState(() => (proposal || order).items.map(({product,qty,price}, key) => ({key,product,qty,price})));
+  const nextKey = useRef(Math.max(order.items.length,items.length));
+  const [freight, setFreight] = useState(proposal?.freight ?? order.freight ?? 0);
+  const [reason, setReason] = useState(proposal ? check.reason || '' : '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const replacement = Boolean(shipment && !shipment.creditFulfillment);
-  const impact = '审批通过前仍按当前订单执行，原审批和实际收款记录保留。' + (replacement
-    ? '通过后，请由有权限的同事在“发货详情”执行换单。运费不变，补收或退款需另行登记。'
-    : shipment ? '审批通过后，须核对聚水潭订单与获批内容一致，修改才会生效。'
-      : '审批通过并核对后，更新订单明细和应收金额。');
-  const warehouse = api && canSubmit ? shippingWarehouseId(order, shipment) : '';
+  const replacement = check.mode === 'AMEND';
+  const environment = check.environment || shipment?.environment;
+  const warehouse = api && canSubmit ? check.warehouseId || shippingWarehouseId(order, shipment) : '';
   const eligible = useMemo(() => approvedOrderProducts(products, environment), [products, environment]);
   const catalog = useWarehouseProducts(api, warehouse, eligible, items);
   const options = useMemo(() => catalog.available.map(p => ({
@@ -50,10 +49,11 @@ export default function ApprovedOrderEdit({order, requesterName, products, shipm
   const available = useMemo(() => new Map(catalog.available.map(p => [p.id,p])), [catalog.available]);
   const unavailable = items.some(item => item.product && !available.has(item.product));
   const change = approvedOrderChange(order, items, freight, replacement);
+  const {title, action, impact} = editConfirmation(check, change.difference);
   const problem = catalog.problem || (unavailable ? '部分商品已不可选，请移除或更换。' : change.problem);
   const preview = useChangeApprovalPreview(JSON.stringify([order.id, order.updated, order.items, order.total, order.paid,
-    order.freight, order.freeAmount, requesterName, shipment?.editVersion, approval?.id, approval?.status, canSubmit, problem, items, freight, reason]));
-  const link = approvalInstanceUrl(approval?.instanceCode);
+    order.freight, order.freeAmount, requesterName, check.version, check.proposalId, action, impact, canSubmit, problem, items, freight, reason]));
+  const link = approvalInstanceUrl(shipment?.externalApproval?.instanceCode);
   const dismiss = () => {if (!busy) onClose()};
   function patch(index, values) {
     setError('');
@@ -65,34 +65,42 @@ export default function ApprovedOrderEdit({order, requesterName, products, shipm
     setError('');
     const body = {items:items.map(({product,qty,price}) => ({product,qty:Number(qty),price})),
       freight:change.freight, reason:reason.trim(), confirmed:true};
-    if (!await preview.preview({title:'确认订单修改', order, requesterName, signerName:approval?.signerName, submitterName:approval?.submitterName||order.submitterName, reason:body.reason, impact,
-      children:<OrderEditComparison before={order} after={{...change, items:body.items}} products={products}/>})) return;
+    if (!await preview.preview({title, editAction:action, order, requesterName, signerName:shipment?.signerName,
+      submitterName:order.submitterName, reason:body.reason, impact,
+      children:<>
+        {check.soId && <p>原聚水潭单号　<strong>{check.soId}</strong></p>}
+        {warehouse && <p>发货仓库　<strong>{catalog.name || '仓库 ' + warehouse}</strong></p>}
+        <OrderEditComparison before={order} after={{...change, items:body.items}} products={products}/>
+      </>})) return;
     setBusy(true);
     try {await onSubmit(body)}
-    catch (failure) {setError(failure.message || '提交变更审批失败，请核对订单状态。')}
+    catch (failure) {setError(failure.message || '修改结果待核对，请刷新查看订单状态。')}
     finally {setBusy(false)}
   }
   return <DialogLayer open kind="drawer" label="修改订单" onClose={dismiss}>
     <form className="drawer approved-order-edit" aria-busy={busy} onSubmit={submit} onChange={() => setError('')}>
       <div className="modal-title"><h2>修改订单</h2>
-        <button type="button" aria-label="关闭" disabled={busy} onClick={dismiss}>×</button>
+        <button type="button" aria-label="关闭修改订单" disabled={busy} onClick={dismiss}>×</button>
       </div>
       <div className="modal-body">
         <div className="approved-edit-heading">
-          <strong>{orderNumber(order)} · {order.customer}</strong><span>提交人　{approval?.submitterName||order.submitterName||'暂无建单记录'}</span>
+          <strong>{orderNumber(order)} · {order.customer}</strong><span>提交人　{order.submitterName||'暂无建单记录'}</span>
         </div>
         {!canSubmit ? <>
-          <p className="system-error" role="alert">{blockedReason || approval?.message || '当前订单暂时不能发起修改。'}</p>
-          {approval?.reason && <p>变更原因　{approval.reason}</p>}
+          <p className="system-error" role="alert">{blockedReason}</p>
+          {check.reason && <p>变更原因　{check.reason}</p>}
           {link && <a href={link} target="_blank" rel="noreferrer">查看飞书审批</a>}
-          <OrderEditComparison before={approval?.beforeOrder || order} after={approval?.proposedOrder} products={products}/>
+          <OrderEditComparison before={order} after={proposal} products={products}/>
         </> : <>
+          {proposal && <p className="approved-edit-proposal" role="status">
+            {check.proposalId ? (check.requestedBy || '管理员') + ' 保存了修改方案，待原提交人确认。' : '已带入上次未生效的修改，请重新核对。'}
+          </p>}
           <p className="approval-lock-note">{impact}</p>
           <div className="approved-edit-heading">
             <strong>商品明细</strong>
             <span>当前总额 {money(order.total)}　已收款 {money(order.paid ?? 0)}</span>
           </div>
-          <WarehouseProductStatus catalog={catalog} name={order.approvalDraft?.warehouseName} lines={items}/>
+          <WarehouseProductStatus catalog={catalog} name={shipment ? '' : order.approvalDraft?.warehouseName} lines={items}/>
           {items.map((item,index) => {
             const original = order.items[item.key];
             const missing = item.product && !available.has(item.product);
@@ -143,7 +151,7 @@ export default function ApprovedOrderEdit({order, requesterName, products, shipm
       <div className="modal-footer">
         <button type="button" className="secondary" disabled={busy} onClick={dismiss}>{canSubmit ? '取消' : '关闭'}</button>
         {canSubmit && <button type="submit" className="primary" disabled={busy || Boolean(problem) || !reason.trim()}>
-          {busy ? '正在提交…' : '预览变更审批'}
+          {busy ? '正在提交…' : '核对修改内容'}
         </button>}
       </div>
       {preview.dialog}

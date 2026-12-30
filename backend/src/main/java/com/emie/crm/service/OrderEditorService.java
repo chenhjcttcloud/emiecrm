@@ -135,6 +135,8 @@ public class OrderEditorService {
 
   // Catalog contents are shared by authorized business editors. The selected
   // order, workflow, and per-actor owner choices are always read separately.
+  String referenceVersion(JsonNode state) { return editorReferences(state).etag(); }
+
   private EditorReferences editorReferences(JsonNode state) {
     var rawCustomers = state.path("customers"); var rawProducts = state.path("products");
     var previous = referenceCache.get();

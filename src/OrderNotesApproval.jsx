@@ -8,7 +8,7 @@ import './externalApproval.css';
 
 const labels={
  NONE:'暂无申请',QUEUED:'待发起',SUBMITTING:'提交中',UNKNOWN:'结果待核对',PENDING:'飞书审批中',
- APPROVED:'已通过',FAILED:'提交失败',REJECTED:'已驳回',CANCELED:'已撤回',DELETED:'已删除',STALE:'申请已失效'
+ APPROVED:'已通过',CONFIRMED:'提交人已确认',FAILED:'提交失败',REJECTED:'已驳回',CANCELED:'已撤回',DELETED:'已删除',STALE:'申请已失效'
 };
 const empty={path:'',record:null,loading:false,error:''};
 const awaitingDecision=record=>['QUEUED','SUBMITTING','UNKNOWN','PENDING'].includes(record?.status);
@@ -137,16 +137,17 @@ export function OrderNotesApproval({approval,disabled=false,editing=false,onSync
  if(!hasRequest&&!loading&&!error&&(edit||!record||(!editing&&record.canSubmit)))return null;
  const instanceUrl=approvalInstanceUrl(record?.instanceCode);
  const images=Array.isArray(record?.proposedAttachments)?record.proposedAttachments.filter(image=>privateVoucherUrl(image?.url)):[];
- const status=record?.applicationStatus==='APPLIED'?'已通过并生效':
+ const confirmed=edit&&record?.status==='CONFIRMED';
+ const status=confirmed?'提交人已确认并生效':record?.applicationStatus==='APPLIED'?'已通过并生效':
   record?.applicationStatus==='APPLY_BLOCKED'?'已通过，待核对':
   record?.applicationStatus==='STALE'?'申请已失效':labels[record?.status];
- const title=edit?'订单修改审批':'备注与附件变更审批';
+ const title=edit?(confirmed?'订单修改记录':'订单修改审批'):'备注与附件变更审批';
  return <section className="feishu-flow external-approval" data-notes-approval={edit?undefined:''} data-edit-approval={edit?'':undefined} tabIndex={-1} aria-label={title} aria-busy={loading}>
   <div className="feishu-flow-heading"><h3>{title}</h3>
    <strong role="status">{loading?'正在读取…':status}</strong>
   </div>
   {record?.message&&<p>{record.message}</p>}
-  {record&&(editing||!hasRequest)?<p>订单提交人{record.submitterName?'（'+record.submitterName+'）':''}或管理员可发起。填写原因并预览后，确认提交至飞书。</p>:
+  {!edit&&record&&(editing||!hasRequest)?<p>订单提交人{record.submitterName?'（'+record.submitterName+'）':''}或管理员可发起。填写原因并预览后，确认提交至飞书。</p>:
    record?.submitterName&&<p>提交人　{record.submitterName}</p>}
   {hasRequest&&<>
    {record.requestedBy&&<p>变更发起人　{record.requestedBy}　{approvalTime(record.createdAt)}</p>}
@@ -154,7 +155,7 @@ export function OrderNotesApproval({approval,disabled=false,editing=false,onSync
    {edit&&<><EditSnapshot record={record}/>
     {record.history?.length>0&&<details className="feishu-flow-history"><summary>历史订单修改（{record.history.length}）</summary>
      {record.history.map(entry=><article key={entry.id}>
-      <p>{approvalTime(entry.createdAt)}　{entry.requestedBy}　{entry.applicationStatus==='APPLIED'?'已通过并生效':entry.applicationStatus==='STALE'?'已失效':labels[entry.status]}</p>
+      <p>{approvalTime(entry.createdAt)}　{entry.requestedBy}　{entry.status==='CONFIRMED'?'提交人已确认并生效':entry.applicationStatus==='APPLIED'?'已通过并生效':entry.applicationStatus==='STALE'?'已失效':labels[entry.status]}</p>
       <p>{entry.reason}</p><EditSnapshot record={entry}/>
       {approvalInstanceUrl(entry.instanceCode)&&<a href={approvalInstanceUrl(entry.instanceCode)} target="_blank" rel="noreferrer">查看飞书审批</a>}
      </article>)}</details>}</>}

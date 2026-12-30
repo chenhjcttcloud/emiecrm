@@ -268,7 +268,9 @@ function ExternalApprovalPanel({order,products,record,api,onUpdate,busy,action,s
  return <section className="feishu-flow external-approval" data-external-approval="" tabIndex={-1} aria-label="聚水潭变更飞书审批">
   <div className="feishu-flow-heading"><h3>聚水潭变更飞书审批</h3><strong role="status">{!approval&&change?.creditApprovalEligible!==true?'需人工核对':externalApprovalLabel(approval)}</strong></div>
   <OrderEditComparison before={approval?.beforeOrder} after={approval?.proposedOrder} products={products}/>
-  {approval?.approvalMode==='ORDER_EDIT'?<p>订单修改须经飞书批准，并与聚水潭订单核对一致后生效。原审批和实际收款记录保留。</p>:
+  {approval?.approvalMode==='ORDER_EDIT'?<p>{approval.applicationStatus==='STALE'
+   ?'这次修改未生效。请原提交人在“修改订单”中重新核对明细，确认后按新内容推送。'
+   :'这是原流程的改单审批记录。新修改请在“修改订单”中由原提交人核对确认。'}</p>:
    shipmentAction?<p>{approval.actionLabel||'发货变更'} · {approval.applicationStatus==='AUTHORIZED'?'请在“发货详情”中执行已批准的变更。':
     approval.applicationStatus==='APPLIED'?'执行结果以后续聚水潭同步为准。':'审批人在飞书处理，审批通过后需在“发货详情”中执行。'}</p>:
    reviewOnly?<p className="external-review-notice">{reviewed?'本次核对已通过，请人工跟进差异。':'本次仅提交核对审批，审批通过后仍需人工跟进。'}系统不会自动调整应收或修改出库记录。</p>:

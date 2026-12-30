@@ -232,6 +232,11 @@ public class FeishuExternalChangeApprovalService {
       var proposal = orderEdit
           ? CreditOrderEdit.build(mapper, state, shipment, input, environment, original)
           : ShipmentChangeProposal.build(mapper, state, shipment, input, environment);
+      if (!orderEdit && "AMEND".equals(input.path("kind").asText())) {
+        require(proposal.action().path("warehouseId").asLong()!=shipment.at("/request/wms_co_id").asLong()
+            && CreditOrderEdit.termsMatch(proposal.beforeOrder(),proposal.effective()),
+            "发货审批仅支持原商品换仓。修改商品或金额请由原提交人在修改订单中确认");
+      }
       var current = approval(shipment);
       if (current != null && (blocksNewRequest(current) ||
           ("AUTHORIZED".equals(current.path("applicationStatus").asText())

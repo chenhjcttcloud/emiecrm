@@ -1,4 +1,41 @@
-import {moneyCents, orderTotal} from './orderMoney.js';
+import {moneyCents, orderTotal, unitPriceMoney} from './orderMoney.js';
+
+// A shipment can be replaced between opening the drawer and loading the confirmation terms.
+export function editContextProblem({orderEtag,referencesEtag,shipment}, check) {
+  if (check.error || check.blockedReason) return check.error || check.blockedReason;
+  if (check.canSubmit !== true || typeof check.canConfirm !== 'boolean' || !check.version ||
+      !check.baseOrderEtag || !Array.isArray(check.currentOrder?.items) || !check.currentOrder.items.length)
+    return '无法确认修改权限和订单版本，请关闭后重新打开。';
+  const mode = !shipment ? 'UNSENT' : shipment.creditFulfillment ? 'CREDIT' : 'AMEND';
+  if (referencesEtag && check.referencesEtag && referencesEtag !== check.referencesEtag)
+    return '商品或客户资料已更新，请刷新后重新打开。';
+  if (orderEtag !== check.baseOrderEtag || mode !== check.mode || (shipment &&
+      (!check.soId || shipment.soId !== check.soId || !check.warehouseId ||
+      String(shipment.request?.wms_co_id) !== String(check.warehouseId) ||
+      (shipment.status === 'CANCELLED') !== check.cancelled)))
+    return '订单、聚水潭单号或发货仓库已变化，请刷新后重新打开。';
+  return '';
+}
+
+// The editor and its final confirmation must describe the same side effects.
+export function editConfirmation({canConfirm, mode, cancelled, willPush}, difference) {
+  if (!canConfirm) return {
+    title:'确认保存修改方案', action:'保存并交原提交人确认',
+    impact:'仅保存修改方案。原提交人需在订单列表中核对并确认，当前订单和聚水潭暂不变更。',
+  };
+  const title = '确认修改订单';
+  if (mode === 'UNSENT') return {
+    title, action:willPush ? '确认修改并推送' : '确认修改',
+    impact:'确认后直接更新订单明细和应收，保留原审批和实收记录。' +
+      (willPush ? '新明细将加入聚水潭推送队列。' : '此单暂不推送聚水潭。'),
+  };
+  const funds = mode === 'AMEND' && difference;
+  const original = cancelled ? '聚水潭原单已取消。' : '确认后先取消聚水潭原单。';
+  const next = funds ? '核实未出库后，请在发货详情登记' + (difference > 0 ? '补收 ' : '退款 ') + unitPriceMoney(Math.abs(difference)) +
+    ' 后再推送新单。' : '核实未出库后，按修改后的明细推送新单。';
+  return {title, action:funds ? '确认换单，待处理差额' : '确认修改并推送',
+    impact:original + next + '保留 CRM 订单号、原审批和实收记录。'};
+}
 
 // An inactive duplicate still makes the SKU ambiguous when the server verifies the approved lines.
 export function approvedOrderProducts(products, environment) {

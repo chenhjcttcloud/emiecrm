@@ -269,3 +269,15 @@ CREATE TABLE IF NOT EXISTS retail_identity_secret (
   id TINYINT PRIMARY KEY, secret BINARY(32) NOT NULL, CHECK(id=1)
 ) ENGINE=InnoDB;
 INSERT IGNORE INTO retail_identity_secret(id,secret) VALUES(1,RANDOM_BYTES(32));
+
+-- Server-owned proposals and idempotency keys. Never read authority from the browser's order body.
+CREATE TABLE IF NOT EXISTS order_edit_confirmations(
+  id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  order_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  actor_name VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  request_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  fingerprint VARCHAR(72) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  status VARCHAR(16) NOT NULL,payload LONGTEXT NOT NULL,
+  created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  UNIQUE KEY edit_request(actor_name,request_id),INDEX edit_pending(order_id,status)
+) ENGINE=InnoDB;

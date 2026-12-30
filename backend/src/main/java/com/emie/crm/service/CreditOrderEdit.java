@@ -94,7 +94,7 @@ final class CreditOrderEdit {
     return new BigDecimal(value.path(key).asText("0")).stripTrailingZeros();
   }
 
-  private static boolean termsMatch(JsonNode expected, JsonNode actual) {
+  static boolean termsMatch(JsonNode expected, JsonNode actual) {
     for (String key : List.of("total", "freight", "freeAmount"))
       if (amount(expected, key).compareTo(amount(actual, key)) != 0) return false;
     return quantities(expected).equals(quantities(actual));

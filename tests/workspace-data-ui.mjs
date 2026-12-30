@@ -639,23 +639,25 @@ try {
     p.setDefaultTimeout(6500);
     const api=origin+'/api/orders/o0/';
     await p.route(api+'notes-approval',route=>route.fulfill({json:{status:'NONE',canSubmit:true,hasOrderEdits:true}}));
-    await p.route(api+'edit-approval',async route=>{
+    await p.route(api+'edit-confirmation',async route=>{
       if(route.request().method()==='POST'){
         submissions++;
         const body=route.request().postDataJSON();
         assert.equal(body.confirmed,true);assert(body.baseOrderEtag);assert(body.requestId);
-        assert.deepEqual(Object.keys(body).sort(),['baseOrderEtag','confirmed','freight','items','reason','requestId']);
+        assert.deepEqual(Object.keys(body).sort(),['baseOrderEtag','confirmed','freight','intent','items','reason','requestId','version']);
+        assert.equal(body.intent,'CONFIRM');assert.equal(body.version,'edit-version');
         assert.equal(body.reason,'合成订单追加商品');assert.equal(Number(body.items[0].price),60);
         assert.equal(body.items[0].qty,2);assert.equal(body.freight,5);
-        record={id:'edit-test',orderId:row.id,status:'PENDING',canSubmit:false,reason:body.reason,
+        record={id:'edit-test',orderId:row.id,status:'CONFIRMED',source:'SUBMITTER_CONFIRMATION',applicationStatus:'APPLIED',canSubmit:true,reason:body.reason,
           beforeOrder:before,proposedOrder:{items:body.items,total:125,freight:5}};
+        Object.assign(row,record.proposedOrder);stored.revision++;
+        return route.fulfill({json:{status:record.status,message:'订单修改已生效，已加入聚水潭推送队列'}});
       }
-      return route.fulfill({json:record});
+      return route.fulfill({json:{canSubmit:true,canConfirm:true,submitterName:'测试员',version:'edit-version',baseOrderEtag:fixtureEditorContext(stored,{orderId:row.id}).orderEtag,
+        currentOrder:row,mode:'UNSENT',willPush:true,environment:'sandbox'}});
     });
-    await p.route(api+'edit-approval/sync',route=>{
-      assert.equal(route.request().method(),'POST');
-      Object.assign(row,record.proposedOrder);stored.revision++;
-      record={...record,status:'APPROVED',applicationStatus:'APPLIED'};
+    await p.route(api+'edit-approval',route=>{
+      assert.equal(route.request().method(),'GET');
       return route.fulfill({json:record});
     });
     try{
@@ -668,19 +670,18 @@ try {
       await dialog.getByLabel('单价',{exact:true}).fill('60');
       await dialog.getByLabel('运费',{exact:true}).fill('5');
       await dialog.getByLabel('变更原因',{exact:true}).fill('合成订单追加商品');
-      const preview=dialog.getByRole('button',{name:'预览变更审批',exact:true});
+      const preview=dialog.getByRole('button',{name:'核对修改内容',exact:true});
       await preview.click();
       await p.getByRole('button',{name:'返回修改',exact:true}).click();
       assert.equal(submissions,0);
       await preview.click();
-      await p.getByRole('button',{name:'确认提交飞书审批',exact:true}).click();
+      await p.getByRole('button',{name:'确认修改并推送',exact:true}).click();
       await dialog.waitFor({state:'hidden'});
-      assert.equal(submissions,1);assert.deepEqual(row,before);
+      assert.equal(submissions,1);assert.equal(row.total,125);assert.deepEqual(record.beforeOrder,before);
       await p.getByRole('button',{name:'查看订单 '+row.orderNumber,exact:true}).click();
       const status=p.locator('[data-edit-approval]');
-      await status.getByText('飞书审批中',{exact:true}).waitFor();
-      await status.getByRole('button',{name:'同步修改审批'}).click();
-      await status.getByText('已通过并生效',{exact:true}).waitFor();
+      await status.getByText('提交人已确认并生效',{exact:true}).waitFor();
+      assert.equal(await status.getByRole('button',{name:'同步修改审批'}).count(),0);
       assert.equal(row.total,125);assert.equal(row.paid,before.paid);
       reports.push({step:'approved-order-edit',submissions,originalPreserved:true});
     }finally{await context.close();stored=original}

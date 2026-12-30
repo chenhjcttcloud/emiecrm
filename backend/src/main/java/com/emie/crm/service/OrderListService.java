@@ -110,6 +110,15 @@ public class OrderListService {
         shipments.set(id, summary);
       }
     }
+    if (!rows.isEmpty()) {
+      var ids = new LinkedHashMap<String, ObjectNode>();
+      for (var row : rows) ids.put(row.path("id").asText(), (ObjectNode) row);
+      for (var draft : db.rows("SELECT order_id,actor_name FROM order_edit_confirmations WHERE status='DRAFT' AND order_id IN ("
+          + String.join(",",Collections.nCopies(ids.size(),"?")) + ")", ids.keySet().toArray())) {
+        var row = ids.get(draft.get("order_id"));
+        if (row != null && "已批准".equals(row.path("status").asText())) row.put("editDraftBy",draft.get("actor_name").toString());
+      }
+    }
     annotateNotes(rows);
     result.set("summary", summary(snapshot, filters.type()));
     result.set("options", options(snapshot.state(), actor));
@@ -332,6 +341,8 @@ public class OrderListService {
 
   private ObjectNode projectShipment(JsonNode shipment, JsonNode order) {
     ObjectNode result = project(shipment, SHIPMENT_FIELDS);
+    if (shipment.at("/amendment/submitterConfirmed").booleanValue())
+      result.set("amendment",project(shipment.path("amendment"),List.of("status","submitterConfirmed")));
     var difference = shipment.path("externalDifference");
     if (shipment.hasNonNull("externalDifference")) {
       var flag = result.putObject("externalDifference").put("present", true);

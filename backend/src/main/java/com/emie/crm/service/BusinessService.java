@@ -623,6 +623,9 @@ public class BusinessService {
     for (var row : db.rows("SELECT payload FROM jst_shipments WHERE order_id=?", order.path("id").asText())) {
       if (row.get("payload") == null) continue;
       var record = db.parse(row.get("payload").toString());
+      if (record != null && record.at("/amendment/submitterConfirmed").booleanValue())
+        require(Set.of("COMPLETE","ABANDONED").contains(record.at("/amendment/status").asText()),
+            "订单正在换单，请核对聚水潭新单生效后再收款");
       if (record == null || !record.path("effectiveOrder").isObject()) continue;
       var effective = record.path("effectiveOrder");
       for (String key : List.of("total", "paid", "items", "freight", "freightMode", "freeAmount", "approvalDraft", "note"))
@@ -910,8 +913,8 @@ public class BusinessService {
               body.path("receiptVerification").path("receivedOn").asText()));
           r.put("operator", actor.name());
           if (evidence != null) r.set("attachments", evidence.deepCopy());
-          var receiptOrder = approvedReceipt == null && approvedExecutionTotals.containsKey(entry.path("id").asText())
-              ? receiptExecutionView(db, entry) : entry;
+          var receiptOrder = approvedReceipt == null ? receiptExecutionView(db, entry) : entry;
+          if (!approvedExecutionTotals.containsKey(entry.path("id").asText())) receiptOrder = entry;
           r.set("items", productItems(receiptOrder, nextRefs.products()));
           r.put("itemsSource", "snapshot");
           if (approvedReceipt != null) {
