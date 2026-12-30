@@ -20,6 +20,7 @@ import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.task.AsyncTaskExecutor;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -425,9 +426,9 @@ class FeishuExternalChangeApprovalServiceTest {
     verify(client, never()).instance("original-instance"); verify(jst, never()).applyApprovedExternalChange(anyString(), any());
   }
 
-  @Test void onlyCreatorCanConfirmEvenWhenOriginalWasSubmittedByAdmin() {
+  @Test void originalFeishuApplicantAndApprovalPermissionsAloneDoNotGrantCreatorRights() {
     original.put("openId", "ou_other");
-    for (String role : List.of("财务", "管理员", "销售")) {
+    for (String role : List.of("财务", "销售")) {
       var other = new Actor("other", role, Set.of("business.read", "business.write", "order.approve"));
       assertEquals(403, assertThrows(ApiException.class,
           () -> service.submit("o1", input().put("owner","原申请人"), other)).status());
@@ -600,7 +601,21 @@ class FeishuExternalChangeApprovalServiceTest {
     return new Actor("other","管理员",sales.permissions());
   }
 
-  @Test void adminMayInitiateCreditEditEvenWithoutCreatorButCannotCancelOrAcceptIncomingChanges() throws Exception {
+  @Test void administratorCanSubmitIncomingChangesWithoutReplacingTheCreatorOrOriginalApplicant() {
+    var admin = administrator();
+    service.submit("o1", input(), admin);
+    assertEquals("ADMIN",current().path("confirmedAs").asText());
+    assertEquals(admin.name(),current().path("requestedBy").asText());
+    assertEquals("sales",current().at("/auditContext/submitterAccount").asText());
+    assertEquals("ou_sales",current().at("/originalApprovalSnapshot/openId").asText());
+    service.sendQueued("o1");
+    verify(client).create(eq("template"),eq("ou_other"),anyString(),any(ArrayNode.class));
+    when(client.instance("change-instance")).thenReturn(instance("APPROVED").put("open_id","ou_other"));
+    service.sync("o1",reader);
+    verify(jst).applyApprovedExternalChange(eq("o1"),any());
+  }
+
+  @Test void withoutCreatorAdminMayInitiateCreditEditButCannotCancelOrAcceptIncomingChanges() throws Exception {
     var input = creditEdit();
     var admin = administrator();
     creator(null);
@@ -617,13 +632,14 @@ class FeishuExternalChangeApprovalServiceTest {
     verify(jst).applyApprovedExternalChange(eq("o1"),any());
   }
 
-  @ParameterizedTest @ValueSource(booleans={true,false})
-  void shipmentEditRechecksAdminRoleAfterApproval(boolean demoted) throws Exception {
+  @ParameterizedTest @CsvSource({"REMARK,true","REMARK,false","CANCEL,true","CANCEL,false"})
+  void shipmentEditAndCancellationRecheckAdminRoleAfterApproval(String kind, boolean demoted) throws Exception {
     var fixture = new ShipmentChangeProposalTest(); fixture.setup();
     stored=fixture.shipment;state=fixture.state;
     var admin=administrator();
-    var input=mapper.createObjectNode().put("confirmed",true).put("version","version-1")
-        .put("reason","新增包装要求").put("kind","REMARK").put("remark","请防潮");
+    var input=mapper.createObjectNode().put("confirmed",true).put("version","version-1").put("kind",kind);
+    if ("REMARK".equals(kind)) input.put("reason","新增包装要求").put("remark","请防潮");
+    else input.put("reason","客户要求取消发货");
     service.submitShipment("o1",input,admin);
     assertEquals("ADMIN",current().path("confirmedAs").asText());
     service.sendQueued("o1");
@@ -637,7 +653,8 @@ class FeishuExternalChangeApprovalServiceTest {
     for (String stage : List.of("REQUESTED","DECISION","APPLICATION"))
       verify(db,times(1)).audit(anyString(),anyString(),argThat(a -> stage.equals(a.path("stage").asText())
           && "other".equals(a.path("requestedBy").asText()) && "ADMIN".equals(a.path("confirmedAs").asText())
-          && "remark".equals(a.at("/changes/0/field").asText())));
+          && "sales".equals(a.path("submitterAccount").asText()) && kind.equals(a.path("actionKind").asText())
+          && ("CANCEL".equals(kind) || "remark".equals(a.at("/changes/0/field").asText()))));
     verify(jst,never()).change(anyString(),any(),any());
   }
 

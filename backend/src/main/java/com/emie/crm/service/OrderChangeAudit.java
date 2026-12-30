@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
+import java.util.Set;
 
 /** Freeze the source of authority at submission. Never copy a Feishu form or ERP request into the audit. */
 final class OrderChangeAudit {
@@ -112,20 +113,22 @@ final class OrderChangeAudit {
       if (operation.path("submitterConfirmed").booleanValue()) {
         var order = record.path("snapshot");
         boolean completed = "COMPLETE".equals(status);
+        String requester = operation.path("requestedBy").asText(operation.path("operator").asText());
+        String authority = operation.path("confirmedAs").asText("ORDER_CREATOR");
         detail=db.object().put("orderNumber",OrderNumbers.display(order)).put("stage",stage)
-            .put("confirmedAs","ORDER_CREATOR").put("actionKind",amendment?"AMEND":"CANCEL")
-            .put("actionLabel",amendment?"提交人确认商品换单":"换单时取消旧发货单")
-            .put("requestedBy",operation.path("operator").asText()).put("submitterAccount",operation.path("operator").asText())
+            .put("confirmedAs",authority).put("actionKind",amendment?"AMEND":"CANCEL")
+            .put("actionLabel",amendment?("ADMIN".equals(authority)?"管理员":"提交人")+"确认商品换单":"换单时取消旧发货单")
+            .put("requestedBy",requester).put("submitterAccount",operation.path("submitterAccount").asText(requester))
             .put("requestRole",operation.path("operatorRole").asText()).put("reason",operation.path("reason").asText())
             .put("confirmationId",operation.path("confirmationId").asText());
         detail.set("before",scope(order));
         if (amendment && completed) execution(detail,order,operation.path("before"),operation.path("effectiveOrder"));
         if (amendment) detail.setAll(project(operation,List.of("oldOId","newOId")));
-      } else if (operation.path("cancelCrm").asBoolean() && "ORDER_CREATOR".equals(operation.path("confirmedBy").asText())) {
+      } else if (operation.path("cancelCrm").asBoolean() && Set.of("ORDER_CREATOR","ADMIN").contains(operation.path("confirmedBy").asText())) {
         var order = record.path("snapshot");
         detail = db.object().put("orderNumber",OrderNumbers.display(order)).put("stage",stage)
-            .put("confirmedAs","ORDER_CREATOR").put("actionKind","CANCEL").put("requestedBy",operator)
-            .put("submitterAccount",operator).put("requestRole",operation.path("operatorRole").asText())
+            .put("confirmedAs",operation.path("confirmedBy").asText()).put("actionKind","CANCEL").put("requestedBy",operator)
+            .put("submitterAccount",operation.path("submitterAccount").asText(operator)).put("requestRole",operation.path("operatorRole").asText())
             .put("reason",operation.path("reason").asText());
         detail.set("before",scope(order));
         if (operation.hasNonNull("crmResult")) detail.set("crmResult",operation.path("crmResult"));

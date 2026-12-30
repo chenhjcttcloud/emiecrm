@@ -2,6 +2,8 @@ package com.emie.crm.service;
 
 import com.emie.crm.common.exception.ApiException;
 import com.emie.crm.repository.CrmRepository;
+import com.emie.crm.security.Actor;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.Collection;
 import java.util.Collections;
@@ -34,11 +36,45 @@ record OrderSubmitter(String account, String label) {
     else view.remove("submitterName");
   }
 
-  static String requireOpenId(CrmRepository db, String appId, String orderId, String user) {
+  boolean isCreator(Actor actor) { return account.equals(actor.name()); }
+
+  boolean canAct(Actor actor) { return isCreator(actor) || FeishuChangeVerification.administrator(actor); }
+
+  String authority(Actor actor) {
+    if (!canAct(actor)) throw new ApiException(403, "仅原提交人或管理员可操作此订单");
+    return isCreator(actor) ? "ORDER_CREATOR" : "ADMIN";
+  }
+
+  // Validate the authority captured at confirmation time, including old creator-only records.
+  boolean matchesAuthority(JsonNode operation, String authority) {
+    String operator = operation.path("operator").asText();
+    if (operator.isBlank()) return false;
+    if ("ORDER_CREATOR".equals(authority))
+      return account.equals(operator) && (!operation.has("submitterAccount") || account.equals(operation.path("submitterAccount").asText()));
+    return "ADMIN".equals(authority) && !account.equals(operator)
+        && "管理员".equals(operation.path("operatorRole").asText()) && account.equals(operation.path("submitterAccount").asText());
+  }
+
+  boolean matchesConfirmation(JsonNode amendment, JsonNode ledger) {
+    if (!amendment.path("operator").equals(ledger.path("operator"))) return false;
+    if (!amendment.has("confirmedAs") && !ledger.has("confirmedAs"))
+      return matchesAuthority(amendment, "ORDER_CREATOR");
+    return matchesAuthority(amendment, amendment.path("confirmedAs").asText())
+        && amendment.path("confirmedAs").equals(ledger.path("confirmedAs"))
+        && amendment.path("operatorRole").equals(ledger.path("operatorRole"))
+        && account.equals(ledger.path("submitterAccount").asText());
+  }
+
+  static OrderSubmitter requireOperator(CrmRepository db, String orderId, Actor actor) {
     var creator = load(db, List.of(orderId)).get(orderId);
     if (creator == null) throw new ApiException(403, "未找到可核实的建单记录，请联系管理员核对提交人");
-    if (!creator.account().equals(user)) throw new ApiException(403, "仅原提交人（建单人）可确认聚水潭变更、取消或作废订单");
-    return requireBinding(db, appId, user);
+    creator.authority(actor);
+    return creator;
+  }
+
+  static String requireOpenId(CrmRepository db, String appId, String orderId, Actor actor) {
+    requireOperator(db, orderId, actor);
+    return requireBinding(db, appId, actor.name());
   }
 
   static String requireBinding(CrmRepository db, String appId, String user) {

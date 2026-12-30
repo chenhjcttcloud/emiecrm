@@ -30,7 +30,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Notes, historical Feishu edits and submitter-confirmed edits share a serialized journal.
+/** Notes, historical Feishu edits and directly confirmed edits share a serialized journal.
  * Rows without a kind are notes. Shipment-bound product edits use the ERP workflow. */
 @Service
 public class FeishuOrderNotesApprovalService {
@@ -84,7 +84,11 @@ public class FeishuOrderNotesApprovalService {
 
   /** Called by other change workflows while holding the state lock. */
   static void requireNoPending(CrmRepository db, String orderId) {
-    var rows = db.rows(LATEST + " FOR UPDATE", orderId);
+    requireNoPending(db, orderId, true);
+  }
+
+  static void requireNoPending(CrmRepository db, String orderId, boolean lock) {
+    var rows = db.rows(LATEST + (lock ? " FOR UPDATE" : ""), orderId);
     if (rows.isEmpty()) return;
     var latest = db.parse(rows.getFirst().get("payload").toString());
     require(!pending(latest), edit(latest) ? "订单修改审批尚未结束，请先同步审批结果" : "备注和附件变更审批尚未结束，请先同步审批结果");
@@ -110,6 +114,7 @@ public class FeishuOrderNotesApprovalService {
   private ObjectNode editSummary(JsonNode record) {
     var result = OrderEditorService.project(record, PUBLIC);
     if (record.hasNonNull("source")) result.put("source", record.path("source").asText());
+    if (record.hasNonNull("confirmedAs")) result.put("confirmedAs", record.path("confirmedAs").asText());
     result.put("requestedBy", record.path("requesterDisplayName").asText(record.path("requestedBy").asText()));
     for (String key : List.of("beforeOrder", "proposedOrder", "productNames"))
       result.set(key, record.path(key).deepCopy());
@@ -132,10 +137,9 @@ public class FeishuOrderNotesApprovalService {
       var context = editor.changeContext(order, false, true);
       requireOrderAccess(order, context.original(), actor);
       require(creator != null, "未找到可核实的建单记录，请联系管理员核对提交人");
-      boolean own = creator.account().equals(actor.name());
-      require(own || FeishuChangeVerification.administrator(actor), "仅原提交人或管理员可修改订单");
+      require(creator.canAct(actor), "仅原提交人或管理员可修改订单");
       require(!pending(read(LATEST, id)), "已有变更审批正在处理，请先在订单详情同步结果");
-      result.put("canSubmit", true).put("canConfirm", own).put("baseOrderEtag", context.etag());
+      result.put("canSubmit", true).put("canConfirm", true).put("baseOrderEtag", context.etag());
     } catch (ApiException blocked) {
       result.put("blockedReason", blocked.getMessage());
     }
@@ -225,7 +229,13 @@ public class FeishuOrderNotesApprovalService {
     }
   }
 
-  /** The confirmation endpoint owns the preview. Recheck the creator, version and credit task
+  private String operatorLabel(Actor actor) {
+    var rows = db.rows("SELECT display_name FROM user_profiles WHERE BINARY name=BINARY ?", actor.name());
+    if (!rows.isEmpty() && rows.getFirst().get("display_name") instanceof String label && !label.isBlank()) return label.strip();
+    return actor.name();
+  }
+
+  /** The confirmation endpoint owns the preview. Recheck authority, version and credit task
    * under the state lock and commit terms, dispatch intent and audit in the same transaction. */
   public ObjectNode confirmEdit(String id, JsonNode input, Actor actor) {
     actor.require("business.read");
@@ -236,9 +246,8 @@ public class FeishuOrderNotesApprovalService {
     return tx.execute(s -> {
       var state = db.state(true);
       var order = (ObjectNode) editor.requiredOrder(state, id, actor);
-      var creator = OrderSubmitter.load(db, List.of(id)).get(id);
-      if (creator == null || !creator.account().equals(actor.name()))
-        throw new ApiException(403, "仅原提交人可确认修改并推送订单");
+      var creator = OrderSubmitter.requireOperator(db, id, actor);
+      boolean own = creator.isCreator(actor);
       var prior = read("SELECT payload FROM feishu_order_notes_approvals WHERE actor_name=? AND request_id=? FOR UPDATE",
           actor.name(), request);
       if (prior != null) {
@@ -253,8 +262,9 @@ public class FeishuOrderNotesApprovalService {
       requireVersion(context, input);
       var record = db.object().put("id", "OEC-" + UUID.randomUUID()).put("orderId", id)
           .put("requestHash", hash).put("baseOrderEtag", context.etag()).put("reason", input.path("reason").asText().strip())
-          .put("source", "SUBMITTER_CONFIRMATION").put("confirmed", true).put("confirmedAs", "ORDER_CREATOR")
-          .put("requestedBy", actor.name()).put("requesterDisplayName", creator.label())
+          .put("source", own ? "SUBMITTER_CONFIRMATION" : "ADMIN_CONFIRMATION")
+          .put("confirmed", true).put("confirmedAs", creator.authority(actor))
+          .put("requestedBy", actor.name()).put("requesterDisplayName", own ? creator.label() : operatorLabel(actor))
           .put("signerName", FeishuChangeVerification.signerName(order))
           .put("originalInstanceCode", context.original().path("instanceCode").asText())
           .put("status", "CONFIRMED").put("createdAt", CrmRepository.now());
@@ -268,7 +278,8 @@ public class FeishuOrderNotesApprovalService {
           INSERT INTO feishu_order_notes_approvals(id,order_id,actor_name,request_id,status,payload)
           VALUES(?,?,?,?,'CONFIRMED',?)
           """, record.path("id").asText(), id, actor.name(), request, db.encode(record)) == 1, "订单修改记录保存失败");
-      db.audit(actor.name(), "提交人确认修改订单：" + OrderNumbers.display(order), OrderChangeAudit.details(record, "CONFIRMED"));
+      db.audit(actor.name(), (own ? "提交人确认修改订单：" : "管理员确认修改订单：") + OrderNumbers.display(order),
+          OrderChangeAudit.details(record, "CONFIRMED"));
       return editSummary(record);
     });
   }

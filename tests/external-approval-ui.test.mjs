@@ -145,7 +145,7 @@ test('出库后仅变更发货备注也要求独立审批，未授权人员能�
  assert.match(html,/disabled="">预览变更审批<\/button>/);
  assert.doesNotMatch(html,/确认变更并同步到CRM|审批通过后调整应收|核对原因|实际补收|金额差额/);
  const denied=renderDifference({...shipped,externalDifference:{...remark,canSubmitForOrder:false}});
- assert.match(denied,/请联系订单提交人（建单乙）本人.*审批人在飞书处理/);
+ assert.match(denied,/请联系订单提交人（建单乙）或管理员.*审批人在飞书处理/);
  assert.doesNotMatch(denied,/预览变更审批|<textarea/);
  const blocked=renderDifference({...shipped,externalDifference:{...remark,isOrderSubmitter:true,canSubmitForOrder:false}});
  assert.match(blocked,/你是订单提交人.*飞书账号绑定/);
@@ -197,19 +197,22 @@ test('历史飞书核对流程保留，未发货状态和零差额不授权直�
  assert.doesNotMatch(valid,/审批通过后调整应收/);
 });
 
-test('聚水潭直接确认由订单提交人处理，账期、全款与有出库单的场景不发起变更审批',()=>{
+test('聚水潭直接确认由订单提交人或管理员处理，账期、全款与有出库单的场景不发起变更审批',()=>{
  const direct={...change,approvalMode:'JST_CONFIRM',submitterName:'建单乙',isOrderSubmitter:true};
  for(const creditFulfillment of [false,true]){
   const pending={...shipment,creditFulfillment,externalDifference:direct};
   const html=renderDifference(pending);
-  assert.match(html,/待订单提交人确认/);
+  assert.match(html,/待订单提交人或管理员确认/);
   assert.match(html,/确认后按聚水潭更新当前执行明细和应收，实收不变/);
   assert.match(html,/应收差额 ¥ 20\.00/);
   assert.match(html,/>确认聚水潭变更</);
   assert.match(html,/变更有误.*重新核对聚水潭/);
   assert.doesNotMatch(html,/飞书|预览|textarea|旧现金保护提示|实际补收|核对原因/);
+  const manager=renderDifference({...pending,externalDifference:{...direct,isOrderSubmitter:false,canSubmitForOrder:true}});
+  assert.match(manager,/>确认聚水潭变更</);
+  assert.doesNotMatch(manager,/你是订单提交人|请联系订单提交人/);
   const other=renderDifference({...pending,externalDifference:{...direct,isOrderSubmitter:false,canSubmitForOrder:false}});
-  assert.match(other,/请联系订单提交人（建单乙）本人确认变更/);
+  assert.match(other,/请联系订单提交人（建单乙）或管理员确认变更/);
   assert.doesNotMatch(other,/确认聚水潭变更|飞书|预览|textarea/);
   const readonly=renderToStaticMarkup(React.createElement(Difference,{order,record:pending,api,onUpdate:()=>{}}));
   assert.doesNotMatch(readonly,/确认聚水潭变更|飞书|预览|重新核对聚水潭|变更有误/);

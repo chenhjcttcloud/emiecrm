@@ -67,7 +67,7 @@ try{
    if(path==='jst/shops'&&!responses.me.permissions.includes('order.approve'))errors.push('普通业务账号请求审批人店铺');
    if(path==='jst/warehouses')return send([{id:'2',name:'合成仓库'},{id:'3',name:'合成备用仓'}]);
    if(path==='jst/warehouse-products')return send({warehouseId:url.searchParams.get('warehouseId'),items:[{skuId:'sku-1',qty:20},{skuId:'sku-2',qty:8}]});
-   if(path===editPath)return send({canSubmit:true,canConfirm:responses.me.name==='sales',submitterName:'建单乙',
+   if(path===editPath)return send({canSubmit:true,canConfirm:true,submitterName:'建单乙',
      environment:'sandbox',mode:ready.creditFulfillment?'CREDIT':'AMEND',cancelled:ready.status==='CANCELLED',willPush:true,
      soId:ready.soId,warehouseId:ready.request.wms_co_id,baseOrderEtag:fixtureEditorContext(state,{orderId:ready.orderId}).orderEtag,
      version:'edit-version',currentOrder:state.orders[3],...editPlan});
@@ -117,7 +117,7 @@ try{
    const marker={source:'JUSHUITAN_CONFIRMED',status:'CONFIRMED',changeId:change.id};
    ready.executionApproval=marker;
    ready.externalChanges=[...(ready.externalChanges||[]),{...change,status:'CONFIRMED',approval:marker,
-    confirmedBy:'销售甲',confirmedAt:'2026-12-16T05:10:00Z'}];
+    confirmedBy:responses.me.displayName,confirmedAt:'2026-12-16T05:10:00Z'}];
    ready.effectiveOrder=next;
    Object.assign(ready.request,change.after);
    delete ready.externalDifference;
@@ -323,7 +323,7 @@ try{
  const review=button(panel,'预览核对审批');
  assert(await review.isDisabled());
  await panel.getByLabel(/变更原因/).fill('已出库，核对差异');
- await panel.getByText(/仅订单提交人（建单乙）/).waitFor();
+ await panel.getByText(/订单提交人（建单乙）或管理员可核对/).waitFor();
  await details.getByText('建单乙',{exact:true}).waitFor();
  await checkPreview(review,['提交人','建单乙','100','200','已出库，核对差异','仍需人工跟进','出库记录保持不变']);
  assert.equal(await panel.getByLabel(/变更原因/).inputValue(),'已出库，核对差异');
@@ -399,7 +399,7 @@ try{
  await page.reload();
  await noSubmit();
  assert.equal(writes.length,before);
- // An administrator can propose edits without inheriting cancellation or inbound ERP confirmation.
+ // A partial server grant for delivery info never implies cancellation or ERP confirmation.
  ready.canEditOrder=true;
  await page.reload();
  await openAction('ready-order','发货详情');
@@ -418,6 +418,15 @@ try{
  await details.waitFor({state:'detached'});
  assert.equal(writes.length,before);
  delete ready.canEditOrder;
+ ready.canSubmitForOrder=true;
+ await page.reload();
+ await openAction('ready-order','发货详情');
+ await button(shipping,'取消发货订单').click();
+ await shipping.getByLabel(/变更原因/).fill('客户暂停发货');
+ await checkPreview(request,['本次申请人','管理员乙','提交人','建单乙','仅取消聚水潭发货单','保留原订单和收款记录']);
+ await button(shipping,'关闭').last().click();
+ await shipping.waitFor({state:'detached'});
+ assert.equal(writes.length,before);
  // A creator with business read/write can submit, but cannot execute the approved action.
  responses.me={name:'sales',role:'销售',displayName:'销售甲',permissions:['business.read','business.write']};
  ready.canSubmitForOrder=shipment.externalDifference.canSubmitForOrder=true;
@@ -509,7 +518,7 @@ try{
  assert.equal(await panel.getByRole('button',{name:/预览/}).count(),0);
  assert.equal(await panel.locator('textarea').count(),0);
  assert.equal(writes.length,before+5,'只读账号仍能查看，刷新和查看不发起申请');
- // The same preview opens for a creator and an administrator, but only the creator can dispatch.
+ // Respect a legacy draft-only response even for a manager.
  responses.me={name:'sales',role:'销售',displayName:'销售甲',permissions:['business.read','business.write']};
  await page.reload();
  await openAction('shipped-order','修改订单');
@@ -520,6 +529,7 @@ try{
   ready.creditFulfillment=credit;
   if(credit){
    responses.me={...responses.me,name:'manager',role:'管理员',displayName:'管理员乙'};
+   editPlan={canConfirm:false};
    ready.canEditOrder=true;
   }
   ready.canSubmitForOrder=!credit;
@@ -678,7 +688,7 @@ try{
  assert.equal(await reviewBadge('ready-order').count(),0);
  assert.deepEqual(writes.slice(priorWrites),[recheck,recheck,recheck],'仅三次明确的重新核对调用同步接口');
 
- // For a new ERP decision the server requires only the creator's explicit confirmation.
+ // An authorized creator can confirm an ERP change directly.
  const initial=writes.length;
  const direct={id:'direct-swap',fingerprint:'swap-current',kind:'CONTENT',status:'PENDING',approvalMode:'JST_CONFIRM',
   isOrderSubmitter:true,canSubmitForOrder:true,submitterName:'销售甲',creditApprovalEligible:true,coreChanged:true,
@@ -729,7 +739,8 @@ try{
  await restoredRow.getByText('已批准',{exact:true}).waitFor();
  assert.equal(await reviewBadge('ready-order').count(),0);
 
- // The same one-click workflow also applies to a fully paid order with changed quantity and price.
+ // An authorized admin can also confirm, without changing the order's creator.
+ responses.me={...responses.me,name:'manager',role:'管理员',displayName:'管理员乙'};
  ready.creditFulfillment=false;
  ready.status='SHIPPED';
  ready.lastExternalObservation={outbounds:[{status:'Confirmed'}]};
@@ -737,7 +748,8 @@ try{
  state.orders[3].paid=ready.effectiveOrder.paid=112.35;
  ready.editVersion='v5';
  const repriced={...substituted,pay_amount:137.85,items:[baseline.items[1],{sku_id:'sku-2',qty:4,price:24,amount:96}]};
- ready.externalDifference={...direct,id:'repriced',fingerprint:'price-v5',before:substituted,after:repriced,difference:25.50};
+ ready.externalDifference={...direct,isOrderSubmitter:false,submitterName:'建单乙',
+  id:'repriced',fingerprint:'price-v5',before:substituted,after:repriced,difference:25.50};
  await page.reload();
  await openAction('ready-order','发货详情');
  await button(shipping,'确认聚水潭变更').waitFor();
@@ -754,6 +766,7 @@ try{
   {product:'p2',qty:4,price:24},{product:'p3',qty:1,price:29.50}]});
  await accept.click();
  await result.getByText('已按聚水潭同步').waitFor();
+ assert.match(await result.innerText(),/确认人.*管理员乙/);
  assert.deepEqual(writes.slice(beforePrice),[{path:confirmationPath,body:{id:'repriced',fingerprint:'price-v5',version:'v5'}}]);
  assert.match(await details.locator('.order-detail-amounts').innerText(),/137\.85.*112\.35.*25\.50/s);
  await button(details,'关闭订单详情').click();
@@ -773,10 +786,9 @@ try{
  assert.equal(await panel.count(),0);
  assert.deepEqual(writes.slice(beforePrice+1),[recheck],'非本人或超收场景只能核对，不发送审批或确认请求');
 
- responses.me={name:'sales',role:'销售',displayName:'销售甲',permissions:['business.read','business.write']};
- // Cancelled credit order: a stale Feishu proposal may prefill the editor, never dispatch automatically.
+ // Admin may confirm a stale proposal after reviewing it, never dispatch automatically.
  const beforeRepush=writes.length;
- Object.assign(ready,{creditFulfillment:true,canSubmitForOrder:false,canEditSalesItems:true,status:'CANCELLED',
+ Object.assign(ready,{creditFulfillment:true,isOrderSubmitter:false,canSubmitForOrder:true,canEditSalesItems:true,status:'CANCELLED',
   nativeStatus:'Cancelled',editVersion:'cancel-v1',signerName:'销售甲',submitterName:'建单乙',
   externalApproval:{id:'old-edit',status:'APPROVED',approvalMode:'ORDER_EDIT',applicationStatus:'STALE'}});
  delete ready.externalDifference;
@@ -796,6 +808,8 @@ try{
  await button(shipping,'已在聚水潭取消，修改并重推').click();
  await edit.getByText(/已带入上次未生效的修改/).waitFor();
  await checkEdit.click();
+ assert.match(await editPreview.innerText(),/提交人.*建单乙.*本次操作人.*管理员乙/s);
+ assert.equal(await draftPreview.count(),0);
  assert.match(await editPreview.innerText(),/合成商品.*sku-1.*替换商品.*sku-2.*同价更换商品.*聚水潭原单已取消/s);
  await page.keyboard.press('Escape');
  await editPreview.waitFor({state:'detached'});
@@ -850,11 +864,13 @@ try{
  await button(shipping,'取消销售订单并同步聚水潭').click();
  await shipping.getByLabel(/变更原因/).fill('客户取消');
  await button(shipping,'核对取消信息').click();
+ assert.match(await cancelPreview.innerText(),/提交人.*建单乙.*本次操作人.*管理员乙/s);
+ assert.equal(writes.length,previousWrites);
  await button(cancelPreview,'确认取消并同步聚水潭').click();
  await shipping.waitFor({state:'detached'});
  assert.deepEqual(writes.slice(previousWrites),[{path:'jst/orders/ready-order/cancel-sale',body:{version:'cancel-v1',reason:'客户取消',confirmed:true}}]);
  assert.deepEqual(errors,[]);
- console.log('订单附件、历史审批、提交人和管理员权限、红标定位、仓库核对、同价换品和改量改价一次确认、非本人和超收限制通过');
+ console.log('订单附件、历史审批、提交人和管理员确认、红标定位、仓库核对、换品和改量改价、取消订单、权限与超收限制通过');
 }finally{
  await browser?.close();
  await server.close();

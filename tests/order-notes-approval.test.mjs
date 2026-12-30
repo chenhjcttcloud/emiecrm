@@ -35,6 +35,18 @@ test('空订单关闭请求，暂无申请时仅显示权限提示',()=>{
  assert.doesNotMatch(denied,/同步备注审批|查看飞书审批/);
 });
 
+test('改单确认人按当前和历史记录分别展示，不把管理员操作归给原提交人',()=>{
+ const confirmed={status:'CONFIRMED',applicationStatus:'APPLIED'};
+ const record={...confirmed,submitterName:'建单乙',requestedBy:'管理员甲',confirmedAs:'ADMIN',history:[
+  {...confirmed,id:'old',requestedBy:'建单乙',source:'SUBMITTER_CONFIRMATION'},
+  {...confirmed,id:'admin',requestedBy:'管理员丙',source:'ADMIN_CONFIRMATION'},
+  {...confirmed,id:'unknown',requestedBy:'未知账号'}]};
+ const html=renderToStaticMarkup(React.createElement(OrderNotesApproval,{approval:{record},edit:true}));
+ assert.match(html,/role="status">管理员已确认并生效/);
+ assert.match(html,/提交人　建单乙.*变更发起人　管理员甲/);
+ assert.match(html,/建单乙　提交人已确认并生效.*管理员丙　管理员已确认并生效.*未知账号　已确认并生效/);
+});
+
 test('备注变更可查看提议和飞书审批，展开前不加载图片且排除外部链接',()=>{
  const html=render(pending);
  assert.match(html,/备注与附件变更审批/);assert.match(html,/飞书审批中/);

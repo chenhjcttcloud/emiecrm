@@ -21,6 +21,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 class ConfirmedAmendmentDatabaseTest {
   private final ExternalCreditChangeApplicationDatabaseTest f=new ExternalCreditChangeApplicationDatabaseTest();
   private final Actor creator=new Actor("creator","销售",Set.of("business.read","business.write"));
+  private final Actor admin=new Actor("admin","管理员",creator.permissions());
   private final AtomicReference<ObjectNode> uploaded=new AtomicReference<>();
   private OrderEditConfirmationService edits;
   private ObjectNode input;
@@ -86,10 +87,13 @@ class ConfirmedAmendmentDatabaseTest {
     input.putArray("items").addObject().put("product","p1").put("qty",5).put("price",200);
   }
 
-  @Test void sameAmountIsSentOnceWithoutApproverOrReceipt() {
-    var response=edits.submit("o1",input,creator);
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void sameAmountIsSentOnceWithoutApproverOrReceipt(boolean byAdmin) {
+    var operator=byAdmin?admin:creator;
+    assertTrue(edits.get("o1",operator).path("canConfirm").asBoolean());
+    var response=edits.submit("o1",input,operator);
     assertEquals("CONFIRMED",response.path("status").asText(),response::toString);
-    assertEquals(response,edits.submit("o1",input,creator));
+    assertEquals(response,edits.submit("o1",input,operator));
     assertEquals("N2612220001-R1",uploaded.get().path("so_id").asText());
     assertEquals("COMPLETE",f.shipment().at("/amendment/status").asText());
     assertEquals(5,f.shipment().at("/effectiveOrder/items/0/qty").asInt());
@@ -98,7 +102,24 @@ class ConfirmedAmendmentDatabaseTest {
     verify(f.client,never()).mutate(any(),any(),any());
     assertEquals(0,f.jdbc.queryForObject("SELECT COUNT(*) FROM receipts",Integer.class));
     assertTrue(f.db.documents("audit",true,100).stream().anyMatch(row ->
+        operator.name().equals(row.path("user").asText()) && "creator".equals(row.at("/details/submitterAccount").asText())
+        && (byAdmin?"ADMIN":"ORDER_CREATOR").equals(row.at("/details/confirmedAs").asText()) &&
         "CONFIRMED".equals(row.at("/details/stage").asText()) && "N2612220001-R1".equals(row.at("/details/newSoId").asText())));
+  }
+
+  @Test void oldAdminDraftNeverTriggersErpAndRequiresANewConfirmation() {
+    var draft=input.deepCopy().put("intent","DRAFT").put("requestId","draft-contract-001");
+    assertEquals("DRAFT",edits.submit("o1",draft,admin).path("status").asText());
+    assertFalse(f.shipment().has("amendment"));
+    assertEquals(409,assertThrows(ApiException.class,()->edits.submit("o1",input,admin)).status());
+    verify(f.client,never()).query(any(),any());
+    verify(f.client,never()).upload(any());
+    verify(f.client,never()).mutate(any(),any(),any());
+    var next=edits.get("o1",admin);
+    assertEquals(5,next.at("/proposedOrder/items/0/qty").asInt());
+    input.setAll(OrderEditorService.project(next,List.of("version","proposalId")));
+    assertEquals("CONFIRMED",edits.submit("o1",input,admin).path("status").asText());
+    verify(f.client,times(1)).upload(any());
   }
 
   @ParameterizedTest @ValueSource(ints={180,220})
@@ -109,6 +130,7 @@ class ConfirmedAmendmentDatabaseTest {
     assertEquals(5*price-1000,f.shipment().at("/amendment/difference").asInt());
     var body=f.db.object().put("amendmentId",f.shipment().at("/amendment/id").asText());
     assertThrows(ApiException.class,()->f.service.continueAmendment("o1",body,creator));
+    assertThrows(ApiException.class,()->f.service.continueAmendment("o1",body,admin));
     verify(f.client,never()).upload(any());
     assertEquals(0,f.jdbc.queryForObject("SELECT COUNT(*) FROM receipts",Integer.class));
   }

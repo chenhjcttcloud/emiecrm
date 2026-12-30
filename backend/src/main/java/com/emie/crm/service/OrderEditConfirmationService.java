@@ -15,9 +15,10 @@ import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** A draft grants no ERP authority. Only the creator's version-bound confirmation can create a dispatch intent. */
+/** A draft grants no ERP authority. Dispatch requires a version-bound confirmation by the creator or an administrator. */
 @Service
 public class OrderEditConfirmationService {
   private static final List<String> TERMS = List.of("items","freight","freeAmount","total","paid");
@@ -29,25 +30,26 @@ public class OrderEditConfirmationService {
   private final JushuitanService jst;
   private final ObjectMapper mapper;
   private final TransactionTemplate tx;
+  private final TransactionTemplate preview;
   private final String environment;
 
   public OrderEditConfirmationService(CrmRepository db, OrderEditorService editor, FeishuOrderNotesApprovalService unsent,
       JushuitanService jst, ObjectMapper mapper, PlatformTransactionManager manager, @Value("${CRM_JST_ENV:sandbox}") String env) {
     this.db=db; this.editor=editor; this.unsent=unsent; this.jst=jst; this.mapper=mapper;
     tx=new TransactionTemplate(manager); environment=env;
+    preview=new TransactionTemplate(manager);
+    preview.setReadOnly(true);
+    preview.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
   }
 
   private record Context(JsonNode state, JsonNode order, JsonNode original, ObjectNode shipment, JsonNode before,
-                         ObjectNode view, boolean creator) {}
+                         ObjectNode view, OrderSubmitter creator) {}
+  private record Preview(Context context, ObjectNode previousResult) {}
 
   private OrderSubmitter access(String id, Actor actor, JsonNode state) {
     actor.require("business.read"); actor.require("business.write");
     editor.requiredOrder(state,id,actor);
-    var creator=OrderSubmitter.load(db,List.of(id)).get(id);
-    if (creator==null) throw new ApiException(403,"无法核实原提交人，请先核对建单记录");
-    if (!actor.name().equals(creator.account()) && !FeishuChangeVerification.administrator(actor))
-      throw new ApiException(403,"仅原提交人或管理员可修改订单");
-    return creator;
+    return OrderSubmitter.requireOperator(db,id,actor);
   }
 
   public ObjectNode get(String id, Actor actor) {
@@ -64,17 +66,16 @@ public class OrderEditConfirmationService {
   private Context context(String id, Actor actor, JsonNode state, boolean lock) {
     var creator=access(id,actor,state);
     var order=editor.requiredOrder(state,id,actor);
-    boolean own=actor.name().equals(creator.account());
     var shipment=jst.externalApprovalRecord(id,lock);
     JushuitanOrderAccess.requireShipment(shipment,actor);
     var baseline=editor.changeContext(order,lock,shipment==null);
     var original=baseline.original();
     if (original.path("orderSnapshot").isObject()) TaxOrderAccess.requireVisible(original.path("orderSnapshot"),actor);
-    FeishuOrderNotesApprovalService.requireNoPending(db,id);
+    FeishuOrderNotesApprovalService.requireNoPending(db,id,lock);
     boolean credit=JushuitanCreditPushPolicy.optedIn(order);
     var before=shipment==null ? order : ShipmentChangeProposal.currentOrder(state,shipment);
     boolean cancelled=shipment!=null && "CANCELLED".equals(shipment.path("status").asText());
-    var view=db.object().put("canSubmit",true).put("canConfirm",own).put("submitterName",creator.label())
+    var view=db.object().put("canSubmit",true).put("canConfirm",true).put("submitterName",creator.label())
         .put("mode",shipment==null?"UNSENT":credit?"CREDIT":"AMEND").put("cancelled",cancelled)
         .put("willPush",shipment!=null || credit).put("environment",environment).put("baseOrderEtag",baseline.etag());
     view.set("currentOrder",project(before,TERMS));
@@ -118,7 +119,7 @@ public class OrderEditConfirmationService {
       }
     }
     view.put("version",token(version));
-    return new Context(state,order,original,shipment,before,view,own);
+    return new Context(state,order,original,shipment,before,view,creator);
   }
 
   private ObjectNode candidate(Context ctx, JsonNode body) {
@@ -126,8 +127,6 @@ public class OrderEditConfirmationService {
     if (!view.path("version").equals(body.path("version")) || !view.path("baseOrderEtag").equals(body.path("baseOrderEtag"))
         || !view.path("proposalId").asText("").equals(body.path("proposalId").asText("")))
       throw new ApiException(409,CONFLICT);
-    if (!(ctx.creator()?"CONFIRM":"DRAFT").equals(body.path("intent").asText()))
-      throw new ApiException(403,"仅原提交人可二次确认，管理员可代拟修改");
     var before=ctx.before();
     boolean full="AMEND".equals(view.path("mode").asText());
     if (full) {
@@ -161,14 +160,24 @@ public class OrderEditConfirmationService {
     var reason=input.path("reason").asText().strip();
     require(input.path("reason").isTextual() && !reason.isBlank() && reason.length()<=200,"请填写修改原因（不超过200字）");
     var hash=token(input);
-    var state=db.state(false);
-    access(id,actor,state);
-    JushuitanOrderAccess.requireShipment(jst.externalApprovalRecord(id,false),actor);
-    var prior=replay(id,actor,input,hash);
-    if (prior!=null) return prior;
-    var initial=context(id,actor,state,false);
+    // Read the request ledger, order and pending draft from one snapshot. A concurrent
+    // confirmation can supersede the draft between queries. The write lock below rechecks both.
+    var snapshot=preview.execute(t -> {
+      var state=db.state(false);
+      access(id,actor,state);
+      JushuitanOrderAccess.requireShipment(jst.externalApprovalRecord(id,false),actor);
+      var prior=replay(id,actor,input,hash);
+      return prior==null ? new Preview(context(id,actor,state,false),null) : new Preview(null,prior);
+    });
+    if (snapshot.previousResult()!=null) return snapshot.previousResult();
+    var initial=snapshot.context();
+    // Older clients explicitly save a draft. A draft must never be upgraded to a confirmation.
+    boolean draft="DRAFT".equals(input.path("intent").asText());
+    if (draft && !FeishuChangeVerification.administrator(actor))
+      throw new ApiException(403,"仅管理员可代拟修改");
+    require(draft || "CONFIRM".equals(input.path("intent").asText()),"请明确确认修改或保存方案");
     var proposal=candidate(initial,input);
-    var prepared=initial.shipment()!=null && initial.creator()
+    var prepared=initial.shipment()!=null && !draft
         ? jst.prepareConfirmedEdit(initial.state(),initial.shipment(),initial.before(),proposal,initial.original(),actor,reason) : null;
     var result=tx.execute(t -> {
       var locked=db.state(true);
@@ -181,12 +190,14 @@ public class OrderEditConfirmationService {
           && FeishuChangeVerification.sameFields(JushuitanCreditPushPolicy.products(effective,locked.path("products")),
               JushuitanCreditPushPolicy.products(proposal,initial.state().path("products"))),CONFLICT);
       String confirmationId=UUID.randomUUID().toString();
-      var record=db.object().put("operator",actor.name()).put("reason",reason).put("etag",ctx.view().path("baseOrderEtag").asText());
+      String authority=draft?"ADMIN_DRAFT":ctx.creator().authority(actor);
+      var record=db.object().put("operator",actor.name()).put("reason",reason).put("etag",ctx.view().path("baseOrderEtag").asText())
+          .put("operatorRole",actor.role()).put("confirmedAs",authority).put("submitterAccount",ctx.creator().account());
       record.set("proposedOrder",project(effective,TERMS));
       if (ctx.view().has("proposalId")) record.set("proposalId",ctx.view().path("proposalId"));
       var response=db.object();
-      if (!ctx.creator()) {
-        response.put("status","DRAFT").put("message","修改已保存，待原提交人核对确认，尚未推送");
+      if (draft) {
+        response.put("status","DRAFT").put("message","修改已保存，待原提交人或管理员核对确认，尚未推送");
       } else if (ctx.shipment()==null) {
         response.setAll(project(unsent.confirmEdit(id,project(input,INPUT),actor),List.of("status","message")));
       } else {
@@ -198,15 +209,16 @@ public class OrderEditConfirmationService {
       record.set("result",response.deepCopy());
       db.jdbc().update("UPDATE order_edit_confirmations SET status='SUPERSEDED' WHERE order_id=? AND status='DRAFT'",id);
       db.jdbc().update("INSERT INTO order_edit_confirmations(id,order_id,actor_name,request_id,fingerprint,status,payload) VALUES(?,?,?,?,?,?,?)",
-          confirmationId,id,actor.name(),input.path("requestId").asText(),hash,ctx.creator()?"CONFIRMED":"DRAFT",db.encode(record));
-      if (ctx.shipment()!=null || !ctx.creator()) {
+          confirmationId,id,actor.name(),input.path("requestId").asText(),hash,draft?"DRAFT":"CONFIRMED",db.encode(record));
+      if (ctx.shipment()!=null || draft) {
         var detail=OrderChangeAudit.identity(db,ctx.order(),actor.role()).put("type","ORDER_EXECUTION_CHANGE")
             .put("orderId",id).put("operationId",confirmationId).put("operator",actor.name()).put("reason",reason)
-            .put("stage",ctx.creator()?"EXECUTING":"REQUESTED").put("source","CRM").put("actionKind","ORDER_EDIT")
-            .put("confirmedAs",ctx.creator()?"ORDER_CREATOR":"ADMIN_DRAFT");
+            .put("stage",draft?"REQUESTED":"EXECUTING").put("source","CRM").put("actionKind","ORDER_EDIT")
+            .put("confirmedAs",authority);
         detail.setAll(project(record,List.of("amendmentId","proposalId")));
         OrderChangeAudit.execution(detail,ctx.order(),ctx.before(),effective);
-        db.audit(actor.name(),(ctx.creator()?"提交人确认修改并换单：":"管理员代拟订单修改：")+OrderNumbers.display(ctx.order()),detail);
+        String action=draft?"管理员代拟订单修改：":ctx.creator().isCreator(actor)?"提交人确认修改并换单：":"管理员确认修改并换单：";
+        db.audit(actor.name(),action+OrderNumbers.display(ctx.order()),detail);
       }
       return response;
     });

@@ -30,11 +30,17 @@ test('聚水潭取消、CRM 作废与换单进度单独展示',()=>{
  assert.equal(auditStatus({stage:'APPLICATION',applicationStatus:'STALE'}),'已失效');
 });
 
-test('管理员代拟和原提交人确认分别记录，确认推送不代表已生效',()=>{
+test('管理员代拟、管理员确认和原提交人确认分别记录，确认推送不代表已生效',()=>{
  const detail={type:'ORDER_EXECUTION_CHANGE',actionKind:'ORDER_EDIT',confirmedAs:'ADMIN_DRAFT',stage:'REQUESTED'};
- assert.equal(auditStatus(detail),'已代拟，待原提交人确认');
+ assert.equal(auditStatus(detail),'已代拟，待原提交人或管理员确认');
  assert.equal(Object.fromEntries(auditSummary(detail))['操作角色'],'管理员代拟');
  assert.equal(auditStatus({...detail,confirmedAs:'ORDER_CREATOR',stage:'EXECUTING'}),'原提交人已确认，换单处理中');
+ const confirmed={...detail,confirmedAs:'ADMIN',stage:'EXECUTING',submitterName:'建单乙',operator:'管理员甲'};
+ assert.equal(auditStatus(confirmed),'管理员已确认，换单处理中');
+ const summary=Object.fromEntries(auditSummary(confirmed));
+ assert.equal(summary['操作角色'],'管理员');
+ assert.equal(summary['执行人'],'管理员甲');
+ assert.equal(summary['原提交人'],'建单乙');
 });
 
 test('申请人、原提交人、执行人和审批同步账号分别检索',()=>{

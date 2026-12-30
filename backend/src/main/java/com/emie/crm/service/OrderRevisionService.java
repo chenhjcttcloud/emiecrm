@@ -148,26 +148,28 @@ public class OrderRevisionService {
       require(snapshot.order().equals(current.order()) && snapshot.approval().equals(current.approval())
           && snapshot.task().equals(current.task()) && snapshot.shipment().equals(current.shipment()),
           "订单、审批或聚水潭记录已变化，请刷新后重新核对");
-      commitCancellation(db, current, actor.name(), actor.role(), reason);
+      var creator = OrderSubmitter.requireOperator(db, id, actor);
+      commitCancellation(db, current, actor.name(), actor.role(), creator.authority(actor), reason);
       return db.object().put("orderId", id).put("status", "已取消");
     });
   }
 
-  private static void commitCancellation(CrmRepository db, Eligibility current, String operator, String role, String reason) {
+  private static void commitCancellation(CrmRepository db, Eligibility current, String operator, String role,
+      String authority, String reason) {
     String id = current.order().path("id").asText();
     var state = (ObjectNode) current.state();
     var order = current.order();
     var audit = db.object().put("type", "ORDER_CANCELED").put("source", "CRM").put("orderId", id)
         .put("reason", reason).put("instanceCode", current.approval().path("instanceCode").asText())
         .put("soId", current.shipment().path("soId").asText()).put("oId", current.shipment().path("oId").asLong());
-    if ("ORDER_CREATOR".equals(current.shipment().at("/change/confirmedBy").asText()))
+    if (current.shipment().at("/change/cancelCrm").asBoolean())
       audit.put("shipmentChangeId", current.shipment().at("/change/id").asText());
     if (appliedCancellation(current.shipment())) {
       audit.put("shipmentApprovalId", current.shipment().at("/externalApproval/id").asText())
           .put("shipmentChangeId", current.shipment().at("/change/id").asText());
     }
     audit.setAll(OrderChangeAudit.identity(db,order,role));
-    audit.put("requestedBy",operator).put("confirmedAs","ORDER_CREATOR").put("stage","CONFIRMED")
+    audit.put("requestedBy",operator).put("operator",operator).put("confirmedAs",authority).put("stage","CONFIRMED")
         .put("signerName",FeishuChangeVerification.signerName(order)).put("actionLabel","取消销售订单");
     var before = OrderChangeAudit.scope(order).put("status",order.path("status").asText());
     audit.set("before",before);
@@ -182,8 +184,7 @@ public class OrderRevisionService {
     db.publish(new SalesTargetUpdates.Changed());
   }
 
-  // Only a cancellation confirmed by the original submitter can close both orders.
-  // A cancellation discovered by polling without this journal requires separate confirmation by the submitter.
+  // Polling may complete a linked cancellation only with the original authorized CRM request.
   static void finishLinkedCancellation(CrmRepository db, ObjectNode shipment) {
     var change = shipment.path("change");
     if (!change.path("cancelCrm").asBoolean() || change.hasNonNull("crmResult")
@@ -194,12 +195,13 @@ public class OrderRevisionService {
     String id = shipment.path("orderId").asText();
     Eligibility candidate;
     try {
-      require(change.path("acknowledged").asBoolean() && "CANCEL".equals(change.path("kind").asText())
-          && "ORDER_CREATOR".equals(change.path("confirmedBy").asText()) && !change.path("operator").asText().isBlank(),
-          "取消请求结果不明确，请提交人核对后确认作废");
       var state = db.state(true);
+      var creator = OrderSubmitter.load(db, List.of(id)).get(id);
+      require(change.path("acknowledged").asBoolean() && "CANCEL".equals(change.path("kind").asText())
+          && creator != null && creator.matchesAuthority(change, change.path("confirmedBy").asText()),
+          "取消请求或身份无法核实，请原提交人或管理员核对后确认作废");
       var order = order(state, id);
-      require(OrderEditorService.token(order).equals(change.path("orderVersion").asText()), "原订单已变化，请提交人核对");
+      require(OrderEditorService.token(order).equals(change.path("orderVersion").asText()), "原订单已变化，请原提交人或管理员核对");
       var actual = shipment.at("/lastExternalObservation/orders/0");
       require(shipment.at("/lastExternalObservation/orders").size() == 1
           && actual.path("so_id").equals(shipment.path("soId"))
@@ -212,7 +214,8 @@ public class OrderRevisionService {
       journal.put("crmResult", "REVIEW").put("message", "聚水潭已取消，CRM 尚未作废。"+blocked.getMessage());
       return;
     }
-    commitCancellation(db, candidate, change.path("operator").asText(), change.path("operatorRole").asText(), change.path("reason").asText());
+    commitCancellation(db, candidate, change.path("operator").asText(), change.path("operatorRole").asText(),
+        change.path("confirmedBy").asText(), change.path("reason").asText());
     journal.put("crmResult", "CANCELLED").put("message", "聚水潭和 CRM 订单均已取消");
   }
 
@@ -228,12 +231,14 @@ public class OrderRevisionService {
     return OrderEditorService.token(approval.<ObjectNode>deepCopy().retain("uuid", "instanceCode", "orderId"));
   }
 
-  static void authorizeSubmitterCancellation(CrmRepository db, JsonNode state, ObjectNode shipment, Actor actor, ObjectNode change) {
+  static void authorizeSaleCancellation(CrmRepository db, JsonNode state, ObjectNode shipment, Actor actor, ObjectNode change) {
     requireWriter(db, actor);
     var order = order(state, shipment.path("orderId").asText());
     TaxOrderAccess.requireVisible(order, actor);
     var candidate = validateCancellation(db, state, order, shipment, true, false);
-    change.put("cancelCrm", true).put("confirmedBy", "ORDER_CREATOR").put("operatorRole",actor.role())
+    var creator = OrderSubmitter.requireOperator(db, shipment.path("orderId").asText(), actor);
+    change.put("cancelCrm", true).put("confirmedBy", creator.authority(actor)).put("operatorRole",actor.role())
+        .put("submitterAccount",creator.account())
         .put("orderVersion", OrderEditorService.token(order)).put("approvalVersion", approvalVersion(candidate.approval()));
   }
 
@@ -242,7 +247,7 @@ public class OrderRevisionService {
     requireWriter(db, actor);
     var order = order(state, id);
     TaxOrderAccess.requireVisible(order, actor);
-    jst.requireSubmitter(id, actor);
+    jst.requireCancellationOperator(id, actor);
     requireVersion(input, state);
     return validateCancellation(db, state, order, document("jst_shipments", id, lock), lock, true);
   }

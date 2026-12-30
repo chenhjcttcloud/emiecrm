@@ -65,7 +65,7 @@ function JstConfirmationInfo({record,canConfirm,unchangedAmount}){
    <>
     <p>确认后按聚水潭更新当前执行明细{unchangedAmount?'，应收和实收不变':'和应收，实收不变'}，无需重复审批。</p>
     {!canConfirm&&<p>{change.isOrderSubmitter?'你是订单提交人，请核对店铺读写权限及最新订单信息。':
-     name?'请联系订单提交人（'+name+'）本人确认变更。':'请联系订单提交人本人确认变更。如无法核实提交人，请联系管理员。'}</p>}
+     name?'请联系订单提交人（'+name+'）或管理员确认变更。':'请联系订单提交人或管理员核对变更。'}</p>}
    </>}
   {sent&&<p className="external-warehouse-hint">本单{sent}，请核对实际发货商品和数量。确认不会修改出库记录。</p>}
   {checking&&<p className="external-warehouse-hint">{change.approvalMode==='JST_CONFIRM'?
@@ -148,7 +148,7 @@ export default function JushuitanExternalDifference({order,products,record,busy,
  }
  useEffect(()=>{setReason(change?.reason||'');setFunds({amount:'',method:'',reference:''})},[order?.id,change?.id,change?.fingerprint,change?.status]);
  const awaiting=change?.status==='AWAITING_FUNDS';
- const title=direct?'待订单提交人确认':localReview?'需人工核对':
+ const title=direct?'待订单提交人或管理员确认':localReview?'需人工核对':
   reviewed?'已审批，待跟进':paymentAuthorized?(awaiting?'待登记补收或退款':'已审批，待确认'):
   reviewRequired||['FAILED','UNKNOWN'].includes(approval?.status)||['AUTHORIZED','APPLY_BLOCKED'].includes(approval?.applicationStatus)?'需人工核对':
   externalApprovalNeedsPolling(approval)?'变更审批中':reviewOnly?'待飞书核对审批':'待飞书变更审批';
@@ -269,8 +269,8 @@ function ExternalApprovalPanel({order,products,record,api,onUpdate,busy,action,s
   <div className="feishu-flow-heading"><h3>聚水潭变更飞书审批</h3><strong role="status">{!approval&&change?.creditApprovalEligible!==true?'需人工核对':externalApprovalLabel(approval)}</strong></div>
   <OrderEditComparison before={approval?.beforeOrder} after={approval?.proposedOrder} products={products}/>
   {approval?.approvalMode==='ORDER_EDIT'?<p>{approval.applicationStatus==='STALE'
-   ?'这次修改未生效。请原提交人在“修改订单”中重新核对明细，确认后按新内容推送。'
-   :'这是原流程的改单审批记录。新修改请在“修改订单”中由原提交人核对确认。'}</p>:
+   ?'这次修改未生效。原提交人或管理员可在“修改订单”中重新核对明细，确认后按新内容推送。'
+   :'这是原流程的改单审批记录。新修改由原提交人或管理员在“修改订单”中核对确认。'}</p>:
    shipmentAction?<p>{approval.actionLabel||'发货变更'} · {approval.applicationStatus==='AUTHORIZED'?'请在“发货详情”中执行已批准的变更。':
     approval.applicationStatus==='APPLIED'?'执行结果以后续聚水潭同步为准。':'审批人在飞书处理，审批通过后需在“发货详情”中执行。'}</p>:
    reviewOnly?<p className="external-review-notice">{reviewed?'本次核对已通过，请人工跟进差异。':'本次仅提交核对审批，审批通过后仍需人工跟进。'}系统不会自动调整应收或修改出库记录。</p>:
@@ -279,8 +279,9 @@ function ExternalApprovalPanel({order,products,record,api,onUpdate,busy,action,s
    change?.creditApprovalEligible!==false&&<p className="feishu-flow-hint">变更单独提交飞书审批。通过后更新当前执行商品、运费、收货信息及应收，原订单审批和实际收款记录保留。</p>}
   {needsApplicant&&<p>{change.isOrderSubmitter&&!canSubmit&&!canRetry
    ? '你是订单提交人，暂时无法提交。请核对店铺读写权限、飞书账号绑定和原审批状态。'
+   : canRetry ? '仅原申请人可重试原申请，审批人在飞书处理。'
    : submitterName
-   ? <>{canSubmit||canRetry?'仅':'请联系'}订单提交人（{submitterName}）本人核对并确认提交，审批人在飞书处理。</>
+   ? <>{canSubmit?'':'请联系'}订单提交人（{submitterName}）或管理员{canSubmit?'可':''}核对并确认提交，审批人在飞书处理。</>
    : '未找到可核实的建单记录，请联系管理员核对订单提交人。'}</p>}
   {change?.creditApprovalEligible===false&&change.creditApprovalMessage&&<p role="alert">{change.creditApprovalMessage}</p>}
   {approval?.requestedBy&&<p>变更发起人　{approval.requestedBy}</p>}

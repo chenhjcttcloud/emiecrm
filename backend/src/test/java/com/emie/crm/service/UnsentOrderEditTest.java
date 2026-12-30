@@ -80,10 +80,17 @@ class UnsentOrderEditTest {
     record.putObject("auditContext").put("submitterAccount", "author");
   }
 
-  @ParameterizedTest @ValueSource(booleans = {true,false})
-  void keepsOriginalPushIdentityAndTheConfirmedProductMappingsCanBeUsedByTheWorker(boolean direct) {
+  private void confirmAsAdmin() {
+    record.put("source", "ADMIN_CONFIRMATION").put("status", "CONFIRMED")
+        .put("confirmedAs", "ADMIN").put("requestedBy", "manager").remove("instanceCode");
+    record.putObject("auditContext").put("submitterAccount", "author").put("requestRole", "管理员");
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"FEISHU","ORDER_CREATOR","ADMIN"})
+  void keepsOriginalPushIdentityAndTheConfirmedProductMappingsCanBeUsedByTheWorker(String authority) {
+    boolean direct = !"FEISHU".equals(authority);
     if (direct) {
-      confirmAsCreator();
+      if ("ADMIN".equals(authority)) confirmAsAdmin(); else confirmAsCreator();
       task.put("status", "FAILED").put("nextAttemptAt", Long.MAX_VALUE);
     }
     var prior = task.deepCopy();
@@ -123,9 +130,10 @@ class UnsentOrderEditTest {
     assertEquals("ACCEPTED", task.path("status").asText());
   }
 
-  @ParameterizedTest @ValueSource(booleans = {true,false})
-  void laterEditRequiresThePreviousVerifiedApplication(boolean direct) {
-    if (direct) confirmAsCreator();
+  @ParameterizedTest @ValueSource(strings = {"FEISHU","ORDER_CREATOR","ADMIN"})
+  void laterEditRequiresThePreviousVerifiedApplication(String authority) {
+    if ("ADMIN".equals(authority)) confirmAsAdmin();
+    if ("ORDER_CREATOR".equals(authority)) confirmAsCreator();
     UnsentOrderEdit.apply(db, proposed, products, record);
     proposed = (ObjectNode) db.parse(proposed.toString());
     assertThrows(ApiException.class, () -> UnsentOrderEdit.requireEditable(db, proposed, original, task, true));
@@ -136,11 +144,19 @@ class UnsentOrderEditTest {
     assertThrows(ApiException.class, () -> UnsentOrderEdit.requireEditable(db, proposed, original, task, true));
   }
 
-  @Test void onlyTheVerifiedCreatorCanAuthorizeADirectQueueChange() {
+  @Test void directQueueChangesRequireConsistentRoleAndCreatorEvidence() {
     confirmAsCreator();
     for (var invalid : List.of(record.deepCopy().put("confirmed", false), record.deepCopy().put("confirmedAs", "ADMIN"),
         record.deepCopy().put("requestedBy", "another"), record.deepCopy().put("instanceCode", "fake")))
       assertThrows(ApiException.class, () -> UnsentOrderEdit.apply(db, proposed, products, invalid));
+    confirmAsAdmin();
+    for (var invalid : List.of(record.deepCopy().put("confirmedAs","ADMIN_DRAFT"),
+        record.deepCopy().put("requestedBy","author"), record.deepCopy().put("source","SUBMITTER_CONFIRMATION")))
+      assertThrows(ApiException.class, () -> UnsentOrderEdit.apply(db, proposed, products, invalid));
+    record.withObject("auditContext").put("requestRole","销售");
+    assertThrows(ApiException.class, () -> UnsentOrderEdit.apply(db, proposed, products, record));
+    record.withObject("auditContext").put("requestRole","管理员").remove("submitterAccount");
+    assertThrows(ApiException.class, () -> UnsentOrderEdit.apply(db, proposed, products, record));
     assertEquals(0, writes);
   }
 

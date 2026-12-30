@@ -65,16 +65,16 @@ public class FeishuExternalChangeApprovalService {
     actor.require("business.write");
     jst.requireShipmentAccess(orderId, actor);
     require(input.path("confirmed").isBoolean() && input.path("confirmed").asBoolean(),
-        "请订单提交人核对变更并确认发起飞书审批");
+        "请原提交人或管理员核对变更并确认发起飞书审批");
     require(client.identityReady(), "飞书审批应用尚未配置完成");
-    String openId = OrderSubmitter.requireOpenId(db, client.appId(), orderId, actor.name());
+    String openId = OrderSubmitter.requireOpenId(db, client.appId(), orderId, actor);
     require(client.ready("销售订单"), "销售订单飞书审批尚未配置完成");
     String reason = input.path("reason").asText().strip();
     require(!reason.isBlank() && reason.length() <= 200, "请填写本次变更原因（不超过200字）");
     require(!input.path("id").asText().isBlank() && !input.path("fingerprint").asText().isBlank(), "变更编号或版本缺失，请刷新后重试");
     var initial = record(orderId, false);
     requireOriginalApproval(orderId);
-    require(!JushuitanConfirmation.applies(initial), "聚水潭已变更商品或金额，请由建单人直接核对，无需提交飞书审批");
+    require(!JushuitanConfirmation.applies(initial), "聚水潭已变更商品或金额，请由原提交人或管理员直接核对，无需提交飞书审批");
     var previous = approval(initial);
     if (previous != null && blocksNewRequest(previous)) {
       requireMayReuse(previous, actor, openId);
@@ -137,7 +137,7 @@ public class FeishuExternalChangeApprovalService {
           "变更审批状态已变化，请刷新后重试");
       var originalApproval = requireOriginalApproval(orderId);
       requireDifference(shipment, input);
-      require(!JushuitanConfirmation.merchandiseChange(shipment), "聚水潭已变更商品或金额，请由建单人直接核对，无需提交飞书审批");
+      require(!JushuitanConfirmation.merchandiseChange(shipment), "聚水潭已变更商品或金额，请由原提交人或管理员直接核对，无需提交飞书审批");
       requireNoReceiptApproval(orderId);
       var proposal = ExternalCreditChange.proposal(mapper, shipment, state, environment);
       var candidate = proposal.effective();
@@ -235,7 +235,7 @@ public class FeishuExternalChangeApprovalService {
       if (!orderEdit && "AMEND".equals(input.path("kind").asText())) {
         require(proposal.action().path("warehouseId").asLong()!=shipment.at("/request/wms_co_id").asLong()
             && CreditOrderEdit.termsMatch(proposal.beforeOrder(),proposal.effective()),
-            "发货审批仅支持原商品换仓。修改商品或金额请由原提交人在修改订单中确认");
+            "发货审批仅支持原商品换仓。修改商品或金额请由原提交人或管理员在修改订单中确认");
       }
       var current = approval(shipment);
       if (current != null && (blocksNewRequest(current) ||

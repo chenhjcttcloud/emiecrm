@@ -8,7 +8,7 @@ import './externalApproval.css';
 
 const labels={
  NONE:'暂无申请',QUEUED:'待发起',SUBMITTING:'提交中',UNKNOWN:'结果待核对',PENDING:'飞书审批中',
- APPROVED:'已通过',CONFIRMED:'提交人已确认',FAILED:'提交失败',REJECTED:'已驳回',CANCELED:'已撤回',DELETED:'已删除',STALE:'申请已失效'
+ APPROVED:'已通过',CONFIRMED:'已确认',FAILED:'提交失败',REJECTED:'已驳回',CANCELED:'已撤回',DELETED:'已删除',STALE:'申请已失效'
 };
 const empty={path:'',record:null,loading:false,error:''};
 const awaitingDecision=record=>['QUEUED','SUBMITTING','UNKNOWN','PENDING'].includes(record?.status);
@@ -118,6 +118,11 @@ export function notesChangeRows(before,after){
  return rows;
 }
 
+function confirmedEditLabel(record){
+ const role=record.confirmedAs || (record.source==='ADMIN_CONFIRMATION'?'ADMIN':record.source==='SUBMITTER_CONFIRMATION'?'ORDER_CREATOR':'');
+ return (role==='ADMIN'?'管理员':role==='ORDER_CREATOR'?'提交人':'')+'已确认并生效';
+}
+
 function EditSnapshot({record}){
  const products=Object.entries(record.productNames||{}).map(([id,product])=>({id,...product}));
  return <OrderEditComparison before={record.beforeOrder} after={record.proposedOrder} products={products}/>;
@@ -138,7 +143,7 @@ export function OrderNotesApproval({approval,disabled=false,editing=false,onSync
  const instanceUrl=approvalInstanceUrl(record?.instanceCode);
  const images=Array.isArray(record?.proposedAttachments)?record.proposedAttachments.filter(image=>privateVoucherUrl(image?.url)):[];
  const confirmed=edit&&record?.status==='CONFIRMED';
- const status=confirmed?'提交人已确认并生效':record?.applicationStatus==='APPLIED'?'已通过并生效':
+ const status=confirmed?confirmedEditLabel(record):record?.applicationStatus==='APPLIED'?'已通过并生效':
   record?.applicationStatus==='APPLY_BLOCKED'?'已通过，待核对':
   record?.applicationStatus==='STALE'?'申请已失效':labels[record?.status];
  const title=edit?(confirmed?'订单修改记录':'订单修改审批'):'备注与附件变更审批';
@@ -155,7 +160,7 @@ export function OrderNotesApproval({approval,disabled=false,editing=false,onSync
    {edit&&<><EditSnapshot record={record}/>
     {record.history?.length>0&&<details className="feishu-flow-history"><summary>历史订单修改（{record.history.length}）</summary>
      {record.history.map(entry=><article key={entry.id}>
-      <p>{approvalTime(entry.createdAt)}　{entry.requestedBy}　{entry.status==='CONFIRMED'?'提交人已确认并生效':entry.applicationStatus==='APPLIED'?'已通过并生效':entry.applicationStatus==='STALE'?'已失效':labels[entry.status]}</p>
+      <p>{approvalTime(entry.createdAt)}　{entry.requestedBy}　{entry.status==='CONFIRMED'?confirmedEditLabel(entry):entry.applicationStatus==='APPLIED'?'已通过并生效':entry.applicationStatus==='STALE'?'已失效':labels[entry.status]}</p>
       <p>{entry.reason}</p><EditSnapshot record={entry}/>
       {approvalInstanceUrl(entry.instanceCode)&&<a href={approvalInstanceUrl(entry.instanceCode)} target="_blank" rel="noreferrer">查看飞书审批</a>}
      </article>)}</details>}</>}

@@ -57,20 +57,22 @@ class OrderListServiceTest {
     var ids = new ArrayList<String>(); response.path("rows").forEach(row -> ids.add(row.path("id").asText())); return ids;
   }
 
-  @Test void cancelledCreditRowsExposeOnlyTheSubmittersOwnAction() {
-    var signer = new Actor("sales","销售",Set.of("business.read","business.write"));
+  @ParameterizedTest @CsvSource({"销售,true,false","管理员,true,true","管理员,false,false"})
+  void cancelledCreditRowsExposeActionsToBoundSubmitterAndAdministrator(String role, boolean bound, boolean canActForOther) {
+    var actor = new Actor("sales",role,Set.of("business.read","business.write"));
     var identity = new FeishuChangeVerification.Binding("sales","ou_test");
-    when(jushuitan.submitterIdentities()).thenReturn(new FeishuChangeVerification.Identities(Map.of("sales",identity)));
+    when(jushuitan.submitterIdentities()).thenReturn(new FeishuChangeVerification.Identities(bound ? Map.of("sales",identity) : Map.of()));
     when(db.rows(startsWith("SELECT r.order_id,r.actor_name"),any(Object[].class))).thenReturn(List.of(
         java.util.Map.of("order_id","mine","actor_name","sales"),java.util.Map.of("order_id","other","actor_name","other")));
-    for (var id : List.of("mine","other")) {
+    for (var id : List.of("mine","other","unknown")) {
       order(id,"已批准","100").put("owner",id.equals("mine")?"张三":"李四");
       shipments.add(mapper.createObjectNode().put("orderId",id).put("environment","sandbox")
           .put("status","CANCELLED").put("nativeStatus","Cancelled").put("creditFulfillment",true));
     }
-    var result = service.list(1,20,defaults(),signer);
-    assertTrue(result.at("/shipments/mine/canSubmitForOrder").asBoolean());
-    assertFalse(result.at("/shipments/other/canSubmitForOrder").asBoolean(true));
+    var result = service.list(1,20,defaults(),actor);
+    assertEquals(bound,result.at("/shipments/mine/canSubmitForOrder").booleanValue());
+    assertEquals(canActForOther,result.at("/shipments/other/canSubmitForOrder").booleanValue());
+    assertFalse(result.at("/shipments/unknown/canSubmitForOrder").asBoolean(true));
     assertFalse(result.toString().contains("ou_test"));
     verify(jushuitan,times(1)).submitterIdentities();
   }

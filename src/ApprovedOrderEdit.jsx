@@ -93,7 +93,7 @@ export default function ApprovedOrderEdit({order, requesterName, products, shipm
           <OrderEditComparison before={order} after={proposal} products={products}/>
         </> : <>
           {proposal && <p className="approved-edit-proposal" role="status">
-            {check.proposalId ? (check.requestedBy || '管理员') + ' 保存了修改方案，待原提交人确认。' : '已带入上次未生效的修改，请重新核对。'}
+            {check.proposalId ? (check.requestedBy || '管理员') + ' 保存了修改方案，请核对后确认。' : '已带入上次未生效的修改，请重新核对。'}
           </p>}
           <p className="approval-lock-note">{impact}</p>
           <div className="approved-edit-heading">

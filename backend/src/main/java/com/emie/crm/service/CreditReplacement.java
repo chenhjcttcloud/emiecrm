@@ -15,7 +15,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
-/** A submitter-confirmed replacement changes fulfillment and receivables, never a cash receipt. */
+/** A confirmed replacement changes fulfillment and receivables, never a cash receipt. */
 final class CreditReplacement {
   private static final String MODE = JushuitanCreditPushPolicy.ACCOUNTING_MODE;
   private static final Set<String> LIVE = Set.of("WaitConfirm", "WaitFConfirm", "Question", "Delivering", "Sent", "WaitOuterSent");
@@ -31,7 +31,7 @@ final class CreditReplacement {
     String env = sandbox ? "sandbox" : "production";
     var order = ExternalCreditChange.order(state, record.path("orderId").asText());
     boolean manual = "CANCELLED".equals(record.path("status").asText());
-    require(!operator.isBlank() && !reason.isBlank() && reason.length() <= 200, "请核对提交人和修改原因");
+    require(!operator.isBlank() && !reason.isBlank() && reason.length() <= 200, "请核对操作人和修改原因");
     require(record.path("creditFulfillment").booleanValue() && MODE.equals(record.path("accountingMode").asText())
         && JushuitanCreditPushPolicy.sameApprovedContents(record.path("snapshot"), order)
         && JushuitanOrderIdentity.valid(record.path("soId").asText(), order)
@@ -186,11 +186,13 @@ final class CreditReplacement {
     bound.set("externalDifference", change);
     var marker = JushuitanConfirmation.marker(mapper, bound, amendment.path("originalApproval"), effective,
         amendment.path("operator").asText());
+    marker.put("confirmedAs",amendment.path("confirmedAs").asText("ORDER_CREATOR"))
+        .put("operatorRole",amendment.path("operatorRole").asText());
     change.put("confirmedAt", marker.path("appliedAt").asText()).put("closedAt", marker.path("appliedAt").asText());
     change.set("approval", marker.deepCopy());
     bound.set("executionApproval", marker);
     bound.withArray("externalChanges").add(change);
-    require(ApprovedCreditExecution.trusted(bound, record.path("snapshot")), "换单回查缺少有效的提交人确认记录");
+    require(ApprovedCreditExecution.trusted(bound, record.path("snapshot")), "换单回查缺少有效的确认记录");
     amendment.remove("conflict");
     amendment.set("oldRequest", record.path("request").deepCopy());
     amendment.put("newOId", actual.path("o_id").longValue()).put("status", "COMPLETE")

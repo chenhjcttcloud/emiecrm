@@ -68,6 +68,8 @@ class FeishuOrderNotesApprovalServiceTest {
     }
     @Override public List<Map<String, Object>> rows(String sql, Object... args) {
       if (sql.contains("order_number_reservations")) return List.of(Map.of("actor_name", creator, "order_id", "o1"));
+      if (sql.contains("SELECT display_name FROM user_profiles") && "admin".equals(args[0]))
+        return List.of(Map.of("display_name", "管理员甲"));
       if (sql.contains("p.name AS user_name")) return List.of(
           Map.of("user_name", "sales", "display_name", salesDisplayName, "open_id", "ou_sales"),
           Map.of("user_name", "admin", "display_name", "管理员甲", "open_id", "ou_admin"),
@@ -533,42 +535,52 @@ class FeishuOrderNotesApprovalServiceTest {
     assertEquals(24,order().path("total").asInt());
   }
 
-  @Test void adminCanDraftWithoutFeishuButCannotConfirmForOthersOrUseAnOutOfScopeShop() {
+  @Test void adminCanConfirmWithoutFeishuButCannotUseAnOutOfScopeShopOrSubmitAnUnboundFeishuRequest() {
     var hidden = new Actor("admin","管理员",sales.permissions(),false,new ShopScope("sandbox",Set.of()));
     assertEquals(404,assertThrows(ApiException.class,()->service.getEdit("o1",hidden)).status());
+    assertEquals(404,assertThrows(ApiException.class,()->service.confirmEdit("o1",editRequest(),hidden)).status());
     var unbound = new Actor("unbound","管理员",sales.permissions());
     assertTrue(service.getEdit("o1",unbound).path("canSubmit").asBoolean());
-    assertFalse(service.getEdit("o1",unbound).path("canConfirm").asBoolean());
-    assertEquals(403,assertThrows(ApiException.class,()->service.confirmEdit("o1",editRequest(),unbound)).status());
+    assertTrue(service.getEdit("o1",unbound).path("canConfirm").asBoolean());
     assertEquals(403,assertThrows(ApiException.class,()->service.submitEdit("o1",editRequest(),unbound)).status());
     assertNull(current);
+    var result = service.confirmEdit("o1",editRequest(),unbound);
+    assertEquals("ADMIN",result.path("confirmedAs").asText());
+    assertEquals("unbound",result.path("requestedBy").asText());
   }
 
-  @Test void creatorConfirmationAppliesOnceAndAuditsWithoutFeishuOrCashMovement() {
+  @ParameterizedTest @ValueSource(booleans = {true,false})
+  void confirmationAppliesOnceAndAuditsWithoutFeishuOrCashMovement(boolean own) {
+    var operator = own ? sales : admin;
     var request = editRequest();
     var baseline = original.deepCopy();
-    var info = service.getEdit("o1", sales);
+    var info = service.getEdit("o1", operator);
     assertTrue(info.path("canConfirm").asBoolean());
     assertEquals(request.path("baseOrderEtag"), info.path("baseOrderEtag"));
-    var result = service.confirmEdit("o1", request, sales);
+    var result = service.confirmEdit("o1", request, operator);
     assertEquals("CONFIRMED", result.path("status").asText());
     assertEquals("APPLIED", result.path("applicationStatus").asText());
-    assertEquals("SUBMITTER_CONFIRMATION", result.path("source").asText());
+    assertEquals(own ? "SUBMITTER_CONFIRMATION" : "ADMIN_CONFIRMATION", result.path("source").asText());
+    assertEquals(own ? "sales" : "管理员甲", result.path("requestedBy").asText());
+    assertEquals(own ? "ORDER_CREATOR" : "ADMIN", result.path("confirmedAs").asText());
     assertFalse(result.has("instanceCode"));
     assertFalse(current.has("form"));
     assertFalse(current.has("openId"));
     service.sendQueued("o1");
-    service.syncEdit("o1", sales);
-    assertEquals(result.path("id"), service.confirmEdit("o1", request, sales).path("id"));
+    assertEquals(result.path("confirmedAs"), service.syncEdit("o1", sales).path("confirmedAs"));
+    assertEquals(result.path("id"), service.confirmEdit("o1", request, operator).path("id"));
     assertEquals(409, assertThrows(ApiException.class, () ->
-        service.confirmEdit("o1", request.deepCopy().put("freight", 3), sales)).status());
+        service.confirmEdit("o1", request.deepCopy().put("freight", 3), operator)).status());
     assertEquals(2, state.path("revision").asInt());
     assertEquals(34, order().path("total").asInt());
     assertEquals(7, order().path("paid").asInt());
     assertEquals(baseline, original);
     var detail = auditAt("CONFIRMED");
     assertEquals("sales", detail.path("submitterAccount").asText());
-    assertEquals("ORDER_CREATOR", detail.path("confirmedAs").asText());
+    assertEquals(operator.name(), detail.path("requestedBy").asText());
+    assertEquals(operator.name(), audits.getFirst().user());
+    assertEquals(operator.role(), detail.path("requestRole").asText());
+    assertEquals(own ? "ORDER_CREATOR" : "ADMIN", detail.path("confirmedAs").asText());
     assertEquals(24, detail.at("/before/total").asInt());
     assertEquals(34, detail.at("/after/total").asInt());
     assertEquals(1, audits.size());
@@ -578,11 +590,13 @@ class FeishuOrderNotesApprovalServiceTest {
   @Test void directConfirmationRejectsStaleOrdersOtherActorsAndUnsafeRequests() {
     var request = editRequest();
     var before = state.deepCopy();
-    for (var actor : List.of(admin, previous, reader))
+    for (var actor : List.of(new Actor("admin", "管理员", Set.of("business.read")),
+        new Actor("admin", "销售", admin.permissions()), previous, reader))
       assertThrows(ApiException.class, () -> service.confirmEdit("o1", request, actor));
     for (var invalid : List.of(request.deepCopy().put("confirmed", false), request.deepCopy().put("reason", ""),
         request.deepCopy().put("paid", 0), request.deepCopy().put("baseOrderEtag", "old")))
-      assertThrows(ApiException.class, () -> service.confirmEdit("o1", invalid, sales));
+      for (var operator : List.of(sales, admin))
+        assertThrows(ApiException.class, () -> service.confirmEdit("o1", invalid, operator));
     shipment = mapper.createObjectNode().put("status", "ACCEPTED").put("orderId", "o1");
     assertThrows(ApiException.class, () -> service.confirmEdit("o1", request, sales));
     assertEquals(before, state);

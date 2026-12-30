@@ -45,7 +45,7 @@ test('仅格式变化不能确认，替换等价商品、增删行、微调单�
     {goods:10,freight:0,freeAmount:0,total:10,difference:-1,changed:true,problem:''});
 });
 
-test('二次确认按原提交人身份和实际推送方式说明影响', () => {
+test('二次确认按服务端确认权限和实际推送方式说明影响', () => {
   const view = {mode:'CREDIT',willPush:true,canConfirm:true};
   assert.match(editConfirmation(view,0).impact,/先取消聚水潭原单/);
   assert.match(editConfirmation({...view,cancelled:true},0).impact,/原单已取消/);

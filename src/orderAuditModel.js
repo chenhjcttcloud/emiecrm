@@ -23,8 +23,11 @@ const lookup = (map,key) => Object.hasOwn(map,key) ? map[key] : '';
 export const auditField = field => lookup(fields,field) || field;
 
 export function auditStatus(detail) {
-  if (detail.confirmedAs === 'ADMIN_DRAFT' && detail.stage === 'REQUESTED') return '已代拟，待原提交人确认';
-  if (detail.actionKind === 'ORDER_EDIT' && detail.confirmedAs === 'ORDER_CREATOR' && detail.stage === 'EXECUTING') return '原提交人已确认，换单处理中';
+  if (detail.confirmedAs === 'ADMIN_DRAFT' && detail.stage === 'REQUESTED') return '已代拟，待原提交人或管理员确认';
+  if (detail.actionKind === 'ORDER_EDIT' && detail.stage === 'EXECUTING') {
+    if (detail.confirmedAs === 'ADMIN') return '管理员已确认，换单处理中';
+    if (detail.confirmedAs === 'ORDER_CREATOR') return '原提交人已确认，换单处理中';
+  }
   if (detail.stage === 'APPLICATION') return lookup(outcomes,detail.applicationStatus);
   if (detail.type === 'JST_SHIPMENT_CHANGE') {
     if (detail.crmResult === 'REVIEW') return '聚水潭已取消 · CRM 待确认作废';

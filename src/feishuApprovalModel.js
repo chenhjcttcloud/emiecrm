@@ -52,13 +52,13 @@ export function orderListApprovalStatus(order, record, shipment) {
   if (record ? record.status !== 'APPROVED' : order.status !== '已批准' || isLegacyOrder(order)) return null;
   if (activeConfirmedEdit(shipment))
     return {label:shipment.amendment.status === 'AWAITING_FUNDS' ? '待处理差额' : '换单待核对',
-      tone:'order-review', title:'原提交人已确认修改，请在发货详情核对换单进度'};
+      tone:'order-review', title:'修改已确认，请在发货详情核对换单进度'};
   if (shipment?.status === 'CANCELLED' && (order.editDraftBy ||
       shipment.externalApproval?.approvalMode === 'ORDER_EDIT' && shipment.externalApproval.applicationStatus === 'STALE'))
-    return {label:'原单已取消',tone:'order-review',title:'请原提交人在“修改订单”中核对并确认后重新推送'};
+    return {label:'原单已取消',tone:'order-review',title:'原提交人或管理员可在“修改订单”中核对并确认后重新推送'};
   if (shipment?.creditFulfillment && shipment.status === 'CANCELLED' && shipment.nativeStatus === 'Cancelled' &&
       order.status === '已批准' && moneyCents(order.paid) === 0 && !isLegacyOrder(order))
-    return {label:'待确认作废', tone:'order-review', title:'聚水潭已取消，CRM 仍计入业绩和待回款，待提交人确认是否作废'};
+    return {label:'待确认作废', tone:'order-review', title:'聚水潭已取消，CRM 仍计入业绩和待回款，待原提交人或管理员确认是否作废'};
   if (pendingNativeModification(record)) return changing;
 
   const application = approvedNativeModification(record)?.applicationStatus;

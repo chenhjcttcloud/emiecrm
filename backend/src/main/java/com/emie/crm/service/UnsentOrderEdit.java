@@ -62,10 +62,16 @@ final class UnsentOrderEdit {
   private static boolean authorized(JsonNode record) {
     if (!"ORDER_EDIT".equals(record.path("kind").asText()) || !record.path("confirmed").booleanValue()
         || record.path("id").asText().isBlank() || record.path("originalInstanceCode").asText().isBlank()) return false;
-    if ("CONFIRMED".equals(record.path("status").asText()))
-      return "SUBMITTER_CONFIRMATION".equals(record.path("source").asText()) && !record.hasNonNull("instanceCode")
-          && "ORDER_CREATOR".equals(record.path("confirmedAs").asText()) && !record.path("requestedBy").asText().isBlank()
-          && record.path("requestedBy").equals(record.at("/auditContext/submitterAccount"));
+    if ("CONFIRMED".equals(record.path("status").asText())) {
+      var creator = record.at("/auditContext/submitterAccount");
+      var operator = record.path("requestedBy");
+      if (record.hasNonNull("instanceCode") || creator.asText("").isBlank() || operator.asText("").isBlank()) return false;
+      if ("ADMIN_CONFIRMATION".equals(record.path("source").asText()))
+        return "ADMIN".equals(record.path("confirmedAs").asText())
+            && "管理员".equals(record.at("/auditContext/requestRole").asText()) && !creator.equals(operator);
+      return "SUBMITTER_CONFIRMATION".equals(record.path("source").asText())
+          && "ORDER_CREATOR".equals(record.path("confirmedAs").asText()) && creator.equals(operator);
+    }
     return "APPROVED".equals(record.path("status").asText()) && !record.path("instanceCode").asText().isBlank()
         && !record.path("instanceCode").equals(record.path("originalInstanceCode"));
   }
@@ -88,7 +94,7 @@ final class UnsentOrderEdit {
     require(sameFields(expected, task.path("input")), "推单资料与冻结订单不一致，请先核对店铺、仓库、收件信息和商品");
   }
 
-  /** Caller holds the state lock, verified the submitter or historical Feishu decision, and rechecked requireEditable. */
+  /** Caller holds the state lock, verified the operator or historical Feishu decision, and rechecked requireEditable. */
   static void apply(CrmRepository db, JsonNode order, JsonNode products, ObjectNode record) {
     if (!JushuitanCreditPushPolicy.optedIn(order)) return;
     String id = order.path("id").asText();
@@ -118,7 +124,7 @@ final class UnsentOrderEdit {
     // Only a new explicit confirmation authorizes immediate dispatch. Historical approvals keep their retry schedule.
     if ("CONFIRMED".equals(record.path("status").asText())) {
       task.remove("missingFields");
-      task.put("status", "QUEUED").put("nextAttemptAt", 0).put("message", "提交人已确认修改，等待推送聚水潭");
+      task.put("status", "QUEUED").put("nextAttemptAt", 0).put("message", "修改已确认，等待推送聚水潭");
     }
     task.put("orderEditApprovalId", record.path("id").asText()).put("updatedAt", CrmRepository.now());
     require(db.jdbc().update("UPDATE jst_credit_pushes SET payload=?,updated_at=CURRENT_TIMESTAMP(3) WHERE order_id=?",

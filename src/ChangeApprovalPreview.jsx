@@ -45,7 +45,7 @@ function ChangeApprovalPreview({title,order,signerName,submitterName,requesterNa
    <p>订单　{orderNumber(order)}　{order.customer}</p>
    <p>签单人　<strong>{signerName||order.owner||'未指定'}</strong></p>
    {submitterName&&<p>提交人　<strong>{submitterName}</strong></p>}
-   {requesterName&&<p>{editAction?'本次操作人':'本次申请人'}　<strong>{requesterName}</strong></p>}
+   {requesterName&&<p>{editAction||directCancellation?'本次操作人':'本次申请人'}　<strong>{requesterName}</strong></p>}
    {children}
    <p className="change-reason"><strong>变更原因</strong>　{reason}</p>
    <p className="change-impact">{impact}</p>

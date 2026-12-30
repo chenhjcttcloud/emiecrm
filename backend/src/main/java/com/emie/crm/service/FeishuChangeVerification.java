@@ -143,15 +143,14 @@ record FeishuChangeVerification(CrmRepository db, FeishuApprovalClient client, O
 
   record Confirmation(String openId, String confirmedAs) {}
 
-  // Only CRM edits can use administrator authority. A creator confirmation stays creator-only on replay.
+  // Historical CRM edits can lack a reservation. A cancellation or ERP change always needs one.
   Confirmation requireConfirmation(JsonNode order, Actor actor, boolean edit) {
     require(client.identityReady(), "飞书审批应用尚未配置完成");
     String id = order.path("id").asText();
-    if (!edit) return new Confirmation(OrderSubmitter.requireOpenId(db, client.appId(), id, actor.name()), "ORDER_CREATOR");
-    var creator = OrderSubmitter.load(db, java.util.List.of(id)).get(id);
-    boolean own = creator != null && creator.account().equals(actor.name());
-    if (!own && !administrator(actor)) throw new ApiException(403, "仅原提交人或管理员可发起修改，请联系管理员核对建单记录");
-    return new Confirmation(OrderSubmitter.requireBinding(db, client.appId(), actor.name()), own ? "ORDER_CREATOR" : "ADMIN");
+    var creator = edit && administrator(actor) ? OrderSubmitter.load(db, java.util.List.of(id)).get(id)
+        : OrderSubmitter.requireOperator(db, id, actor);
+    String authority = creator == null ? "ADMIN" : creator.authority(actor);
+    return new Confirmation(OrderSubmitter.requireBinding(db, client.appId(), actor.name()), authority);
   }
 
   void verifyConfirmation(JsonNode order, Actor actor, JsonNode frozen, boolean edit) {

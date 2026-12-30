@@ -15,6 +15,8 @@ import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 /** Same disposable MySQL fixture as the approval tests. All ERP and Feishu operations are local mocks. */
@@ -23,6 +25,8 @@ class CreditReplacementDatabaseTest {
   private final ExternalCreditChangeApplicationDatabaseTest f = new ExternalCreditChangeApplicationDatabaseTest();
   private final CreditReplacementTest sale = new CreditReplacementTest();
   private final Actor creator = new Actor("author", "销售", Set.of("business.read", "business.write"));
+  private final Actor admin = new Actor("admin", "管理员", creator.permissions());
+  private final Actor approver = new Actor("supervisor", "主管", Set.of("business.read","business.write","order.approve"));
   private OrderEditConfirmationService edits;
   private final Map<String, ObjectNode> erp = new HashMap<>();
   private boolean timeout, archivedOutbound, showNew = true;
@@ -113,8 +117,10 @@ class CreditReplacementDatabaseTest {
     return f.db.parse(f.jdbc.queryForObject("SELECT payload FROM jst_shipments WHERE order_id=?",String.class,ID));
   }
 
-  private ObjectNode confirmation(int price) {
-    var view = edits.get(ID,creator);
+  private ObjectNode confirmation(int price) { return confirmation(price,creator); }
+
+  private ObjectNode confirmation(int price, Actor operator) {
+    var view = edits.get(ID,operator);
     assertTrue(view.path("canConfirm").asBoolean(),view.toString());
     var input = OrderEditorService.project(view,List.of("baseOrderEtag","version"))
         .put("intent","CONFIRM").put("confirmed",true).put("requestId","confirm-credit-change-001")
@@ -123,7 +129,8 @@ class CreditReplacementDatabaseTest {
     return input;
   }
 
-  private void checkCompleted(int total) {
+  private void checkCompleted(int total, Actor operator) {
+    String authority=operator.equals(creator)?"ORDER_CREATOR":"ADMIN";
     var current = f.db.state(false);
     var order = current.at("/orders/0");
     var record = shipment();
@@ -144,19 +151,27 @@ class CreditReplacementDatabaseTest {
     assertEquals(record.path("oId"),task.path("oId"));
     assertEquals(ID,task.at("/replacementHistory/0/soId").asText());
     assertEquals(1,f.jdbc.queryForObject("SELECT COUNT(*) FROM order_edit_confirmations WHERE status='CONFIRMED'",Integer.class));
+    var ledger=f.db.parse(f.jdbc.queryForObject("SELECT payload FROM order_edit_confirmations WHERE actor_name=? AND status='CONFIRMED'",String.class,operator.name()));
+    assertEquals("author",ledger.path("submitterAccount").asText());
+    assertEquals(operator.role(),ledger.path("operatorRole").asText());
+    assertEquals(authority,ledger.path("confirmedAs").asText());
+    assertEquals(record.at("/amendment/id"),ledger.path("amendmentId"));
     assertEquals(0,f.jdbc.queryForObject("SELECT COUNT(*) FROM receipts",Integer.class));
     assertEquals(sale.approval,f.db.parse(f.jdbc.queryForObject("SELECT payload FROM feishu_order_approvals",String.class)));
     assertEquals(0,f.jdbc.queryForObject("SELECT COUNT(*) FROM feishu_order_notes_approvals",Integer.class));
     verify(f.client,times(1)).upload(any());
     var logs = f.db.documents("audit",true,500);
-    assertTrue(logs.stream().anyMatch(log -> "author".equals(log.path("user").asText())
+    assertTrue(logs.stream().anyMatch(log -> operator.name().equals(log.path("user").asText())
+        && authority.equals(log.at("/details/confirmedAs").asText()) && "author".equals(log.at("/details/submitterAccount").asText())
         && "EXECUTING".equals(log.at("/details/stage").asText()) && "客户换儿童款".equals(log.at("/details/reason").asText())));
     var completed = logs.stream().map(log -> log.path("details"))
         .filter(detail -> "COMPLETE".equals(detail.path("operationStatus").asText())).toList();
     assertEquals(1,completed.size());
     var event = completed.getFirst();
-    assertEquals("author",event.path("operator").asText());
-    assertEquals("ORDER_CREATOR",event.path("confirmedAs").asText());
+    assertEquals(operator.name(),event.path("operator").asText());
+    assertEquals(operator.name(),event.path("requestedBy").asText());
+    assertEquals("author",event.path("submitterAccount").asText());
+    assertEquals(authority,event.path("confirmedAs").asText());
     assertEquals(ID,event.path("oldSoId").asText());
     assertEquals(ID+"-R1",event.path("newSoId").asText());
     assertEquals("adult",event.at("/before/items/0/product").asText());
@@ -165,31 +180,35 @@ class CreditReplacementDatabaseTest {
     assertFalse(logs.toString().contains("13800000000"));
   }
 
-  @Test void staleCancelledEditRequiresCreatorConfirmationAndUsesOnlyOneNewExecution() {
-    var view = edits.get(ID,creator);
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void staleCancelledEditRequiresConfirmationAndUsesOnlyOneNewExecution(boolean byAdmin) {
+    var operator=byAdmin?admin:creator;
+    var view = edits.get(ID,operator);
     assertEquals("child",view.at("/proposedOrder/items/0/product").asText());
     assertTrue(view.path("cancelled").asBoolean());
-    var input = confirmation(161);
-    assertThrows(ApiException.class, () -> edits.submit(ID,input.deepCopy().put("confirmed",false),creator));
-    var admin = new Actor("admin","管理员",creator.permissions());
-    assertEquals(403,assertThrows(ApiException.class, () -> edits.submit(ID,input,admin)).status());
-    var first = edits.submit(ID,input,creator);
+    var input = confirmation(161,operator);
+    assertThrows(ApiException.class, () -> edits.submit(ID,input.deepCopy().put("confirmed",false),operator));
+    assertEquals(403,assertThrows(ApiException.class, () -> edits.submit(ID,input,approver)).status());
+    var first = edits.submit(ID,input,operator);
     assertEquals("CONFIRMED",first.path("status").asText(),first.toString());
-    assertEquals(first,edits.submit(ID,input,creator));
+    assertEquals(first,edits.submit(ID,input,operator));
+    assertThrows(ApiException.class,() -> edits.submit(ID,input,byAdmin?creator:admin));
     assertEquals("STALE",shipment().at("/externalApprovalHistory/0/applicationStatus").asText());
     verify(f.client,never()).mutate(anyString(),anyString(),any());
-    checkCompleted(322);
+    checkCompleted(322,operator);
   }
 
-  @Test void editableActiveOrderCancelsOldExecutionThenUpdatesOnlyReceivable() {
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void editableActiveOrderCancelsOldExecutionThenUpdatesOnlyReceivable(boolean byAdmin) {
+    var operator=byAdmin?admin:creator;
     sale.old.put("status","WaitConfirm");
     sale.shipment.remove("externalApproval");
     sale.shipment.put("status","ACCEPTED").put("nativeStatus","WaitConfirm");
     f.jdbc.update("UPDATE jst_shipments SET payload=? WHERE order_id=?",f.db.encode(sale.shipment),ID);
-    var result = edits.submit(ID,confirmation(180),creator);
+    var result = edits.submit(ID,confirmation(180,operator),operator);
     assertEquals("CONFIRMED",result.path("status").asText(),result.toString());
     verify(f.client,times(1)).mutate(anyString(),anyString(),any());
-    checkCompleted(360);
+    checkCompleted(360,operator);
   }
 
   @Test void unapprovedSaleOrArchivedOutboundNeverAllowsDispatch() {
@@ -205,25 +224,27 @@ class CreditReplacementDatabaseTest {
     assertFalse(shipment().has("amendment"));
   }
 
-  @Test void timedOutUploadOnlyReconcilesThePersistedNumber() {
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void timedOutUploadOnlyReconcilesThePersistedNumber(boolean byAdmin) {
+    var operator=byAdmin?admin:creator;
+    var resumer=byAdmin?creator:admin;
     timeout = true;
     showNew = false;
-    var input = confirmation(180);
-    assertEquals("PENDING",edits.submit(ID,input,creator).path("status").asText());
+    var input = confirmation(180,operator);
+    assertEquals("PENDING",edits.submit(ID,input,operator).path("status").asText());
     assertEquals("UNKNOWN",shipment().at("/amendment/status").asText());
-    assertEquals("PENDING",edits.submit(ID,input,creator).path("status").asText());
+    assertEquals("PENDING",edits.submit(ID,input,operator).path("status").asText());
     assertThrows(ApiException.class, () -> BusinessService.receiptExecutionView(f.db,sale.order));
     var resume = f.db.object().put("amendmentId",shipment().at("/amendment/id").asText());
-    var admin=new Actor("admin","管理员",Set.of("order.approve","business.read","business.write"));
-    assertThrows(ApiException.class, () -> f.service.continueAmendment(ID,resume,admin));
-    assertThrows(ApiException.class, () -> f.service.continueAmendment(ID,resume.deepCopy().put("amendmentId","older"),creator));
-    f.service.continueAmendment(ID,resume,creator);
+    assertThrows(ApiException.class, () -> f.service.continueAmendment(ID,resume,approver));
+    assertThrows(ApiException.class, () -> f.service.continueAmendment(ID,resume.deepCopy().put("amendmentId","older"),resumer));
+    f.service.continueAmendment(ID,resume,resumer);
     assertEquals(ID,shipment().path("soId").asText());
     assertEquals(8,f.db.state(false).path("revision").asInt());
     showNew = true;
     f.service.sync(ID);
     f.service.sync(ID);
-    checkCompleted(360);
+    checkCompleted(360,operator);
   }
 
   @Test void changedProductBindingOrSentOldOrderCannotUseThePreview() {

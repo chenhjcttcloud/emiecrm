@@ -104,7 +104,7 @@ public class OrderListService {
           if (identities == null) identities = jushuitan.submitterIdentities();
           var creator = submitters.get(id);
           var identity = identities.byAccount().get(actor.name());
-          summary.put("canSubmitForOrder", creator != null && creator.account().equals(actor.name())
+          summary.put("canSubmitForOrder", creator != null && creator.canAct(actor)
               && identity != null && identity.matches(actor.name()));
         }
         shipments.set(id, summary);

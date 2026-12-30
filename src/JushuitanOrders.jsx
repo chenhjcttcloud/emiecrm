@@ -83,11 +83,11 @@ function shipmentPreview(body,record,shippingOrder,db,warehouses){
 
 export default function ShipmentDialog({onCancellation,onEditOrder,order,requesterName,db,api,record,config,onUpdate,onClose,DialogLayer,canWrite:writeAllowed,canSettle:settleAllowed,paymentMethods=[],canRequestExternalApproval=false}){
  const completedHistory=isCompletedLegacyOrder(order),canWrite=writeAllowed&&!completedHistory,canSettle=settleAllowed&&!completedHistory;
- const isSubmitter=canRequestExternalApproval&&!completedHistory&&record?.canSubmitForOrder===true;
+ const canRequestCancellation=canRequestExternalApproval&&!completedHistory&&record?.canSubmitForOrder===true;
  const canEdit=canRequestExternalApproval&&!completedHistory&&canEditShipmentOrder(record);
  const [approvalVersion,setApprovalVersion]=useState('');
  const confirmation=useChangeApprovalPreview(JSON.stringify([order?.id,record?.editVersion||record?.updatedAt,record?.externalApproval?.id,
-  record?.externalApproval?.status,record?.externalDifference?.id,record?.signerName,record?.submitterName,requesterName,isSubmitter,canEdit,config?.changesEnabled,config?.cancellationEnabled,config?.uploadsEnabled]));
+  record?.externalApproval?.status,record?.externalDifference?.id,record?.signerName,record?.submitterName,requesterName,canRequestCancellation,canEdit,config?.changesEnabled,config?.cancellationEnabled,config?.uploadsEnabled]));
  const[replacementWarehouse,setReplacementWarehouse]=useState('');
  const[lines,setLines]=useState([]);const[settlement,setSettlement]=useState({amount:'',method:'',reference:''});const[changeKind,setChangeKind]=useState('');const[reason,setReason]=useState('');const[remark,setRemark]=useState('');const[changeVersion,setChangeVersion]=useState('');const[form,setForm]=useState(null);const[shops,setShops]=useState([]);const[warehouses,setWarehouses]=useState([]);const[busy,setBusy]=useState(false);const[error,setError]=useState('');const[stocks,setStocks]=useState({});
  useEffect(()=>{if(!order){setForm(null);return}let active=true;setError('');setStocks({});setSettlement({amount:'',method:'',reference:''});setChangeKind('');setReason('');setRemark('');
@@ -142,8 +142,8 @@ export default function ShipmentDialog({onCancellation,onEditOrder,order,request
  const currentApprovalId=pendingApproval?.id||'';
  function canStart(kind){
   switch(kind){
-   case 'CANCEL_CRM': return isSubmitter&&canCancelSale;
-   case 'CANCEL': return isSubmitter&&canChange;
+   case 'CANCEL_CRM': return canRequestCancellation&&canCancelSale;
+   case 'CANCEL': return canRequestCancellation&&canChange;
    case 'CORE_MANUAL': return canEdit&&canReplaceManually;
    case 'CORE': return canEdit&&canChange&&!record.creditFulfillment&&config.uploadsEnabled;
    case 'ADDRESS': case 'REMARK': return canEdit&&canChange;
@@ -190,7 +190,7 @@ export default function ShipmentDialog({onCancellation,onEditOrder,order,request
   const {rows,impact}=shipmentPreview(body,record,shippingOrder,db,warehouses);
   if(!rows.length){setError('请先修改发货信息，再预览变更');return}
   setError('');
-  if(!await confirmation.preview({directCancellation:body.cancelCrm,title:changeTitles[changeKind],order,requesterName:body.cancelCrm?undefined:requesterName,signerName:record.signerName,submitterName:record.submitterName,
+  if(!await confirmation.preview({directCancellation:body.cancelCrm,title:changeTitles[changeKind],order,requesterName,signerName:record.signerName,submitterName:record.submitterName,
     reason:body.reason,impact,children:<ChangeRows rows={rows}/>}))return;
   setBusy(true);
   try{
@@ -220,17 +220,17 @@ export default function ShipmentDialog({onCancellation,onEditOrder,order,request
  {config?.configured&&!config?.uploadsEnabled&&<p role="status">当前为只读连接，订单推送尚未开启。</p>}
  {!config?.configured&&<p role="alert">尚未配置云端服务，请联系管理员。</p>}
  <div className="read-field">CRM订单<p>{orderNumber(order)} · {order.customer}</p><small>原订单金额 ¥ {Number(order.total).toFixed(2)}{Number(order.freight)>0&&<>（含运费 ¥ {Number(order.freight).toFixed(2)}）</>} · 原单已收 ¥ {Number(order.paid||0).toFixed(2)}{record?.effectiveOrder&&<> · 当前执行金额 ¥ {Number(shippingOrder.total).toFixed(2)}</>}</small></div>
- <p>{completedHistory?'历史流程已完成（用户确认），保留已有聚水潭发货和物流记录供查阅。':record?.creditFulfillment?'本单按账期挂账推送。聚水潭显示已付时，CRM 实收仍以实际到账为准。可在此核对仓库、物流及收件信息。':'批准且全额收款的销售订单可提交。提交后可在此变更收件信息、发货备注或取消发货。修改商品、数量或金额由原提交人核对确认，保留原订单及收款记录。'}</p>
+ <p>{completedHistory?'历史流程已完成（用户确认），保留已有聚水潭发货和物流记录供查阅。':record?.creditFulfillment?'本单按账期挂账推送。聚水潭显示已付时，CRM 实收仍以实际到账为准。可在此核对仓库、物流及收件信息。':'批准且全额收款的销售订单可提交。提交后可在此变更收件信息、发货备注或取消发货。修改商品、数量或金额由原提交人或管理员核对确认，保留原订单及收款记录。'}</p>
  {record&&<section className="jst-progress"><strong>{shipmentLabel(record)}</strong><p>{record.message}</p>{record.syncError&&<p role="alert">{record.syncError}（保留上次状态）</p>}<small>聚水潭订单号：{record.soId}<br/>内部单号：{record.oId||'待回传'}<br/>最后同步：{record.lastSyncedAt?new Date(record.lastSyncedAt).toLocaleString():'尚未同步'}</small></section>}
  {record?.change&&<section className="jst-progress" role="status"><strong>订单变更 · {{PENDING:'待核对',UNKNOWN:'结果待核对',CONFIRMED:'已生效',REJECTED:'已拒绝'}[record.change.status]||record.change.status}</strong><p>{record.change.message}</p><small>操作人：{record.change.operator} · 原因：{record.change.reason}</small></section>}
  {record&&!config?.changesEnabled&&!config?.cancellationEnabled&&<p>订单变更服务尚未启用，请联系管理员开通接口并启用同步服务。</p>}
- {record?.status==='CANCELLED'&&record.creditFulfillment&&order.status==='已批准'&&!activeAmendment&&<p role="status">聚水潭已取消，CRM 订单仍然有效。需要更换商品时，请在“修改订单”中核对后重新推送。若整单作废，请原提交人在订单列表中选择“取消已批准订单”。</p>}
+ {record?.status==='CANCELLED'&&record.creditFulfillment&&order.status==='已批准'&&!activeAmendment&&<p role="status">聚水潭已取消，CRM 订单仍然有效。需要更换商品时，请在“修改订单”中核对后重新推送。若整单作废，原提交人或管理员可在订单列表中选择“取消已批准订单”。</p>}
  {approvedAction&&canWrite&&<div className="management-actions">
   <button type="button" className="primary" disabled={busy} onClick={executeApproved}>执行已批准的变更</button>
  </div>}
  {confirmation.dialog}
  {(canChange||canReplaceManually)&&<p>{canEdit?'':'请联系'}提交人{record.submitterName&&'（'+record.submitterName+'）'}或管理员{canEdit?'可':''}申请修改。</p>}
- {(canChange||canCancelSale)&&<p>取消操作仅限原提交人。</p>}
+ {(canChange||canCancelSale)&&<p>原提交人或管理员可{canCancelSale?'取消销售订单并同步聚水潭':'申请取消发货'}。</p>}
  {!changeKind&&(canEditItems||canStart('ADDRESS')||canStart('CORE_MANUAL')||canStart('CANCEL')||canStart('CANCEL_CRM'))&&<div className="management-actions">
   {canStart('CANCEL_CRM')&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('CANCEL_CRM')}>取消销售订单并同步聚水潭</button>}
   {canEditItems&&<button type="button" className="secondary" disabled={busy} onClick={onEditOrder}>{record.status==='CANCELLED'?'已在聚水潭取消，修改并重推':'变更商品与金额'}</button>}
@@ -240,7 +240,7 @@ export default function ShipmentDialog({onCancellation,onEditOrder,order,request
   {canStart('REMARK')&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('REMARK')}>变更发货备注</button>}
   {canStart('CANCEL')&&<button type="button" className="secondary" disabled={busy} onClick={()=>beginChange('CANCEL')}>取消发货订单</button>}
  </div>}
- {changeKind&&<section className="jst-progress"><h3>{changeTitles[changeKind]}</h3>{changeKind!=='CANCEL_CRM'&&<p>填写原因并预览后，确认提交至飞书。通过后由有发货操作权限的人员在这里执行，结果以聚水潭同步为准。</p>}{!canApply&&<p role="alert">发货记录或申请权限已变化，请重新核对后再编辑。</p>}{changeKind==='CANCEL_CRM'&&<p>提交人本人确认后直接取消，无需飞书审批。聚水潭取消成功且核对无出库、无收款后，CRM 订单同步作废。</p>}{changeKind==='CANCEL'&&<p>仅取消聚水潭发货订单，CRM原订单和收款保留；退款及重新下单需另行处理。</p>}<label className="field"><span>变更原因 *</span><input required maxLength={replacing?160:200} disabled={busy} value={reason} onChange={e=>setReason(e.target.value)}/></label>{replacing&&<>
+ {changeKind&&<section className="jst-progress"><h3>{changeTitles[changeKind]}</h3>{changeKind!=='CANCEL_CRM'&&<p>填写原因并预览后，确认提交至飞书。通过后由有发货操作权限的人员在这里执行，结果以聚水潭同步为准。</p>}{!canApply&&<p role="alert">发货记录或申请权限已变化，请重新核对后再编辑。</p>}{changeKind==='CANCEL_CRM'&&<p>原提交人或管理员确认后直接取消，无需飞书审批。聚水潭取消成功且核对无出库、无收款后，CRM 订单同步作废。</p>}{changeKind==='CANCEL'&&<p>仅取消聚水潭发货订单，CRM原订单和收款保留；退款及重新下单需另行处理。</p>}<label className="field"><span>变更原因 *</span><input required maxLength={replacing?160:200} disabled={busy} value={reason} onChange={e=>setReason(e.target.value)}/></label>{replacing&&<>
   <p>换仓沿用原商品、数量和价格。若要修改明细，请返回后选择“修改订单”。</p>
   <p>当前单金额 ¥ {Number(shippingOrder.total).toFixed(2)}{Number(shippingOrder.freight)>0&&<> · 新单沿用运费 ¥ {Number(shippingOrder.freight).toFixed(2)}</>}</p>
   <label className="field">

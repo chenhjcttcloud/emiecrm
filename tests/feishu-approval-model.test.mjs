@@ -306,17 +306,23 @@ test('shipment edit follows explicit server permission and supports earlier crea
  for(const denied of [false,'true',null])assert.equal(canEditShipmentOrder({canEditOrder:denied,canSubmitForOrder:true}),false);
 });
 
-test('only the submitter can cancel an approved unpaid credit order after ERP cancellation',()=>{
+test('approved order cancellation requires the submitter or admin grant and an unpaid cancelled ERP order',()=>{
  const sale={...order,status:'已批准',approvalDraft:{creditFulfillment:true},total:18660,paid:0};
  const approval={status:'APPROVED'},submitter={role:'销售',permissions:['business.read','business.write']};
  const shipment={status:'CANCELLED',nativeStatus:'Cancelled',creditFulfillment:true,oId:123,canSubmitForOrder:true};
  assert.equal(canCancelApprovedOrder(sale,approval,shipment,submitter),true);
+ const admin={...submitter,role:'管理员'};
+ assert.equal(canCancelApprovedOrder(sale,approval,{...shipment,isOrderSubmitter:false},admin),true);
+ assert.equal(canCancelApprovedOrder(sale,approval,shipment,{...admin,permissions:['business.read']}),false);
  const processing={...shipment,amendment:{submitterConfirmed:true,status:'UNKNOWN'}};
  assert.equal(orderListApprovalStatus(sale,approval,processing).label,'换单待核对');
+ assert.doesNotMatch(orderListApprovalStatus(sale,approval,processing).title,/原提交人已确认/);
  assert.equal(canCancelApprovedOrder(sale,approval,processing,submitter),false);
  assert.equal(orderListApprovalStatus({...sale,editDraftBy:'manager'},approval,shipment).label,'原单已取消');
  assert.equal(orderListApprovalStatus(sale,approval,shipment).label,'待确认作废');
- assert.equal(canCancelApprovedOrder(sale,approval,{...shipment,canEditOrder:true,canSubmitForOrder:false},{...submitter,role:'管理员'}),false);
+ assert.match(orderListApprovalStatus(sale,approval,shipment).title,/原提交人或管理员/);
+ for(const canSubmitForOrder of [false,'true',undefined])
+  assert.equal(canCancelApprovedOrder(sale,approval,{...shipment,canEditOrder:true,canSubmitForOrder},admin),false);
  assert.equal(canCancelApprovedOrder({...sale,paid:1},approval,shipment,submitter),false);
  assert.equal(canCancelApprovedOrder(sale,approval,{...shipment,status:'SHIPPED'},submitter),false);
  assert.equal(orderExecutionView(sale,shipment).unpaid,18660);
